@@ -3429,24 +3429,15 @@ fn removeUnearnedMidpointOffsets(job: *IrreversibleInversePlaneJob, blocks: []co
 }
 
 fn dequantizeBandRegion(src: []const i32, dst: []f32, stride: usize, rect: subband.Rect, delta: f64) void {
-    const lanes = 8;
-    const QuantVector = @Vector(lanes, i32);
-    const WideVector = @Vector(lanes, f64);
-    const SampleVector = @Vector(lanes, f32);
-    const zero: QuantVector = @splat(0);
-    const half: WideVector = @splat(0.5);
-    const step: WideVector = @splat(delta);
+    const lanes = DequantizeVector.lanes;
+    const dequantizer = DequantizeVector.init(delta);
     var row: usize = 0;
     while (row < rect.height) : (row += 1) {
         const base = (rect.y + row) * stride + rect.x;
         var col: usize = 0;
-        // The scalar rule below, lane by lane in the same f64 arithmetic.
+        // The scalar rule below, lane by lane.
         while (col + lanes <= rect.width) : (col += lanes) {
-            const q: QuantVector = src[base + col ..][0..lanes].*;
-            const magnitude: WideVector = @floatFromInt(@abs(q));
-            const value = (magnitude + half) * step;
-            const signed: SampleVector = @floatCast(@select(f64, q < zero, -value, value));
-            dst[base + col ..][0..lanes].* = @select(f32, q == zero, @as(SampleVector, @splat(0)), signed);
+            dst[base + col ..][0..lanes].* = dequantizer.apply(src[base + col ..][0..lanes].*);
         }
         while (col < rect.width) : (col += 1) {
             const q = src[base + col];
@@ -15958,25 +15949,19 @@ fn dequantizeBlockInPlace(plane: []i32, width: usize, block: StrictPacketBlock, 
     const half_step: f32 = @floatCast(delta * 0.5);
     const lanes = 8;
     const QuantVector = @Vector(lanes, i32);
-    const WideVector = @Vector(lanes, f64);
     const SampleVector = @Vector(lanes, f32);
     const zero: QuantVector = @splat(0);
     const unit: @Vector(lanes, u32) = @splat(1);
     const never: @Vector(lanes, bool) = @splat(false);
-    const half: WideVector = @splat(0.5);
-    const step: WideVector = @splat(delta);
     const half_steps: SampleVector = @splat(half_step);
-    const no_value: SampleVector = @splat(0);
+    const dequantizer = DequantizeVector.init(delta);
     for (block.rect.y..block.rect.y + block.rect.height) |y| {
         const row = plane[y * width + block.rect.x ..][0..block.rect.width];
         var col: usize = 0;
         // The scalar rule below, lane by lane in the same arithmetic.
         while (col + lanes <= row.len) : (col += lanes) {
             const q: QuantVector = row[col..][0..lanes].*;
-            const magnitude: WideVector = @floatFromInt(@abs(q));
-            const value = (magnitude + half) * step;
-            const signed: SampleVector = @floatCast(@select(f64, q < zero, -value, value));
-            var sample = @select(f32, q == zero, no_value, signed);
+            var sample = dequantizer.apply(q);
             if (rule != .all) {
                 const offset = @select(f32, q < zero, -half_steps, half_steps);
                 const take = if (rule == .unit_magnitudes) @select(bool, q != zero, @abs(q) != unit, never) else q != zero;
@@ -15995,6 +15980,79 @@ fn dequantizeBlockInPlace(plane: []i32, width: usize, block: StrictPacketBlock, 
             row[col] = @bitCast(sample);
         }
     }
+}
+
+/// Eight quantization indices q to their samples: 0 for 0, else
+/// `(|q| + 0.5) * delta` rounded to f64 and then to f32, with q's sign. In
+/// f32 where that is the same (`exactHalfStepF32`, lanes below 2^22), else
+/// in f64 lanes.
+const DequantizeVector = struct {
+    const lanes = 8;
+    const QuantVector = @Vector(lanes, i32);
+    const SampleVector = @Vector(lanes, f32);
+    const WideVector = @Vector(lanes, f64);
+
+    delta: f64,
+    half_step: ?f32,
+
+    fn init(delta: f64) DequantizeVector {
+        return .{ .delta = delta, .half_step = exactHalfStepF32(delta) };
+    }
+
+    inline fn apply(self: DequantizeVector, q: QuantVector) SampleVector {
+        const zero: QuantVector = @splat(0);
+        const magnitudes = @abs(q);
+        const signed: SampleVector = if (self.half_step != null and @reduce(.And, magnitudes < @as(@Vector(lanes, u32), @splat(1 << 22)))) blk: {
+            // 2 |q| + 1 times delta / 2, both exact in f32.
+            const odd: QuantVector = @bitCast((magnitudes << @splat(1)) | @as(@Vector(lanes, u32), @splat(1)));
+            const value = @as(SampleVector, @floatFromInt(odd)) * @as(SampleVector, @splat(self.half_step.?));
+            break :blk @select(f32, q < zero, -value, value);
+        } else blk: {
+            const magnitude: WideVector = @floatFromInt(magnitudes);
+            const value = (magnitude + @as(WideVector, @splat(0.5))) * @as(WideVector, @splat(self.delta));
+            break :blk @floatCast(@select(f64, q < zero, -value, value));
+        };
+        return @select(f32, q == zero, @as(SampleVector, @splat(0)), signed);
+    }
+};
+
+/// `delta / 2` in f32 when `(|q| + 0.5) * delta` rounded to f64 and then to
+/// f32 equals `(2 |q| + 1) * (delta / 2)` computed in f32 for every
+/// |q| < 2^22: when delta / 2 has at most 12 significant bits (every QCD
+/// step, 2^e (1 + mu / 2^11), has) the f64 product of a 23-bit odd number
+/// is exact, so both forms round the same exact product once to f32; the
+/// exponent bounds keep the f32 operand and product normal.
+fn exactHalfStepF32(delta: f64) ?f32 {
+    const half = delta * 0.5;
+    if (!(half >= 0x1p-100 and half <= 0x1p100)) return null;
+    const bits: u64 = @bitCast(half);
+    if ((bits & ((@as(u64, 1) << 41) - 1)) != 0) return null;
+    return @floatCast(half);
+}
+
+test "f32 dequantization equals the f64 one for every QCD step" {
+    var prng = std.Random.DefaultPrng.init(0x97_f32);
+    const random = prng.random();
+    var exponent: i32 = -40;
+    while (exponent <= 40) : (exponent += 1) {
+        for (0..2048) |mantissa| {
+            const delta = std.math.pow(f64, 2.0, @floatFromInt(exponent)) * (1.0 + @as(f64, @floatFromInt(mantissa)) / 2048.0);
+            const half_step = exactHalfStepF32(delta) orelse return error.TestUnexpectedResult;
+            for (0..24) |round| {
+                const magnitude: u32 = switch (round) {
+                    0 => 0,
+                    1 => 1,
+                    2 => (1 << 22) - 1,
+                    else => random.uintLessThan(u32, @as(u32, 1) << @intCast(round - 2)),
+                };
+                const expected: f32 = @floatCast((@as(f64, @floatFromInt(magnitude)) + 0.5) * delta);
+                const actual = @as(f32, @floatFromInt(2 * magnitude + 1)) * half_step;
+                try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+            }
+        }
+    }
+    // A step with more significant bits keeps the f64 form.
+    try std.testing.expect(exactHalfStepF32(0.1) == null);
 }
 
 const DequantizeBlocksJob = struct {

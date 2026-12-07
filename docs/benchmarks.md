@@ -46,6 +46,17 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, 9/7 dequantization in f32
+
+Base `c04181c`, same files and method as the entries below, medians:
+
+| Stream | Threads | Rounds | Block payload | Total |
+| --- | --- | --- | --- | --- |
+| HT 9/7 | 1 | 20 | 56.89 -> 54.11 ms | 83.79 -> 80.61 ms |
+| HT 9/7 | 20 | 20 | 11.81 -> 10.79 ms | 25.05 -> 23.75 ms |
+| Part 1 9/7 | 1 | 6 | 533.80 -> 522.55 ms | 558.65 -> 547.87 ms |
+| Part 1 9/7 | 20 | 20 | 46.67 -> 47.08 ms | 59.10 -> 59.08 ms (inverse DWT, which holds the dequantization, 2.39 -> 1.64) |
+
 ## 2026-12-07: Intel Core i5-14500, every 9/7 level streamed on one thread
 
 Same files and method as the entry below, a quiet host, 20 rounds (HT)

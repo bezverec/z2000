@@ -5,6 +5,18 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### 9/7 Dequantization In f32 (0.3.0 line)
+
+- Dequantization computes `(2 |q| + 1) * (delta / 2)` in f32 lanes
+  instead of `(|q| + 0.5) * delta` in f64 lanes rounded to f32: a QCD step
+  `2^e (1 + mu / 2^11)` has at most 12 significant bits, so for |q| below
+  2^22 the f64 product is exact and both forms round the same product
+  once. Steps of any other form and larger magnitudes keep the f64 lanes.
+  Output unchanged (a unit test compares both forms for every mantissa at
+  81 exponents; 165 decodes on 1, 3, and 20 threads byte-identical). The
+  lossy HT image decodes in 80.6 ms at one thread (was 83.8), its block
+  stage 54.1 ms (was 56.9).
+
 ### Streamed 9/7 Finest Level On One Thread (0.3.0 line)
 
 - On one thread the 8-bit RGB 9/7 decode synthesizes the finest level
