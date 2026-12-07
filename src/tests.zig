@@ -14041,7 +14041,7 @@ test "inverse 5/3 finest level in row bands matches the in-place transform" {
     }
 }
 
-test "one-thread 9/7 RGB8 decode with lazy block rows matches the band path" {
+test "9/7 RGB8 decode with lazy block rows or the pipeline matches the plane path" {
     const allocator = std.testing.allocator;
     const Case = struct { width: u32, height: u32, ht: bool, bw: u16, bh: u16, levels: u8 };
     const cases = [_]Case{
@@ -14080,17 +14080,24 @@ test "one-thread 9/7 RGB8 decode with lazy block rows matches the band path" {
             .block_height = case.bh,
         });
         defer allocator.free(bytes);
-        var rasters: [2]codestream.Rgb8Raster = .{ .{ .prefix_len = 5, .suffix_len = 3 }, .{ .prefix_len = 5, .suffix_len = 3 } };
-        defer for (rasters) |raster| allocator.free(raster.bytes);
-        for (&rasters, [_]u8{ 1, 2 }) |*raster, threads| {
+        // The reference: whole planes, samples returned (no raster).
+        var reference = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{ .threads = 2 });
+        defer reference.deinit();
+        const expected = try allocator.alloc(u8, reference.samples.len);
+        defer allocator.free(expected);
+        for (expected, reference.samples) |*byte, sample| byte.* = @intCast(sample);
+        // One thread streams lazy block rows; several run the pipeline.
+        for ([_]u8{ 1, 2, 3, 8 }) |threads| {
+            var raster = codestream.Rgb8Raster{ .prefix_len = 5, .suffix_len = 3 };
+            defer allocator.free(raster.bytes);
             var decoded = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{
                 .threads = threads,
-                .rgb8_raster = raster,
+                .rgb8_raster = &raster,
             });
             decoded.deinit();
             try std.testing.expectEqual(@as(usize, case.width) * case.height * 3 + 8, raster.bytes.len);
+            try std.testing.expectEqualSlices(u8, expected, raster.bytes[5..][0 .. raster.bytes.len - 8]);
         }
-        try std.testing.expectEqualSlices(u8, rasters[1].bytes[5..][0 .. rasters[1].bytes.len - 8], rasters[0].bytes[5..][0 .. rasters[0].bytes.len - 8]);
     }
 }
 

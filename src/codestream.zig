@@ -13208,6 +13208,9 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             if (try decodeStrictRgb8Lazy97(allocator, header, catalog, options, timings, reconstruction, raster)) {
                 return rgb8ImageShell(allocator, header);
             }
+            if (try decodeStrictRgb8Pipelined97(allocator, header, catalog, options, timings, reconstruction, raster)) {
+                return rgb8ImageShell(allocator, header);
+            }
         }
     }
     const payload_start = monotonicNs();
@@ -13650,6 +13653,442 @@ fn streamStrictRgb8In97(
     raster.streamed = raster.rows != null;
 }
 
+/// An 8-bit RGB 9/7 decode with ICT on several threads as one pipeline
+/// (`StrictPipeline97`) into `raster`: the blocks decode in the order the
+/// rows of the image need them, and row bands of the image run every
+/// inverse 9/7 level and the ICT (and go to `raster.rows`) as soon as their
+/// blocks are in, while later blocks still decode. False, with nothing done,
+/// where it does not apply (one thread, ROI, region pruning, reduced
+/// resolution, blocks not in whole rows per band); the caller then decodes
+/// whole planes.
+fn decodeStrictRgb8Pipelined97(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    timings: ?*DecodeTimings,
+    reconstruction: *IrreversibleReconstruction,
+    raster: *Rgb8Raster,
+) !bool {
+    if (options.threads < 2 or options.resolution_reduction != 0) return false;
+    if (header.mct == .none or header.bit_depth != 8 or header.transform != .irreversible_9_7) return false;
+    if (catalog.component_count < 3) return false;
+    var deltas: [3][]const f64 = undefined;
+    for (&deltas, reconstruction.jobs, 0..) |*component_deltas, job, component| {
+        // As the in-place dequantization during Tier-1 requires.
+        if (componentRoiShiftForHeader(header, component) != 0 or job.reduction != 0) return false;
+        const blocks = job.blocks orelse return false;
+        if (strictBlocksHaveRegionPruning(blocks)) return false;
+        component_deltas.* = job.deltas;
+    }
+    const start_ns = monotonicNs();
+    var pipeline = StrictPipeline97{ .catalog = catalog, .options = options };
+    defer pipeline.deinit(allocator);
+    if (!try pipeline.init(allocator, header, deltas)) return false;
+    for (&reconstruction.jobs) |*job| job.shape = .{ .width = job.width, .height = job.height, .x0 = job.x0, .y0 = job.y0 };
+    try reconstruction.checkShapes(header, 0);
+    const first = reconstruction.jobs[0];
+    const blocks_ns = try pipeline.run(allocator, header, first.levels, first.x0, first.y0, options.threads, raster, start_ns);
+    if (timings) |t| {
+        // Until the last block as the block stage, the rest as the colour
+        // stage.
+        const total = elapsedNs(start_ns);
+        t.block_payload_ns += @min(blocks_ns, total);
+        t.color_transform_ns += total -| blocks_ns;
+    }
+    return true;
+}
+
+/// The state of `decodeStrictRgb8Pipelined97`: the coefficient planes (each
+/// block dequantized in place as soon as it is decoded), the blocks in the
+/// order the image rows need them, and per band and row of blocks the count
+/// of blocks still to decode. A row band's streams (`Rows`) wait for the
+/// rows of blocks they read, decoding further blocks themselves meanwhile,
+/// so the order affects only the speed.
+const StrictPipeline97 = struct {
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    targets: [3]StrictBlockDecodeTargetFor(i32) = undefined,
+    prepared: usize = 0,
+    bands: [3][]Band = .{ &.{}, &.{}, &.{} },
+    planes: [3][]i32 = .{ &.{}, &.{}, &.{} },
+    order: []Block = &.{},
+    next_block: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    blocks_left: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// When the last block was done, from the decode's start.
+    blocks_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    start_ns: u64 = 0,
+    failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    const Band = struct {
+        rows: StrictBandBlockRows,
+        /// Per row of blocks: its last plane row plus one, and its blocks
+        /// still to decode.
+        bottoms: []u32 = &.{},
+        left: []std.atomic.Value(u32) = &.{},
+    };
+
+    const Block = struct {
+        component: u8,
+        index: u32,
+        band: u32,
+        row: u32,
+        /// The first image row (roughly) that needs it.
+        key: i64,
+        payload: usize,
+
+        fn before(_: void, a: Block, b: Block) bool {
+            if (a.key != b.key) return a.key < b.key;
+            if (a.payload != b.payload) return a.payload > b.payload;
+            if (a.component != b.component) return a.component < b.component;
+            return a.index < b.index;
+        }
+    };
+
+    /// Thrown by a job that stops because another failed; that one's error
+    /// is the decode's.
+    const Aborted = error{StrictPipelineAborted};
+
+    /// False when the blocks do not tile every band in rows of blocks.
+    fn init(self: *StrictPipeline97, allocator: std.mem.Allocator, header: TemporaryHeader, deltas: [3][]const f64) !bool {
+        const catalog = self.catalog;
+        const width = header.width;
+        const height = header.height;
+        const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
+        const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
+        var block_count: usize = 0;
+        for (0..3) |component| {
+            const x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch return CodestreamError.InvalidCodestream;
+            const y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch return CodestreamError.InvalidCodestream;
+            const plane_bands = try subband.makeBandsForRegion(allocator, catalog.component_x0[component], catalog.component_y0[component], x1, y1, header.levels);
+            self.targets[component] = .{
+                .width = width,
+                .height = height,
+                .component = component,
+                .blocks = catalog.components[component],
+                .bands = plane_bands,
+                .plane = &.{},
+                .dequantize = deltas[component],
+            };
+            // `deinit` frees the bands of the targets up to here.
+            self.prepared = component + 1;
+            const bands = try allocator.alloc(Band, plane_bands.len);
+            for (bands, plane_bands) |*band, plane_band| band.* = .{ .rows = .{ .rect = plane_band.rect } };
+            self.bands[component] = bands;
+            const groups = try allocator.alloc(StrictBandBlockRows, plane_bands.len);
+            defer allocator.free(groups);
+            const grouped = groupStrictBandBlockRows(allocator, width, height, self.targets[component].blocks, plane_bands, groups);
+            for (bands, groups) |*band, group| band.rows = group;
+            if (!try grouped) return false;
+            block_count += self.targets[component].blocks.len;
+        }
+        for (&self.bands, self.targets) |bands, target| {
+            for (bands) |*band| {
+                const row_count = band.rows.row_ends.len;
+                band.bottoms = try allocator.alloc(u32, row_count);
+                band.left = try allocator.alloc(std.atomic.Value(u32), row_count);
+                var begin: usize = 0;
+                for (band.rows.row_ends, band.bottoms, band.left) |end, *bottom, *left| {
+                    const rect = target.blocks[band.rows.order[begin]].rect;
+                    bottom.* = @intCast(rect.y + rect.height);
+                    left.* = std.atomic.Value(u32).init(@intCast(end - begin));
+                    begin = end;
+                }
+            }
+        }
+        self.order = try allocator.alloc(Block, block_count);
+        var next: usize = 0;
+        for (self.bands, self.targets, 0..) |bands, target, component| {
+            for (bands, target.bands, 0..) |band, plane_band, band_index| {
+                // A row of blocks is first read about four of its rows
+                // (each 2^level image rows) above its top, per level.
+                const scale = @as(i64, 1) << @intCast(@min(plane_band.level, 40));
+                var begin: usize = 0;
+                for (band.rows.row_ends, 0..) |end, row| {
+                    const top: i64 = @intCast(target.blocks[band.rows.order[begin]].rect.y - band.rows.rect.y);
+                    for (band.rows.order[begin..end]) |block_index| {
+                        self.order[next] = .{
+                            .component = @intCast(component),
+                            .index = block_index,
+                            .band = @intCast(band_index),
+                            .row = @intCast(row),
+                            .key = (top - 8) * scale,
+                            .payload = target.blocks[block_index].payload_length,
+                        };
+                        next += 1;
+                    }
+                    begin = end;
+                }
+            }
+        }
+        std.debug.assert(next == block_count);
+        std.mem.sort(Block, self.order, {}, Block.before);
+        self.blocks_left = std.atomic.Value(usize).init(block_count);
+        return true;
+    }
+
+    fn deinit(self: *StrictPipeline97, allocator: std.mem.Allocator) void {
+        for (self.bands, 0..) |bands, component| {
+            for (bands) |band| {
+                allocator.free(band.rows.order);
+                allocator.free(band.rows.row_ends);
+                allocator.free(band.bottoms);
+                allocator.free(band.left);
+            }
+            allocator.free(bands);
+            if (component < self.prepared) allocator.free(self.targets[component].bands);
+        }
+        allocator.free(self.order);
+        // Many threads touched the planes; unmapping waits for all of them.
+        for (self.planes) |plane| {
+            if (plane.len != 0) worker_pool.deinitInBackground(SmpBuffer(i32){ .items = plane });
+        }
+    }
+
+    /// Decodes into `raster` with up to `threads` jobs; returns when the
+    /// last block was done, from `start_ns`.
+    fn run(
+        self: *StrictPipeline97,
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        levels: u8,
+        x0: u32,
+        y0: u32,
+        threads: usize,
+        raster: *Rgb8Raster,
+        start_ns: u64,
+    ) !u64 {
+        const width = header.width;
+        const height = header.height;
+        self.start_ns = start_ns;
+        const pixels = try std.math.mul(usize, width, height);
+        for (&self.planes, &self.targets) |*plane, *target| {
+            plane.* = try std.heap.smp_allocator.alloc(i32, pixels);
+            target.plane = plane.*;
+        }
+        const out = try allocateRgb8Raster(allocator, raster, width, height);
+        errdefer freeRgb8Raster(allocator, raster);
+        const Stream = Inverse97PipelineStream;
+        // A few bands per thread balance fast and slow cores; each band costs
+        // four extra rows per level.
+        const wanted = @max(1, @min(height, threads * rgb8_stream_bands_per_thread));
+        const band_rows = std.math.divCeil(usize, height, wanted) catch unreachable;
+        const band_count = std.math.divCeil(usize, height, band_rows) catch unreachable;
+        // The blocks in `order` a band waits for, about: those whose key
+        // comes before its last row.
+        const band_need = try allocator.alloc(usize, band_count);
+        defer allocator.free(band_need);
+        for (band_need, 0..) |*need, band| {
+            const end: i64 = @intCast(@min(height, (band + 1) * band_rows));
+            var count: usize = 0;
+            while (count < self.order.len and self.order[count].key < end) count += 1;
+            need.* = count;
+        }
+        const done = try allocator.alloc(std.atomic.Value(bool), band_count);
+        defer allocator.free(done);
+        for (done) |*band_done| band_done.* = std.atomic.Value(bool).init(false);
+        var next_band = std.atomic.Value(usize).init(0);
+        const jobs = try allocator.alloc(Worker, @max(1, threads));
+        defer allocator.free(jobs);
+        const worker_scratch = try std.math.mul(usize, 3, Stream.scratchLen(width));
+        const scratch = try std.heap.smp_allocator.alloc(f32, try std.math.mul(usize, jobs.len, worker_scratch));
+        defer worker_pool.deinitInBackground(SmpBuffer(f32){ .items = scratch });
+        // Tier-1 writes each block's rows across the planes; fault the pages
+        // in run by run first, with the raster and the stream scratch.
+        worker_pool.touchPages(threads, &.{
+            std.mem.sliceAsBytes(self.planes[0]),
+            std.mem.sliceAsBytes(self.planes[1]),
+            std.mem.sliceAsBytes(self.planes[2]),
+            out,
+            std.mem.sliceAsBytes(scratch),
+        });
+        for (jobs, 0..) |*job, index| {
+            job.* = .{
+                .pipeline = self,
+                .levels = levels,
+                .x0 = x0,
+                .y0 = y0,
+                .width = width,
+                .height = height,
+                .band_rows = band_rows,
+                .band_need = band_need,
+                .next_band = &next_band,
+                .done = done,
+                .out = out,
+                .scratch = scratch[index * worker_scratch ..][0..worker_scratch],
+                .sink = if (index == 0) raster.rows else null,
+            };
+        }
+        // Run in order without the pool, the first job does everything.
+        if (jobs.len < 2 or !worker_pool.runJobs(Worker, jobs, Worker.run)) {
+            for (jobs) |*job| job.run();
+        }
+        // The first real error; jobs that stopped for it report `Aborted`.
+        for (jobs) |job| {
+            job.result catch |err| if (err != Aborted.StrictPipelineAborted) return err;
+        }
+        for (jobs) |job| try job.result;
+        raster.streamed = raster.rows != null;
+        return self.blocks_ns.load(.acquire);
+    }
+
+    /// The band of `component` holding samples `begin..end` of plane row
+    /// `index`.
+    fn bandOf(self: *StrictPipeline97, component: usize, index: usize, begin: usize, end: usize) !*Band {
+        for (self.bands[component]) |*band| {
+            const rect = band.rows.rect;
+            if (rect.x == begin and rect.width == end - begin and index >= rect.y and index < rect.y + rect.height) return band;
+        }
+        return CodestreamError.InvalidCodestream;
+    }
+
+    const Worker = struct {
+        pipeline: *StrictPipeline97,
+        levels: u8,
+        x0: u32,
+        y0: u32,
+        width: usize,
+        height: usize,
+        band_rows: usize,
+        band_need: []const usize,
+        next_band: *std.atomic.Value(usize),
+        done: []std.atomic.Value(bool),
+        out: []u8,
+        scratch: []f32,
+        /// The first job's: the sink it writes the bands to, in order.
+        sink: ?Rgb8RowSink = null,
+        block_scratch: ebcot.DecodeBlockScratchFor(i32) = undefined,
+        ht_decoder: ht.Decoder(i32) = undefined,
+        result: anyerror!void = {},
+
+        fn run(self: *Worker) void {
+            self.block_scratch = ebcot.DecodeBlockScratchFor(i32).init(std.heap.smp_allocator);
+            defer self.block_scratch.deinit();
+            self.ht_decoder = ht.Decoder(i32).init(std.heap.smp_allocator);
+            defer self.ht_decoder.deinit();
+            self.result = if (self.sink) |sink| self.write(sink) else self.work();
+            if (self.result) |_| {} else |_| self.pipeline.failed.store(true, .release);
+        }
+
+        fn work(self: *Worker) !void {
+            while (try self.step()) {}
+        }
+
+        /// The bands to the sink in order, as many finished ones at a time
+        /// as there are; while the next is not finished, other work.
+        fn write(self: *Worker, sink: Rgb8RowSink) !void {
+            const row_bytes = self.width * 3;
+            const band_count = self.done.len;
+            // An empty band first: the sink opens its file meanwhile.
+            try sink.write(sink.context, self.width, self.height, self.out[0..0]);
+            var next: usize = 0;
+            while (next < band_count) {
+                var end = next;
+                while (end < band_count and self.done[end].load(.acquire)) end += 1;
+                if (end > next) {
+                    const first_row = next * self.band_rows;
+                    const end_row = @min(self.height, end * self.band_rows);
+                    try sink.write(sink.context, self.width, self.height, self.out[first_row * row_bytes .. end_row * row_bytes]);
+                    next = end;
+                    continue;
+                }
+                if (self.pipeline.failed.load(.acquire)) return Aborted.StrictPipelineAborted;
+                if (!try self.step()) std.atomic.spinLoopHint();
+            }
+        }
+
+        /// One piece of work: the next band once the blocks it needs are
+        /// handed out, else the next block, else any band left. False when
+        /// nothing is left to take.
+        fn step(self: *Worker) !bool {
+            const band_count = self.done.len;
+            const pipeline = self.pipeline;
+            const band = self.next_band.load(.monotonic);
+            if (band < band_count and pipeline.next_block.load(.monotonic) >= self.band_need[band]) {
+                if (self.next_band.cmpxchgWeak(band, band + 1, .monotonic, .monotonic) == null) try self.computeBand(band);
+                return true;
+            }
+            if (try self.decodeBlock()) return true;
+            const any = self.next_band.fetchAdd(1, .monotonic);
+            if (any >= band_count) return false;
+            try self.computeBand(any);
+            return true;
+        }
+
+        /// Decodes the next block in the pipeline's order; false when all
+        /// are handed out.
+        fn decodeBlock(self: *Worker) !bool {
+            const pipeline = self.pipeline;
+            const position = pipeline.next_block.fetchAdd(1, .monotonic);
+            if (position >= pipeline.order.len) return false;
+            const entry = pipeline.order[position];
+            const target = pipeline.targets[entry.component];
+            const block = target.blocks[entry.index];
+            // The decoders write every sample of a block with passes.
+            if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) {
+                try zeroStrictBlockRect(target.plane, target.width, target.height, block.rect);
+            }
+            try decodeStrictBlockSerial(i32, std.heap.smp_allocator, pipeline.catalog, target, block, entry.index, pipeline.options, &self.block_scratch, &self.ht_decoder, null, null);
+            _ = pipeline.bands[entry.component][entry.band].left[entry.row].fetchSub(1, .release);
+            if (pipeline.blocks_left.fetchSub(1, .acq_rel) == 1) {
+                pipeline.blocks_ns.store(elapsedNs(pipeline.start_ns), .release);
+            }
+            return true;
+        }
+
+        fn computeBand(self: *Worker, band: usize) !void {
+            const Stream = Inverse97PipelineStream;
+            const scratch_len = Stream.scratchLen(self.width);
+            const row_bytes = self.width * 3;
+            const first = band * self.band_rows;
+            const end = @min(self.height, first + self.band_rows);
+            var streams: [3]Stream = undefined;
+            for (&streams, 0..) |*component_stream, component| {
+                component_stream.* = try Stream.init(.{ .worker = self, .component = component }, self.width, self.height, self.levels, self.x0, self.y0, self.scratch[component * scratch_len ..][0..scratch_len]);
+                component_stream.seek(first);
+            }
+            for (first..end) |row| {
+                try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), self.out[row * row_bytes ..][0..row_bytes]);
+            }
+            self.done[band].store(true, .release);
+        }
+
+        /// Samples `begin..end` of plane row `index` of `component` once
+        /// its row of blocks is decoded, decoding other blocks meanwhile.
+        fn planeRow(self: *Worker, component: usize, index: usize, begin: usize, end: usize) ![]const f32 {
+            const pipeline = self.pipeline;
+            const band = try pipeline.bandOf(component, index, begin, end);
+            const row = std.sort.upperBound(u32, band.bottoms, @as(u32, @intCast(index)), struct {
+                fn order(key: u32, bottom: u32) std.math.Order {
+                    return std.math.order(key, bottom);
+                }
+            }.order);
+            if (row >= band.left.len) return CodestreamError.InvalidCodestream;
+            while (band.left[row].load(.acquire) != 0) {
+                if (pipeline.failed.load(.acquire)) return Aborted.StrictPipelineAborted;
+                if (!try self.decodeBlock()) std.atomic.spinLoopHint();
+            }
+            const samples: []const f32 = @ptrCast(pipeline.planes[component]);
+            return samples[index * self.width ..][begin..end];
+        }
+    };
+
+    /// One component's plane rows for `wavelet.Inverse97StreamOf`.
+    const Rows = struct {
+        worker: *Worker,
+        component: usize,
+
+        pub const Error = anyerror;
+
+        pub fn row(self: *Rows, index: usize, begin: usize, end: usize) anyerror![]const f32 {
+            if (begin == end) return &.{};
+            return self.worker.planeRow(self.component, index, begin, end);
+        }
+    };
+};
+
+const Inverse97PipelineStream = wavelet.Inverse97StreamOf(StrictPipeline97.Rows);
+
 /// A one-thread 8-bit RGB 9/7 decode with ICT straight from the blocks
 /// (`StrictLazyRows97`) into `raster`; false, with nothing done, where the
 /// stream does not apply (several threads, ROI, region pruning, blocks not
@@ -13691,7 +14130,7 @@ fn decodeStrictRgb8Lazy97(
     return true;
 }
 
-/// The coefficient rows of a one-thread 9/7 decode for/// The coefficient rows of a one-thread 9/7 decode for
+/// The coefficient rows of a one-thread 9/7 decode for
 /// `wavelet.Inverse97StreamOf`, decoded only when the stream asks for them:
 /// each band keeps one row of code-blocks, decoded (and dequantized) into a
 /// buffer of the band's width when the stream reaches its first row. No
@@ -13795,75 +14234,21 @@ const StrictLazyRows97 = struct {
     fn initBands(self: *StrictLazyRows97, component: usize) !bool {
         const allocator = self.allocator;
         const target = self.targets[component];
+        const groups = try allocator.alloc(StrictBandBlockRows, target.bands.len);
+        defer allocator.free(groups);
         const bands = try allocator.alloc(Band, target.bands.len);
         @memset(bands, .{ .rect = undefined, .order = &.{}, .row_ends = &.{}, .buffer = &.{} });
         self.bands[component] = bands;
-        const counts = try allocator.alloc(u32, bands.len);
-        defer allocator.free(counts);
-        @memset(counts, 0);
-        for (target.blocks) |block| {
-            if (block.band_index >= bands.len) return CodestreamError.InvalidCodestream;
-            counts[block.band_index] += 1;
+        const grouped = groupStrictBandBlockRows(allocator, target.width, target.height, target.blocks, target.bands, groups);
+        // The bands own the groups' slices from here on, also on error.
+        for (bands, groups) |*band, group| {
+            band.rect = group.rect;
+            band.order = group.order;
+            band.row_ends = group.row_ends;
         }
-        for (bands, target.bands, counts) |*band, plane_band, count| {
-            band.rect = plane_band.rect;
-            band.order = try allocator.alloc(u32, count);
-        }
-        @memset(counts, 0);
-        for (target.blocks, 0..) |block, index| {
-            const band = &bands[block.band_index];
-            band.order[counts[block.band_index]] = @intCast(index);
-            counts[block.band_index] += 1;
-        }
-        // The bands partition the plane (their areas sum to its own).
-        var area: usize = 0;
-        for (bands) |band| area += @as(usize, band.rect.width) * band.rect.height;
-        if (area != target.width * target.height) return false;
-        const Order = struct {
-            blocks: []const StrictPacketBlock,
-            fn lessThan(context: @This(), a: u32, b: u32) bool {
-                const ra = context.blocks[a].rect;
-                const rb = context.blocks[b].rect;
-                return if (ra.y != rb.y) ra.y < rb.y else ra.x < rb.x;
-            }
-        };
-        for (bands) |*band| {
-            if (band.rect.width == 0 or band.rect.height == 0) {
-                if (band.order.len != 0) return false;
-                continue;
-            }
-            std.mem.sort(u32, band.order, Order{ .blocks = target.blocks }, Order.lessThan);
-            // Rows of blocks: equal y and height, spanning the band's
-            // columns left to right, stacked without gaps.
-            var row_count: usize = 0;
-            var tallest: usize = 0;
-            var y: usize = band.rect.y;
-            var index: usize = 0;
-            while (index < band.order.len) {
-                const first = target.blocks[band.order[index]].rect;
-                if (first.height == 0 or first.y != y or first.x != band.rect.x) return false;
-                var x: usize = band.rect.x;
-                while (index < band.order.len) : (index += 1) {
-                    const rect = target.blocks[band.order[index]].rect;
-                    if (rect.y != first.y) break;
-                    if (rect.width == 0 or rect.height != first.height or rect.x != x) return false;
-                    x += rect.width;
-                }
-                if (x != band.rect.x + band.rect.width) return false;
-                y += first.height;
-                tallest = @max(tallest, first.height);
-                row_count += 1;
-            }
-            if (y != band.rect.y + band.rect.height) return false;
-            band.row_ends = try allocator.alloc(u32, row_count);
-            var row: usize = 0;
-            index = 0;
-            while (index < band.order.len) : (row += 1) {
-                const top = target.blocks[band.order[index]].rect.y;
-                while (index < band.order.len and target.blocks[band.order[index]].rect.y == top) index += 1;
-                band.row_ends[row] = @intCast(index);
-            }
-            band.buffer = try allocator.alloc(i32, try std.math.mul(usize, band.rect.width, tallest));
+        if (!try grouped) return false;
+        for (bands, groups) |*band, group| {
+            if (group.tallest != 0) band.buffer = try allocator.alloc(i32, try std.math.mul(usize, band.rect.width, group.tallest));
         }
         return true;
     }
@@ -13927,6 +14312,97 @@ const StrictLazyRows97 = struct {
         band.rows_end = top + rows_height;
     }
 };
+
+/// A band's code-blocks by rows of blocks (`groupStrictBandBlockRows`).
+const StrictBandBlockRows = struct {
+    rect: subband.Rect,
+    /// The band's catalog block indices by rows of blocks, left to right;
+    /// `row_ends[k]` ends row k.
+    order: []u32 = &.{},
+    row_ends: []u32 = &.{},
+    /// The height of the tallest row of blocks.
+    tallest: usize = 0,
+};
+
+/// Groups a plane's blocks by band and row of blocks into `groups` (one per
+/// band, whose slices the caller frees, also on error or false). False when
+/// the bands do not partition the plane or a band's blocks do not tile it
+/// in rows of blocks of one height each, stacked without gaps, which
+/// otherwise puts every sample in exactly one block.
+fn groupStrictBandBlockRows(
+    allocator: std.mem.Allocator,
+    width: usize,
+    height: usize,
+    blocks: []const StrictPacketBlock,
+    plane_bands: []const subband.Band,
+    groups: []StrictBandBlockRows,
+) !bool {
+    std.debug.assert(groups.len == plane_bands.len);
+    for (groups, plane_bands) |*group, plane_band| group.* = .{ .rect = plane_band.rect };
+    const counts = try allocator.alloc(u32, groups.len);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    for (blocks) |block| {
+        if (block.band_index >= groups.len) return CodestreamError.InvalidCodestream;
+        counts[block.band_index] += 1;
+    }
+    for (groups, counts) |*group, count| group.order = try allocator.alloc(u32, count);
+    @memset(counts, 0);
+    for (blocks, 0..) |block, index| {
+        const group = &groups[block.band_index];
+        group.order[counts[block.band_index]] = @intCast(index);
+        counts[block.band_index] += 1;
+    }
+    // The bands partition the plane (their areas sum to its own).
+    var area: usize = 0;
+    for (groups) |group| area += @as(usize, group.rect.width) * group.rect.height;
+    if (area != width * height) return false;
+    const Order = struct {
+        blocks: []const StrictPacketBlock,
+        fn lessThan(context: @This(), a: u32, b: u32) bool {
+            const ra = context.blocks[a].rect;
+            const rb = context.blocks[b].rect;
+            return if (ra.y != rb.y) ra.y < rb.y else ra.x < rb.x;
+        }
+    };
+    for (groups) |*group| {
+        if (group.rect.width == 0 or group.rect.height == 0) {
+            if (group.order.len != 0) return false;
+            continue;
+        }
+        std.mem.sort(u32, group.order, Order{ .blocks = blocks }, Order.lessThan);
+        // Rows of blocks: equal y and height, spanning the band's columns
+        // left to right, stacked without gaps.
+        var row_count: usize = 0;
+        var y: usize = group.rect.y;
+        var index: usize = 0;
+        while (index < group.order.len) {
+            const first = blocks[group.order[index]].rect;
+            if (first.height == 0 or first.y != y or first.x != group.rect.x) return false;
+            var x: usize = group.rect.x;
+            while (index < group.order.len) : (index += 1) {
+                const rect = blocks[group.order[index]].rect;
+                if (rect.y != first.y) break;
+                if (rect.width == 0 or rect.height != first.height or rect.x != x) return false;
+                x += rect.width;
+            }
+            if (x != group.rect.x + group.rect.width) return false;
+            y += first.height;
+            group.tallest = @max(group.tallest, first.height);
+            row_count += 1;
+        }
+        if (y != group.rect.y + group.rect.height) return false;
+        group.row_ends = try allocator.alloc(u32, row_count);
+        var row: usize = 0;
+        index = 0;
+        while (index < group.order.len) : (row += 1) {
+            const top = blocks[group.order[index]].rect.y;
+            while (index < group.order.len and blocks[group.order[index]].rect.y == top) index += 1;
+            group.row_ends[row] = @intCast(index);
+        }
+    }
+    return true;
+}
 
 /// The bands of `writeStrictRgb8Bands`, each on a free scratch slot.
 const StrictRgb8Bands = struct {

@@ -5,6 +5,32 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Several-Thread 8-Bit 9/7 Decode As One Pipeline (0.3.0 line)
+
+- An 8-bit RGB 9/7 ICT decode on several threads no longer decodes every
+  block, dequantizes, and then runs the inverse DWT and ICT: one pool
+  (`StrictPipeline97`) decodes the blocks of all three planes in the
+  order the image rows need them (a row of blocks about four of its
+  rows, scaled to the image, above its top; heavier blocks first among
+  equals), dequantizing each in place as soon as it is decoded, and
+  takes a row band of the image (every 9/7 level and the ICT,
+  `Inverse97Stream.seek`) once the blocks it needs are handed out. A
+  band's streams wait for each row of blocks they read and decode
+  further blocks meanwhile, so the order affects only the speed. The
+  first job hands the finished bands to the TIFF file in order, so the
+  write overlaps the block decoding too. There is no separate
+  dequantization pass, plane finisher, or tail. Applies where the
+  one-thread lazy block rows do (no ROI, region pruning, or reduction;
+  blocks tiling every band in rows of blocks, now grouped by the shared
+  `groupStrictBandBlockRows`); elsewhere whole planes as before. Output
+  unchanged (unit test against the whole-plane decode on 1, 2, 3, and 8
+  threads; 165 decodes on 1, 3, and 20 threads, 55 more on 2 and 8, 16
+  Kakadu streams and the lossy HT and Part 1 images on 2 to 20 threads
+  byte-identical; 240 mutated files on 8 threads in ReleaseSafe without
+  a panic). The lossy Part 1 image decodes in 47.0 ms on 20 threads (was
+  55.1), 80.3 on 8 (was 97.6), 125.3 on 4 (was 160.3); the lossy HT image
+  in 15.6 ms on 12 (was 17.7), 17.5 on 8 (was 19.3).
+
 ### Several-Thread 8-Bit 9/7 TIFF Written While Its Bands Are Computed (0.3.0 line)
 
 - An 8-bit RGB 9/7 ICT JP2-to-TIFF conversion on several threads now

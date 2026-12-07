@@ -46,6 +46,36 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 decode as one pipeline
+
+Base `f95bb1d`, interleaved `--timings` rounds of `decode-temp-jp2`
+(2048x2048 RGB, 8-bit, 12 MB TIFF), a quieter host than the records
+below, medians; the pipeline counts until its last block as the block
+stage and the rest as MCT:
+
+| Stream | Threads | Rounds | Base total | This change | Block stage base -> this | MCT base -> this |
+| --- | --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 20 | 30 | 16.56 ms | 16.17 ms | 6.74 -> 9.16 ms | 5.81 -> 2.81 ms |
+| HT 9/7 | 12 | 30 | 17.72 ms | 15.63 ms | 8.22 -> 10.76 ms | 5.47 -> 0.66 ms |
+| HT 9/7 | 8 | 30 | 19.26 ms | 17.47 ms | 9.90 -> 12.78 ms | 5.27 -> 0.80 ms |
+| HT 9/7 | 4 | 30 | 27.37 ms | 25.94 ms | 16.95 -> 20.40 ms | 6.07 -> 1.18 ms |
+| HT 9/7 | 2 | 30 | 47.43 ms | 45.17 ms | 34.71 -> 37.36 ms | 6.65 -> 1.81 ms |
+| Part 1 9/7 | 20 | 12 | 55.06 ms | 46.97 ms | 45.83 -> 42.69 ms | 5.48 -> 0.60 ms |
+| Part 1 9/7 | 8 | 12 | 97.60 ms | 80.31 ms | 88.73 -> 76.36 ms | 5.23 -> 0.95 ms |
+| Part 1 9/7 | 4 | 12 | 160.27 ms | 125.27 ms | 151.33 -> 120.87 ms | 5.21 -> 1.19 ms |
+
+The 20-thread HT minimum went from 15.96 to 13.39 ms; its median is
+noisy. An instrumented build there: the first band reached the file 3.4
+to 4.3 ms into the pipeline, but most bands were written after the last
+block (blocks done at 9.0 to 9.5 ms, end 12.0 to 13.6 ms): the writing
+job is busy with its own work while bands finish. Tried and dropped:
+the writing job only writing once there are 4 threads or more (20
+threads: 15.36 against 15.20 ms; 8: 18.03 against 17.27; 4: 30.46
+against 26.58), any job writing the finished head bands under a flag
+(the writes then slow the block decoding: 20 threads 18.96 against
+17.27 ms), and 8 bands per thread instead of 4 (17.33 against 16.15 ms
+on 20 threads, Part 1 48.25 against 47.25).
+
 ## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 TIFF written while its bands are computed
 
 Base `2bc0d23`, interleaved `--timings` rounds of `decode-temp-jp2`

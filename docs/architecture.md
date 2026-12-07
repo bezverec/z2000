@@ -581,10 +581,15 @@ the 9/7 driver. A reversible 8-bit RGB decode
 finishes in row bands: the coarser inverse 5/3 levels of the planes the
 block pool left, then each band's finest level (`inverse53FinestRows`, which
 repeats the horizontal pass of its edge rows) and inverse RCT straight into
-the TIFF raster. An irreversible one streams instead: each job takes row
-bands from a shared counter and runs every 9/7 level of the unfinished
-planes and the inverse ICT for its band (`Inverse97Stream.seek` starts
-each level four rows above the band), so no level is written back. `deinitInBackground`
+the TIFF raster. An irreversible one, where the blocks tile every band in
+rows of blocks and nothing is pruned, runs as one pipeline
+(`StrictPipeline97`): the pool decodes the blocks in the order the image
+rows need them, dequantizing each in place, and takes a row band of the
+image once its blocks are handed out, running every 9/7 level and the
+inverse ICT for it (`Inverse97Stream.seek` starts each level four rows
+above the band); the band's streams wait for each row of blocks they
+read, decoding further blocks meanwhile. Elsewhere it streams the bands
+after the block pool in the same way. `deinitInBackground`
 releases a decode's large intermediates (coefficient planes and the 9/7
 reconstruction, allocated from the thread-safe page-level allocator on
 several threads) on a detached thread, because unmapping pages that many
