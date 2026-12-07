@@ -16713,19 +16713,31 @@ const StrictInverse97Finisher = struct {
         };
     }
 
-    /// Plane 0 always runs in the pool. A later plane runs there only while
-    /// its serial job (timed on plane 0) still fits in the pool's estimated
-    /// remaining Tier-1 time; otherwise it joins the parallel tail instead
-    /// of keeping one worker busy after the others have drained the pool.
+    /// A plane runs in the pool only while its serial job still fits in the
+    /// pool's estimated remaining Tier-1 time; otherwise it joins the
+    /// parallel tail instead of keeping one worker busy after the others
+    /// have drained the pool. Plane 0's job is estimated from its size
+    /// (`serial_plane_ns_per_sample`), later planes' from
+    /// plane 0's timed job; none runs in the pool when plane 0 did not.
     fn accepts(context: *anyopaque, target: usize, progress: f64) bool {
         const self: *StrictInverse97Finisher = @ptrCast(@alignCast(context));
-        if (target == 0) return true;
-        const job_ns = self.first_job_ns.load(.acquire);
-        if (job_ns == 0 or progress <= 0) return false;
+        if (progress <= 0) return false;
         const elapsed: f64 = @floatFromInt(monotonicNs() -| self.pool_start_ns);
         const remaining = elapsed * (1.0 - progress) / progress;
+        if (target == 0) {
+            const job = self.reconstruction.jobs[0];
+            return remaining >= @as(f64, @floatFromInt(job.width * job.height)) * serial_plane_ns_per_sample;
+        }
+        const job_ns = self.first_job_ns.load(.acquire);
+        if (job_ns == 0) return false;
         return remaining >= @as(f64, @floatFromInt(job_ns));
     }
+
+    /// A whole-plane serial inverse 9/7 took 2.2 to 2.6 ns per sample on the
+    /// reference host while the other workers decoded blocks (1.2 alone);
+    /// this leaves a margin. On many threads HT blocks drain the pool
+    /// before such a job would end; Part 1 blocks keep it busy far longer.
+    const serial_plane_ns_per_sample: f64 = 4;
 
     fn finish(context: *anyopaque, target: usize, plane: []i32) anyerror!void {
         const self: *StrictInverse97Finisher = @ptrCast(@alignCast(context));

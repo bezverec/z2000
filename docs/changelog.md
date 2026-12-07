@@ -5,6 +5,22 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### 9/7 Plane 0 Finished In The Block Pool Only When It Fits (0.3.0 line)
+
+- On several threads the block pool no longer always gives the first
+  colour plane's whole-plane inverse 9/7 to the worker that completes the
+  plane: like the later planes, it runs there only while its serial job
+  (estimated at 4 ns per sample; measured 2.2 to 2.6 ns while the other
+  workers decode) fits in the pool's estimated remaining time, and joins
+  the parallel tail otherwise. HT blocks on many threads drained the pool
+  long before that job ended (pool 16 ms against 8 ms of blocks on 20
+  threads); Part 1 blocks keep the pool busy long enough and still
+  finish plane 0 there. Output unchanged (165 decodes on 1, 3, and 20
+  threads, 16 Kakadu streams on 3, 8, and 20 threads, the lossy HT image
+  on 2 to 20 threads byte-identical). The lossy HT image decodes in
+  27.5 ms on 20 threads (was 33.5 in the same noisy run), 28.4 ms on 12
+  (was 31.6).
+
 ### One-Thread 8-Bit 9/7 TIFF Written Band By Band (0.3.0 line)
 
 - On one thread an 8-bit RGB 9/7 ICT JP2-to-TIFF conversion writes the

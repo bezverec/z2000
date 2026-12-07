@@ -46,6 +46,35 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, 9/7 plane 0 finished in the pool only when it fits
+
+Base `862dfef`, interleaved `--timings` rounds, a host with about 25%
+background load (medians are higher than in quiet runs), medians of
+total and block stage; "never" is an experiment with no plane finished
+in the pool:
+
+| Stream | Threads | Rounds | Base total | Never | This change | Block stage base -> this |
+| --- | --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 20 | 40 | 33.46 ms | 27.16 ms | 27.53 ms | 16.06 -> 8.15 ms |
+| HT 9/7 | 12 | 40 | 31.57 ms | 28.72 ms | 28.37 ms | 15.99 -> 10.24 ms |
+| HT 9/7 | 8 | 40 | 35.88 ms | 37.88 ms | 35.81 ms | 18.62 -> 17.15 ms |
+| HT 9/7 | 4 | 40 | 37.66 ms | 37.64 ms | 36.54 ms | 21.28 -> 18.58 ms |
+| Part 1 9/7 | 20 | 12 | 67.20 ms | 75.51 ms | 69.68 ms | 51.53 -> 55.54 ms |
+| Part 1 9/7 | 8 | 12 | 124.21 ms | 119.22 ms | 117.96 ms | 110.45 -> 103.97 ms |
+| Part 1 9/7 | 4 | 12 | 201.41 ms | 195.16 ms | 196.98 ms | 184.78 -> 181.19 ms |
+
+Part 1 keeps plane 0 in the pool (its inverse DWT tail is unchanged), so
+its differences are noise; never finishing in the pool costs it about
+2 ms of tail DWT and MCT. Instrumented HT runs: plane 0 completes 5.3 ms
+into the pool on 20 threads with 3 to 5 ms of blocks left, and its serial
+job took 9 to 11 ms there (5.5 to 9.6 ms on 4 threads).
+
+Also measured and not pursued: writing the 12 MB TIFF with 2 to 8
+parallel positional writes (3.2 to 5.5 ms against 3.1 to 3.4 ms for one
+write) and filling a memory-mapped output file from several threads
+instead of a raster plus one write (about 1 ms less in a scratch
+benchmark, for platform-specific mapping code).
+
 ## 2026-12-07: Intel Core i5-14500, one-thread 8-bit 9/7 TIFF written band by band
 
 Base `68880e1`, HT 9/7 image, one thread, pinned to the P-cores, medians
