@@ -14041,6 +14041,59 @@ test "inverse 5/3 finest level in row bands matches the in-place transform" {
     }
 }
 
+test "one-thread 9/7 RGB8 decode with lazy block rows matches the band path" {
+    const allocator = std.testing.allocator;
+    const Case = struct { width: u32, height: u32, ht: bool, bw: u16, bh: u16, levels: u8 };
+    const cases = [_]Case{
+        .{ .width = 97, .height = 67, .ht = true, .bw = 32, .bh = 32, .levels = 3 },
+        .{ .width = 150, .height = 131, .ht = true, .bw = 64, .bh = 16, .levels = 5 },
+        .{ .width = 150, .height = 131, .ht = false, .bw = 16, .bh = 64, .levels = 2 },
+        .{ .width = 33, .height = 9, .ht = false, .bw = 8, .bh = 4, .levels = 1 },
+        .{ .width = 1, .height = 40, .ht = true, .bw = 4, .bh = 8, .levels = 4 },
+    };
+    for (cases) |case| {
+        const samples = try allocator.alloc(u16, @as(usize, case.width) * case.height * 3);
+        defer allocator.free(samples);
+        var seed: u32 = case.width * 131 + case.height;
+        for (samples, 0..) |*sample, index| {
+            seed = seed *% 1664525 +% 1013904223;
+            const pixel = index / 3;
+            const x = pixel % case.width;
+            const y = pixel / case.width;
+            const smooth: u32 = @intCast((x * 3 + y * 2 + (index % 3) * 40) % 256);
+            sample.* = @intCast((smooth + (seed >> 28)) % 256);
+        }
+        const rgb = image.RgbImage{
+            .allocator = allocator,
+            .width = case.width,
+            .height = case.height,
+            .bit_depth = 8,
+            .samples = samples,
+        };
+        const bytes = try codestream.encodeLosslessWithOptions(allocator, rgb, .{
+            .levels = case.levels,
+            .mct = .ict,
+            .transform = .irreversible_9_7,
+            .quantization = .scalar_expounded,
+            .high_throughput = case.ht,
+            .block_width = case.bw,
+            .block_height = case.bh,
+        });
+        defer allocator.free(bytes);
+        var rasters: [2]codestream.Rgb8Raster = .{ .{ .prefix_len = 5, .suffix_len = 3 }, .{ .prefix_len = 5, .suffix_len = 3 } };
+        defer for (rasters) |raster| allocator.free(raster.bytes);
+        for (&rasters, [_]u8{ 1, 2 }) |*raster, threads| {
+            var decoded = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{
+                .threads = threads,
+                .rgb8_raster = raster,
+            });
+            decoded.deinit();
+            try std.testing.expectEqual(@as(usize, case.width) * case.height * 3 + 8, raster.bytes.len);
+        }
+        try std.testing.expectEqualSlices(u8, rasters[1].bytes[5..][0 .. rasters[1].bytes.len - 8], rasters[0].bytes[5..][0 .. rasters[0].bytes.len - 8]);
+    }
+}
+
 test "inverse 9/7 finest level and ICT in row bands match the full-plane passes" {
     const allocator = std.testing.allocator;
     const dims = [_][2]usize{
@@ -14107,9 +14160,9 @@ test "inverse 9/7 finest level and ICT in row bands match the full-plane passes"
                 defer allocator.free(stream_scratch);
                 const untouched = try allocator.dupe(f32, original[0]);
                 defer allocator.free(untouched);
-                var stream = try wavelet.Inverse97Stream.init(original[0], width, height, levels, origin[0], origin[1], stream_scratch);
+                var stream = try wavelet.Inverse97Stream.init(.{ .plane = original[0], .stride = width }, width, height, levels, origin[0], origin[1], stream_scratch);
                 for (0..height) |row| {
-                    try std.testing.expectEqualSlices(f32, reference[0][row * width ..][0..width], stream.next(row));
+                    try std.testing.expectEqualSlices(f32, reference[0][row * width ..][0..width], try stream.next(row));
                 }
                 try std.testing.expectEqualSlices(f32, untouched, original[0]);
             }

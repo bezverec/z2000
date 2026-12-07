@@ -13181,6 +13181,13 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
         dwt97_finisher = .{ .reconstruction = reconstruction };
         break :blk dwt97_finisher.finisher(&finished);
     } else null;
+    if (irreversible) |*reconstruction| {
+        if (rgb8) |raster| {
+            if (try decodeStrictRgb8Lazy97(allocator, header, catalog, options, timings, reconstruction, raster)) {
+                return rgb8ImageShell(allocator, header);
+            }
+        }
+    }
     const payload_start = monotonicNs();
     var strict_planes = try reconstructStrictComponentCoefficientPlanesFinishing(
         allocator,
@@ -13440,22 +13447,315 @@ fn writeStrictRgb8Stream97(
     y0: u32,
     raster: *Rgb8Raster,
 ) !image.RgbImage {
+    var sources: [3]wavelet.PlaneRows = undefined;
+    for (&sources, planes) |*source, plane| source.* = .{ .plane = plane, .stride = header.width };
+    try streamStrictRgb8In97(wavelet.PlaneRows, allocator, header, sources, levels, x0, y0, raster);
+    return rgb8ImageShell(allocator, header);
+}
+
+/// `writeStrictRgb8Stream97` from rows that `sources` give
+/// (`wavelet.Inverse97StreamOf`).
+fn streamStrictRgb8In97(
+    comptime Source: type,
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    sources: [3]Source,
+    levels: [3]u8,
+    x0: u32,
+    y0: u32,
+    raster: *Rgb8Raster,
+) !void {
+    const Stream = wavelet.Inverse97StreamOf(Source);
     const width = header.width;
     const height = header.height;
     const out = try allocateRgb8Raster(allocator, raster, width, height);
     errdefer freeRgb8Raster(allocator, raster);
-    const scratch_len = wavelet.Inverse97Stream.scratchLen(width);
+    const scratch_len = Stream.scratchLen(width);
     const scratch = try allocator.alloc(f32, try std.math.mul(usize, 3, scratch_len));
     defer allocator.free(scratch);
-    var streams: [3]wavelet.Inverse97Stream = undefined;
+    var streams: [3]Stream = undefined;
     for (&streams, 0..) |*stream, component| {
-        stream.* = try wavelet.Inverse97Stream.init(planes[component], width, height, levels[component], x0, y0, scratch[component * scratch_len ..][0..scratch_len]);
+        stream.* = try Stream.init(sources[component], width, height, levels[component], x0, y0, scratch[component * scratch_len ..][0..scratch_len]);
     }
     for (0..height) |row| {
-        try color.inverseIctBandInto8(streams[0].next(row), streams[1].next(row), streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
+        try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
     }
-    return rgb8ImageShell(allocator, header);
 }
+
+/// A one-thread 8-bit RGB 9/7 decode with ICT straight from the blocks
+/// (`StrictLazyRows97`) into `raster`; false, with nothing done, where the
+/// stream does not apply (several threads, ROI, region pruning, blocks not
+/// in whole rows per band), and the caller decodes whole planes.
+fn decodeStrictRgb8Lazy97(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    timings: ?*DecodeTimings,
+    reconstruction: *IrreversibleReconstruction,
+    raster: *Rgb8Raster,
+) !bool {
+    if (options.threads > 1 or options.resolution_reduction != 0) return false;
+    if (header.mct == .none or header.bit_depth != 8 or header.transform != .irreversible_9_7) return false;
+    var deltas: [3][]const f64 = undefined;
+    for (&deltas, reconstruction.jobs, 0..) |*component_deltas, job, component| {
+        // As the in-place dequantization during Tier-1 requires.
+        if (componentRoiShiftForHeader(header, component) != 0 or job.reduction != 0) return false;
+        const blocks = job.blocks orelse return false;
+        if (strictBlocksHaveRegionPruning(blocks)) return false;
+        component_deltas.* = job.deltas;
+    }
+    const start_ns = monotonicNs();
+    const lazy = (try StrictLazyRows97.init(allocator, header, catalog, options, timings, deltas)) orelse return false;
+    defer lazy.deinit();
+    for (&reconstruction.jobs) |*job| job.shape = .{ .width = job.width, .height = job.height, .x0 = job.x0, .y0 = job.y0 };
+    try reconstruction.checkShapes(header, 0);
+    const first = reconstruction.jobs[0];
+    const sources = [3]StrictLazyRows97.Rows{ lazy.rows(0), lazy.rows(1), lazy.rows(2) };
+    const levels: [3]u8 = @splat(first.levels);
+    try streamStrictRgb8In97(StrictLazyRows97.Rows, allocator, header, sources, levels, first.x0, first.y0, raster);
+    if (timings) |t| {
+        // Tier-1 as the block stage, the rest as the colour stage.
+        const total = elapsedNs(start_ns);
+        t.block_payload_ns += lazy.decode_ns;
+        t.color_transform_ns += total -| lazy.decode_ns;
+    }
+    return true;
+}
+
+/// The coefficient rows of a one-thread 9/7 decode for/// The coefficient rows of a one-thread 9/7 decode for
+/// `wavelet.Inverse97StreamOf`, decoded only when the stream asks for them:
+/// each band keeps one row of code-blocks, decoded (and dequantized) into a
+/// buffer of the band's width when the stream reaches its first row. No
+/// coefficient plane is allocated, faulted in, or read back from memory.
+const StrictLazyRows97 = struct {
+    allocator: std.mem.Allocator,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    timings: ?*DecodeTimings,
+    targets: [3]StrictBlockDecodeTargetFor(i32),
+    bands: [3][]Band,
+    scratch: ebcot.DecodeBlockScratchFor(i32),
+    ht_decoder: ht.Decoder(i32),
+    decode_ns: u64 = 0,
+
+    const Band = struct {
+        rect: subband.Rect,
+        /// The band's catalog block indices by rows of blocks, left to
+        /// right; `row_ends[k]` ends row k.
+        order: []u32,
+        row_ends: []u32,
+        buffer: []i32,
+        /// The next row of blocks to decode, and the band rows (in plane
+        /// coordinates) the buffer holds.
+        next_row: usize = 0,
+        rows_begin: usize = 0,
+        rows_end: usize = 0,
+    };
+
+    /// One component's rows.
+    const Rows = struct {
+        lazy: *StrictLazyRows97,
+        component: usize,
+
+        pub const Error = anyerror;
+
+        pub fn row(self: *Rows, index: usize, begin: usize, end: usize) anyerror![]const f32 {
+            if (begin == end) return &.{};
+            return self.lazy.bandRow(self.component, index, begin, end);
+        }
+    };
+
+    /// Null when the blocks of some band do not form rows of equal height
+    /// across the band (the caller then decodes whole planes).
+    fn init(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        options: DecodeOptions,
+        timings: ?*DecodeTimings,
+        deltas: [3][]const f64,
+    ) !?*StrictLazyRows97 {
+        if (catalog.component_count < 3) return CodestreamError.InvalidCodestream;
+        const self = try allocator.create(StrictLazyRows97);
+        self.* = .{
+            .allocator = allocator,
+            .catalog = catalog,
+            .options = options,
+            .timings = timings,
+            .targets = undefined,
+            .bands = .{ &.{}, &.{}, &.{} },
+            .scratch = ebcot.DecodeBlockScratchFor(i32).init(allocator),
+            .ht_decoder = ht.Decoder(i32).init(allocator),
+        };
+        for (&self.targets, 0..) |*target, component| {
+            target.* = .{ .width = 0, .height = 0, .component = component, .blocks = &.{}, .bands = &.{}, .plane = &.{} };
+        }
+        errdefer self.deinit();
+        var usable = true;
+        for (0..3) |component| {
+            const width = header.width;
+            const height = header.height;
+            const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
+            const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
+            const x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch return CodestreamError.InvalidCodestream;
+            const y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch return CodestreamError.InvalidCodestream;
+            const blocks = catalog.components[component];
+            self.targets[component] = .{
+                .width = width,
+                .height = height,
+                .component = component,
+                .blocks = blocks,
+                .bands = try subband.makeBandsForRegion(allocator, catalog.component_x0[component], catalog.component_y0[component], x1, y1, header.levels),
+                .plane = &.{},
+                .dequantize = deltas[component],
+            };
+            const plane_bands = self.targets[component].bands;
+            // As `StrictFillCheckJob.check` for a full decode: every sample
+            // in exactly one block.
+            try validateStrictBlockCatalogCoverageBits(std.heap.smp_allocator, width, height, width, height, blocks, plane_bands, 0);
+            if (usable) usable = try self.initBands(component);
+        }
+        if (!usable) {
+            self.deinit();
+            return null;
+        }
+        return self;
+    }
+
+    /// Groups a component's blocks by band and row of blocks; false when a
+    /// band's blocks do not form whole rows of one height.
+    fn initBands(self: *StrictLazyRows97, component: usize) !bool {
+        const allocator = self.allocator;
+        const target = self.targets[component];
+        const bands = try allocator.alloc(Band, target.bands.len);
+        @memset(bands, .{ .rect = undefined, .order = &.{}, .row_ends = &.{}, .buffer = &.{} });
+        self.bands[component] = bands;
+        const counts = try allocator.alloc(u32, bands.len);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+        for (target.blocks) |block| {
+            if (block.band_index >= bands.len) return CodestreamError.InvalidCodestream;
+            counts[block.band_index] += 1;
+        }
+        for (bands, target.bands, counts) |*band, plane_band, count| {
+            band.rect = plane_band.rect;
+            band.order = try allocator.alloc(u32, count);
+        }
+        @memset(counts, 0);
+        for (target.blocks, 0..) |block, index| {
+            const band = &bands[block.band_index];
+            band.order[counts[block.band_index]] = @intCast(index);
+            counts[block.band_index] += 1;
+        }
+        const Order = struct {
+            blocks: []const StrictPacketBlock,
+            fn lessThan(context: @This(), a: u32, b: u32) bool {
+                const ra = context.blocks[a].rect;
+                const rb = context.blocks[b].rect;
+                return if (ra.y != rb.y) ra.y < rb.y else ra.x < rb.x;
+            }
+        };
+        for (bands) |*band| {
+            if (band.rect.width == 0 or band.rect.height == 0) {
+                if (band.order.len != 0) return false;
+                continue;
+            }
+            std.mem.sort(u32, band.order, Order{ .blocks = target.blocks }, Order.lessThan);
+            // Rows of blocks: equal y and height, spanning the band's
+            // columns left to right, stacked without gaps.
+            var row_count: usize = 0;
+            var tallest: usize = 0;
+            var y: usize = band.rect.y;
+            var index: usize = 0;
+            while (index < band.order.len) {
+                const first = target.blocks[band.order[index]].rect;
+                if (first.y != y or first.x != band.rect.x) return false;
+                var x: usize = band.rect.x;
+                while (index < band.order.len) : (index += 1) {
+                    const rect = target.blocks[band.order[index]].rect;
+                    if (rect.y != first.y) break;
+                    if (rect.height != first.height or rect.x != x) return false;
+                    x += rect.width;
+                }
+                if (x != band.rect.x + band.rect.width) return false;
+                y += first.height;
+                tallest = @max(tallest, first.height);
+                row_count += 1;
+            }
+            if (y != band.rect.y + band.rect.height) return false;
+            band.row_ends = try allocator.alloc(u32, row_count);
+            var row: usize = 0;
+            index = 0;
+            while (index < band.order.len) : (row += 1) {
+                const top = target.blocks[band.order[index]].rect.y;
+                while (index < band.order.len and target.blocks[band.order[index]].rect.y == top) index += 1;
+                band.row_ends[row] = @intCast(index);
+            }
+            band.buffer = try allocator.alloc(i32, try std.math.mul(usize, band.rect.width, tallest));
+        }
+        return true;
+    }
+
+    fn deinit(self: *StrictLazyRows97) void {
+        for (self.bands, self.targets) |bands, target| {
+            for (bands) |band| {
+                self.allocator.free(band.order);
+                self.allocator.free(band.row_ends);
+                self.allocator.free(band.buffer);
+            }
+            self.allocator.free(bands);
+            self.allocator.free(target.bands);
+        }
+        self.scratch.deinit();
+        self.ht_decoder.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn rows(self: *StrictLazyRows97, component: usize) Rows {
+        return .{ .lazy = self, .component = component };
+    }
+
+    /// Samples `begin..end` of plane row `index`: one band's part of it.
+    fn bandRow(self: *StrictLazyRows97, component: usize, index: usize, begin: usize, end: usize) ![]const f32 {
+        for (self.bands[component]) |*band| {
+            const rect = band.rect;
+            if (rect.x != begin or rect.width != end - begin or index < rect.y or index >= rect.y + rect.height) continue;
+            while (index >= band.rows_end) try self.decodeBlockRow(component, band);
+            const samples: []const f32 = @ptrCast(band.buffer);
+            return samples[(index - band.rows_begin) * rect.width ..][0..rect.width];
+        }
+        return CodestreamError.InvalidCodestream;
+    }
+
+    /// The band's next row of blocks into its buffer, dequantized.
+    fn decodeBlockRow(self: *StrictLazyRows97, component: usize, band: *Band) !void {
+        if (band.next_row >= band.row_ends.len) return CodestreamError.InvalidCodestream;
+        const start_ns = monotonicNs();
+        defer self.decode_ns += elapsedNs(start_ns);
+        const begin: usize = if (band.next_row == 0) 0 else band.row_ends[band.next_row - 1];
+        const end: usize = band.row_ends[band.next_row];
+        band.next_row += 1;
+        var target = self.targets[component];
+        const top = target.blocks[band.order[begin]].rect.y;
+        const rows_height = target.blocks[band.order[begin]].rect.height;
+        target.width = band.rect.width;
+        target.height = rows_height;
+        target.plane = band.buffer[0 .. band.rect.width * rows_height];
+        for (band.order[begin..end]) |block_index| {
+            var block = target.blocks[block_index];
+            block.rect.x -= band.rect.x;
+            block.rect.y -= top;
+            // The decoders write every sample of a block with passes.
+            if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) {
+                try zeroStrictBlockRect(target.plane, target.width, target.height, block.rect);
+            }
+            try decodeStrictBlockSerial(i32, self.allocator, self.catalog, target, block, block_index, self.options, &self.scratch, &self.ht_decoder, if (self.timings) |t| &t.t1_pass_stats else null, self.timings);
+        }
+        band.rows_begin = top;
+        band.rows_end = top + rows_height;
+    }
+};
 
 /// The bands of `writeStrictRgb8Bands`, each on a free scratch slot.
 fn StrictRgb8Bands(comptime Sample: type) type {
@@ -17256,12 +17556,7 @@ fn decodeStrictComponentBlocksSerial(
     t1_stats: ?*ebcot.DecodePassStats,
     timings: ?*DecodeTimings,
 ) !void {
-    const width = target.width;
-    const height = target.height;
-    const component = target.component;
     const blocks = target.blocks;
-    const bands = target.bands;
-    const plane = target.plane;
     // One reusable T1 scratch per component keeps the hot decode loop free
     // of per-block allocations.
     var scratch = ebcot.DecodeBlockScratchFor(Coefficient).init(allocator);
@@ -17270,102 +17565,125 @@ fn decodeStrictComponentBlocksSerial(
     defer ht_decoder.deinit();
 
     for (blocks, 0..) |block, block_index| {
-        if (block.rect.width == 0 or block.rect.height == 0) return CodestreamError.InvalidCodestream;
-        if (!strictBlockDequantizable(target, block)) return CodestreamError.InvalidCodestream;
-        defer dequantizeDecodedStrictBlock(target, block);
-        // A block inside the retained resolutions still occupies the checked
-        // coverage area when the selected region prunes it, so its zeroed
-        // coefficients are marked covered instead of decoded.
-        const in_resolution = try strictBlockRequiredForReduction(block, bands, options.resolution_reduction);
-        const required = in_resolution and block.region_required;
-        if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) {
-            if (!required) {
-                if (timings) |t| t.t1_skipped_blocks += 1;
-            }
-            continue;
-        }
-        if (!block.metadata_ready) return CodestreamError.InvalidCodestream;
-        if (block.encoded_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
-        if (block.payload_length != block.cumulative_bytes) return CodestreamError.InvalidCodestream;
-        if (!required) {
-            if (timings) |t| {
-                t.t1_skipped_blocks += 1;
-                t.t1_skipped_payload_bytes += @intCast(block.payload_length);
-            }
-            continue;
-        }
-        if (!block.payload_retained) return CodestreamError.InvalidCodestream;
-        const payload = catalog.blockPayload(component, block_index);
-        if (payload.len != block.payload_length) return CodestreamError.InvalidCodestream;
-        if (block.code_block_style.high_throughput) {
-            try decodeStrictHighThroughputBlock(Coefficient, &ht_decoder, block, payload, plane, width, height);
-            continue;
-        }
-        if (block.code_block_style.bypass) {
-            if (options.t1_backend != .iso_mq) return CodestreamError.UnsupportedPayload;
-            const decoded = try ebcot.decodeCodeBlockPayloadBypassIsoMqScratchWithStyleProfiledBorrowed(
-                &scratch,
-                block.encoded_bitplanes,
-                block.cumulative_passes,
-                payload,
-                block.segment_lengths,
-                block.rect.width,
-                block.rect.height,
-                block.code_block_style,
-                t1_stats,
-            );
-            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
-            continue;
-        }
-        if (block.code_block_style.terminate_all) {
-            // Each coding pass is an independently terminated MQ segment; decode
-            // from the per-pass segment lengths recovered from the packet header.
-            if (options.t1_backend != .iso_mq) return CodestreamError.UnsupportedPayload;
-            const decoded = try ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
-                &scratch,
-                block.encoded_bitplanes,
-                block.cumulative_passes,
-                payload,
-                block.segment_lengths,
-                block.rect.width,
-                block.rect.height,
-                block.code_block_style,
-                t1_stats,
-            );
-            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
-            continue;
-        }
+        try decodeStrictBlockSerial(Coefficient, allocator, catalog, target, block, block_index, options, &scratch, &ht_decoder, t1_stats, timings);
+    }
+}
 
-        switch (options.t1_backend) {
-            .legacy_mq => {
-                if (Coefficient != i32) return CodestreamError.UnsupportedPayload;
-                const decoded = try ebcot.decodeCodeBlockPayloadContinuousInferredWithStyle(
-                    allocator,
-                    block.encoded_bitplanes,
-                    block.cumulative_passes,
-                    payload,
-                    block.rect.width,
-                    block.rect.height,
-                    block.code_block_style,
-                );
-                errdefer allocator.free(decoded);
-                try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
-                allocator.free(decoded);
-            },
-            .iso_mq => {
-                const decoded = try ebcot.decodeCodeBlockPayloadContinuousInferredIsoMqScratchWithStyleProfiledBorrowed(
-                    &scratch,
-                    block.encoded_bitplanes,
-                    block.cumulative_passes,
-                    payload,
-                    block.rect.width,
-                    block.rect.height,
-                    block.code_block_style,
-                    t1_stats,
-                );
-                try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
-            },
+/// One block of `decodeStrictComponentBlocksSerial`, into `target.plane`
+/// at `block.rect`; `block_index` is its catalog index.
+fn decodeStrictBlockSerial(
+    comptime Coefficient: type,
+    allocator: std.mem.Allocator,
+    catalog: StrictPacketBlockCatalog,
+    target: StrictBlockDecodeTargetFor(Coefficient),
+    block: StrictPacketBlock,
+    block_index: usize,
+    options: DecodeOptions,
+    scratch: *ebcot.DecodeBlockScratchFor(Coefficient),
+    ht_decoder: *ht.Decoder(Coefficient),
+    t1_stats: ?*ebcot.DecodePassStats,
+    timings: ?*DecodeTimings,
+) !void {
+    const width = target.width;
+    const height = target.height;
+    const component = target.component;
+    const bands = target.bands;
+    const plane = target.plane;
+    if (block.rect.width == 0 or block.rect.height == 0) return CodestreamError.InvalidCodestream;
+    if (!strictBlockDequantizable(target, block)) return CodestreamError.InvalidCodestream;
+    defer dequantizeDecodedStrictBlock(target, block);
+    // A block inside the retained resolutions still occupies the checked
+    // coverage area when the selected region prunes it, so its zeroed
+    // coefficients are marked covered instead of decoded.
+    const in_resolution = try strictBlockRequiredForReduction(block, bands, options.resolution_reduction);
+    const required = in_resolution and block.region_required;
+    if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) {
+        if (!required) {
+            if (timings) |t| t.t1_skipped_blocks += 1;
         }
+        return;
+    }
+    if (!block.metadata_ready) return CodestreamError.InvalidCodestream;
+    if (block.encoded_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
+    if (block.payload_length != block.cumulative_bytes) return CodestreamError.InvalidCodestream;
+    if (!required) {
+        if (timings) |t| {
+            t.t1_skipped_blocks += 1;
+            t.t1_skipped_payload_bytes += @intCast(block.payload_length);
+        }
+        return;
+    }
+    if (!block.payload_retained) return CodestreamError.InvalidCodestream;
+    const payload = catalog.blockPayload(component, block_index);
+    if (payload.len != block.payload_length) return CodestreamError.InvalidCodestream;
+    if (block.code_block_style.high_throughput) {
+        try decodeStrictHighThroughputBlock(Coefficient, ht_decoder, block, payload, plane, width, height);
+        return;
+    }
+    if (block.code_block_style.bypass) {
+        if (options.t1_backend != .iso_mq) return CodestreamError.UnsupportedPayload;
+        const decoded = try ebcot.decodeCodeBlockPayloadBypassIsoMqScratchWithStyleProfiledBorrowed(
+            scratch,
+            block.encoded_bitplanes,
+            block.cumulative_passes,
+            payload,
+            block.segment_lengths,
+            block.rect.width,
+            block.rect.height,
+            block.code_block_style,
+            t1_stats,
+        );
+        try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+        return;
+    }
+    if (block.code_block_style.terminate_all) {
+        // Each coding pass is an independently terminated MQ segment; decode
+        // from the per-pass segment lengths recovered from the packet header.
+        if (options.t1_backend != .iso_mq) return CodestreamError.UnsupportedPayload;
+        const decoded = try ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
+            scratch,
+            block.encoded_bitplanes,
+            block.cumulative_passes,
+            payload,
+            block.segment_lengths,
+            block.rect.width,
+            block.rect.height,
+            block.code_block_style,
+            t1_stats,
+        );
+        try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+        return;
+    }
+
+    switch (options.t1_backend) {
+        .legacy_mq => {
+            if (Coefficient != i32) return CodestreamError.UnsupportedPayload;
+            const decoded = try ebcot.decodeCodeBlockPayloadContinuousInferredWithStyle(
+                allocator,
+                block.encoded_bitplanes,
+                block.cumulative_passes,
+                payload,
+                block.rect.width,
+                block.rect.height,
+                block.code_block_style,
+            );
+            errdefer allocator.free(decoded);
+            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+            allocator.free(decoded);
+        },
+        .iso_mq => {
+            const decoded = try ebcot.decodeCodeBlockPayloadContinuousInferredIsoMqScratchWithStyleProfiledBorrowed(
+                scratch,
+                block.encoded_bitplanes,
+                block.cumulative_passes,
+                payload,
+                block.rect.width,
+                block.rect.height,
+                block.code_block_style,
+                t1_stats,
+            );
+            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+        },
     }
 }
 

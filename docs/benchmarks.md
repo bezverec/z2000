@@ -46,6 +46,26 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, 9/7 code-blocks decoded row by row on one thread
+
+Base `3e8eae9`, same files and method as the entries below (interleaved
+`--timings` rounds pinned to the P-cores), a noisier host than the
+morning runs, medians:
+
+| Stream | Threads | Rounds | Block payload | Inverse MCT (with DWT) | Total |
+| --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 1 | 20 | 57.42 -> 51.89 ms | 14.21 -> 14.60 ms | 85.23 -> 78.92 ms |
+| HT 9/7 | 20 | 20 | 15.36 -> 14.23 ms | 3.37 -> 3.51 ms | 30.09 -> 28.04 ms (path unchanged; noise) |
+| Part 1 9/7 | 1 | 6 | 581.42 -> 556.14 ms | 13.77 -> 15.67 ms | 606.94 -> 581.47 ms |
+
+An earlier, quieter run of the same pair: HT 9/7 t1 81.17 -> 74.98 ms,
+Part 1 t1 559.29 -> 550.70 ms. The block stage now includes the
+dequantization and gains no page faults; the stream stage carries the
+block-row bookkeeping. Process wall time of the HT image to TIFF, one
+thread, 30 interleaved rounds pinned to the P-cores: z2000 `3e8eae9`
+125.7 ms, this change 121.1 ms, Kakadu 8.4.1 `kdu_expand -num_threads 0`
+128.7 ms.
+
 ## 2026-12-07: Intel Core i5-14500, 9/7 dequantization in f32
 
 Base `c04181c`, same files and method as the entries below, medians:

@@ -5,6 +5,24 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### 9/7 Code-Blocks Decoded As The One-Thread Stream Needs Them (0.3.0 line)
+
+- On one thread an 8-bit RGB 9/7 decode no longer decodes every
+  code-block into full coefficient planes first: each band keeps one
+  block row (blocks of equal height that tile the band) and decodes it,
+  dequantized, when the synthesis stream first reads one of its rows.
+  The 48 MB of planes of a 2048x2048 image are never allocated, faulted
+  in, or read back from memory. Decodes the path does not cover (several
+  threads, resolution reduction, regions, ROI shifts, other bit depths or
+  colour transforms, blocks that do not form whole rows) keep the plane
+  path. Output unchanged (unit test against the band path for five
+  shapes, HT and Part 1; 165 decodes on 1, 3, and 20 threads and 16
+  Kakadu streams with precincts, 7 levels, layers, BYPASS/RESTART,
+  CAUSAL, and odd block sizes byte-identical; layer limits and regions
+  identical; 360 mutated files in ReleaseSafe without a panic). The lossy
+  HT image decodes in 78.9 ms at one thread (was 85.2 in the same run),
+  121 ms process wall time with the TIFF write against Kakadu's 129.
+
 ### 9/7 Dequantization In f32 (0.3.0 line)
 
 - Dequantization computes `(2 |q| + 1) * (delta / 2)` in f32 lanes
