@@ -46,6 +46,17 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, inverse ICT with one shuffle per eight pixels
+
+Base `798bd1c`, HT 9/7 image, one thread, 40 interleaved `--timings`
+rounds pinned to the P-cores, medians: inverse MCT (with the streamed
+DWT) 14.89 -> 13.11 ms, total 78.01 -> 76.44 ms (a 20-round run: 14.72
+-> 14.46 and 79.74 -> 78.41). A scratch kernel benchmark of the RGB8 ICT
+alone over 2048 rows of 2048 pixels into pre-faulted memory: 3.66 ms
+before, 3.25 ms with the clamp first, 2.79 ms adding a 24-lane byte
+shuffle of three u8 vectors, 2.31 ms with u32 lanes and one shuffle (the
+committed form).
+
 ## 2026-12-07: Intel Core i5-14500, 9/7 code-blocks decoded row by row on one thread
 
 Base `3e8eae9`, same files and method as the entries below (interleaved

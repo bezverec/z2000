@@ -1407,6 +1407,15 @@ fn storeIctRgbVector(samples: anytype, pixel_index: usize, r: IctVector, g: IctV
     const red = clampToSampleVector(r, max_sample);
     const green = clampToSampleVector(g, max_sample);
     const blue = clampToSampleVector(b, max_sample);
+    if (@typeInfo(@TypeOf(samples)).pointer.child == u8) {
+        // 8-bit samples: one pixel per u32 lane (red in the low byte), then
+        // one byte shuffle drops each lane's top byte for a single store.
+        const Lanes = @Vector(ict_lanes, u32);
+        const pixels = @as(Lanes, red) | (@as(Lanes, green) << @splat(8)) | (@as(Lanes, blue) << @splat(16));
+        const bytes: @Vector(ict_lanes * 4, u8) = @bitCast(pixels);
+        samples[pixel_index * 3 ..][0 .. ict_lanes * 3].* = @shuffle(u8, bytes, undefined, rgb8_from_lanes);
+        return;
+    }
     inline for (0..ict_lanes) |lane| {
         const base = (pixel_index + lane) * 3;
         samples[base] = @intCast(red[lane]);
@@ -1415,18 +1424,27 @@ fn storeIctRgbVector(samples: anytype, pixel_index: usize, r: IctVector, g: IctV
     }
 }
 
-/// `clampToSample` lane by lane: `@round` (half away from zero) as the
-/// truncation plus a step away from zero where the dropped fraction is at
-/// least a half, and NaN to 0 through `@max`.
+/// The bytes of `ict_lanes` pixels packed one per u32 lane, red first.
+const rgb8_from_lanes = blk: {
+    var mask: [ict_lanes * 3]i32 = undefined;
+    for (0..ict_lanes) |pixel| {
+        for (0..3) |channel| mask[pixel * 3 + channel] = pixel * 4 + channel;
+    }
+    break :blk mask;
+};
+
+/// `clampToSample` lane by lane: clamped to [0, max] first (NaN to 0
+/// through `@max`), where `@round` (half away from zero) is the truncation
+/// plus one where the dropped fraction is at least a half. Rounding before
+/// the clamp gives the same result for every f32 (checked over all 2^32
+/// inputs for maxima 1 to 65535): a value below 0 rounds to at most 0 and a
+/// value above the integer maximum to at least it.
 fn clampToSampleVector(value: IctVector, max_sample: i32) @Vector(ict_lanes, u16) {
     const zero: IctVector = @splat(0);
-    const one: IctVector = @splat(1);
-    const truncated = @trunc(value);
-    const away = @abs(value - truncated) >= @as(IctVector, @splat(0.5));
-    const step = @select(f32, value < zero, -one, one);
-    const rounded = truncated + @select(f32, away, step, zero);
-    const clamped = @min(@max(rounded, zero), @as(IctVector, @splat(@floatFromInt(max_sample))));
-    return @intFromFloat(clamped);
+    const clamped = @min(@max(value, zero), @as(IctVector, @splat(@floatFromInt(max_sample))));
+    const truncated = @trunc(clamped);
+    const up = (clamped - truncated) >= @as(IctVector, @splat(0.5));
+    return @intFromFloat(truncated + @select(f32, up, @as(IctVector, @splat(1)), zero));
 }
 
 fn clampToSample(value: f32, max_sample: i32) u16 {

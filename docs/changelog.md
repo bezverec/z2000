@@ -5,6 +5,16 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Inverse ICT Stores 8-Bit Pixels With One Shuffle (0.3.0 line)
+
+- The inverse ICT clamps each sample to [0, max] before rounding it (the
+  same result for every f32, checked over all 2^32 inputs for maxima 1 to
+  65535, and fewer vector operations) and stores eight 8-bit pixels as
+  one 24-byte shuffle of u32 lanes instead of 24 byte stores. Output
+  unchanged (165 decodes on 1, 3, and 20 threads and 16 Kakadu streams
+  byte-identical). Inverse DWT and ICT of the lossy HT image 14.9 ->
+  13.1 ms at one thread, the decode 78.0 -> 76.4 ms.
+
 ### 9/7 Code-Blocks Decoded As The One-Thread Stream Needs Them (0.3.0 line)
 
 - On one thread an 8-bit RGB 9/7 decode no longer decodes every
