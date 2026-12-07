@@ -21,7 +21,7 @@ conformance streams and 16 of the 20 WG1 JPH files, and `--ht` writes
 lossless and lossy HTJ2K codestreams and JPH files, to a quantization
 step or a rate target.
 
-The current prerelease is [`v0.2.0-rc.7`](https://github.com/bezverec/z2000/releases/tag/v0.2.0-rc.7),
+The current release is [`v0.2.0`](https://github.com/bezverec/z2000/releases/tag/v0.2.0),
 with binaries for Windows x86-64, Linux x86-64, and Linux RISC-V 64. It has no
 macOS archive; on macOS, build from source with Zig 0.17.
 

@@ -401,6 +401,12 @@ entries are grouped by development milestone rather than semantic version.
   three MIXED ones stop at their style byte. A table of 15 synthetic
   headers covers each rule.
 
+## 0.2.0 — 2026-12-07
+
+The code of `0.2.0-rc.7` with the change below, released from the
+`release/0.2` branch; `docs/releases/v0.2.0.md` summarises the release
+candidates. Every entry above this one belongs to the 0.3.0 line.
+
 ### HTJ2K Codestreams Fail Closed As Unsupported
 
 - A raw codestream whose CAP declares ISO/IEC 15444-15 (HTJ2K) is now

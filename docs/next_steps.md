@@ -138,21 +138,29 @@ Windows/Linux/macOS builds, portable RISC-V and optional RVV compile/functional
 gates, strict corruption tests, deterministic threading, current interop,
 concise docs, and benchmark provenance green. See `versioning.md`.
 
-The final `v0.2.0` is prepared: its notes are drafted in
-`docs/releases/v0.2.0.md`, and it will be published from a `release/0.2`
-branch cut at `f659f5f` (rc.7's code plus the HTJ2K fail-closed error
-change), because `main` now carries the HTJ2K work of the 0.3.0 line, with
-`tools/release_local.ps1 -Tag v0.2.0 -SkipMacos -CreateDraft`
-once rc.7 has been out for a short test period without reported problems.
+`v0.2.0` was published on 2026-12-07 from commit `cfb6c20` (build 690) on
+the `release/0.2` branch: rc.7's code (`c6fb074`) plus the HTJ2K fail-closed
+error change (`f659f5f`) and the release documentation, cut off `main`
+because `main` carries the HTJ2K work of the 0.3.0 line. rc.7 had been out
+for six weeks without a reported problem. `tools/release_local.ps1 -Tag
+v0.2.0 -SkipMacos -CreateDraft` assembled it with Zig 0.17.1 in one clean
+run: native Windows Debug and ReleaseFast suites (656 tests each), the
+corpus with all optional T.803 streams (127 passes, 20 expected
+rejections, no mismatch), the x86_64-linux-musl and riscv64-linux-musl
+ReleaseFast suites in Alpine 3.22 (RISC-V under the Docker VM's QEMU),
+both CLI names reporting `z2000 0.2.0+build.690.gcfb6c206` on every
+platform, and one fixture converted to identical bytes on all three. The
+interop scripts were not rerun: the code differs from rc.7, for which
+they passed on 2026-10-26, only in the error an HTJ2K codestream reports.
+No macOS archive. The uploaded archives were checked against `SHA256SUMS`
+before the draft was published. `VERSION` then moved to `0.3.0`.
+
 The reporter of the rc.6 reduced-decode failure reran their integration on
 2026-10-27 (the official rc.7 Linux CLI and a source-built library behind
 their image server, six RGB JP2s): all 60 CLI cases at `--reduce` 1 to 5
 on 1, 2, 4, and 20 threads byte-identical to one thread, all 60 rendering
 scenarios on four threads pixel-exact to one thread and to rc.6 on one, and
-no failed request in their timing, concurrency, and memory runs. At publication
-the changelog's unreleased entries move under `0.2.0`, README and
-`versioning.md` point at the release, and `VERSION` then advances to the
-next planned line (`0.3.0`).
+no failed request in their timing, concurrency, and memory runs.
 
 `v0.2.0-rc.7` was published on 2026-10-27 from commit `c6fb074` (build 686).
 `tools/release_local.ps1` assembled it like rc.6, in one clean run: native
