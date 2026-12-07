@@ -5,6 +5,21 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### 9/7 Pipeline Bands Wait For Done Blocks, Yielding (0.3.0 line)
+
+- A job of the several-thread 9/7 pipeline takes the next row band of the
+  image once the blocks it needs are decoded rather than merely handed
+  out, and a band waiting for a row of blocks that are all handed out no
+  longer decodes later blocks meanwhile (which finished the band, and the
+  in-order TIFF write behind it, milliseconds late). Waits spin briefly,
+  then yield the processor: a block's thread can be preempted on a busy
+  host, and a pool spinning on every processor kept it off them for up
+  to 12 ms. Output unchanged (165 decodes on 1, 3, and 20 threads, 16
+  Kakadu streams and the lossy HT and Part 1 images on 2 to 20 threads
+  byte-identical; 240 mutated files on 8 threads and 120 on 20 in
+  ReleaseSafe without a panic or hang). The lossy HT image on 20 threads:
+  16.6 ms (was 17.4), the time after its last block 1.6 ms (was 3.0).
+
 ### Several-Thread 8-Bit 9/7 Decode As One Pipeline (0.3.0 line)
 
 - An 8-bit RGB 9/7 ICT decode on several threads no longer decodes every

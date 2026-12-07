@@ -13722,10 +13722,11 @@ const StrictPipeline97 = struct {
 
     const Band = struct {
         rows: StrictBandBlockRows,
-        /// Per row of blocks: its last plane row plus one, and its blocks
-        /// still to decode.
+        /// Per row of blocks: its last plane row plus one, its blocks still
+        /// to decode, and the last position of its blocks in `order`.
         bottoms: []u32 = &.{},
         left: []std.atomic.Value(u32) = &.{},
+        last: []u32 = &.{},
     };
 
     const Block = struct {
@@ -13787,6 +13788,8 @@ const StrictPipeline97 = struct {
                 const row_count = band.rows.row_ends.len;
                 band.bottoms = try allocator.alloc(u32, row_count);
                 band.left = try allocator.alloc(std.atomic.Value(u32), row_count);
+                band.last = try allocator.alloc(u32, row_count);
+                @memset(band.last, 0);
                 var begin: usize = 0;
                 for (band.rows.row_ends, band.bottoms, band.left) |end, *bottom, *left| {
                     const rect = target.blocks[band.rows.order[begin]].rect;
@@ -13823,6 +13826,10 @@ const StrictPipeline97 = struct {
         }
         std.debug.assert(next == block_count);
         std.mem.sort(Block, self.order, {}, Block.before);
+        for (self.order, 0..) |entry, position| {
+            const last = &self.bands[entry.component][entry.band].last[entry.row];
+            last.* = @max(last.*, @as(u32, @intCast(position)));
+        }
         self.blocks_left = std.atomic.Value(usize).init(block_count);
         return true;
     }
@@ -13834,6 +13841,7 @@ const StrictPipeline97 = struct {
                 allocator.free(band.rows.row_ends);
                 allocator.free(band.bottoms);
                 allocator.free(band.left);
+                allocator.free(band.last);
             }
             allocator.free(bands);
             if (component < self.prepared) allocator.free(self.targets[component].bands);
@@ -13982,6 +13990,7 @@ const StrictPipeline97 = struct {
             // An empty band first: the sink opens its file meanwhile.
             try sink.write(sink.context, self.width, self.height, self.out[0..0]);
             var next: usize = 0;
+            var spins: usize = 0;
             while (next < band_count) {
                 var end = next;
                 while (end < band_count and self.done[end].load(.acquire)) end += 1;
@@ -13993,7 +14002,9 @@ const StrictPipeline97 = struct {
                     continue;
                 }
                 if (self.pipeline.failed.load(.acquire)) return Aborted.StrictPipelineAborted;
-                if (!try self.step()) std.atomic.spinLoopHint();
+                if (try self.step()) {
+                    spins = 0;
+                } else pipelineWait(&spins);
             }
         }
 
@@ -14004,7 +14015,8 @@ const StrictPipeline97 = struct {
             const band_count = self.done.len;
             const pipeline = self.pipeline;
             const band = self.next_band.load(.monotonic);
-            if (band < band_count and pipeline.next_block.load(.monotonic) >= self.band_need[band]) {
+            const blocks_done = pipeline.order.len - pipeline.blocks_left.load(.monotonic);
+            if (band < band_count and blocks_done >= self.band_need[band]) {
                 if (self.next_band.cmpxchgWeak(band, band + 1, .monotonic, .monotonic) == null) try self.computeBand(band);
                 return true;
             }
@@ -14064,9 +14076,13 @@ const StrictPipeline97 = struct {
                 }
             }.order);
             if (row >= band.left.len) return CodestreamError.InvalidCodestream;
+            var spins: usize = 0;
             while (band.left[row].load(.acquire) != 0) {
                 if (pipeline.failed.load(.acquire)) return Aborted.StrictPipelineAborted;
-                if (!try self.decodeBlock()) std.atomic.spinLoopHint();
+                // Blocks of the row still unclaimed: decode the next ones
+                // in order; all claimed: they finish soon, wait for them.
+                if (pipeline.next_block.load(.monotonic) <= band.last[row] and try self.decodeBlock()) continue;
+                pipelineWait(&spins);
             }
             const samples: []const f32 = @ptrCast(pipeline.planes[component]);
             return samples[index * self.width ..][begin..end];
@@ -14088,6 +14104,19 @@ const StrictPipeline97 = struct {
 };
 
 const Inverse97PipelineStream = wavelet.Inverse97StreamOf(StrictPipeline97.Rows);
+
+/// One round of a `StrictPipeline97` job's wait for another's block or
+/// band: a short spin, then the processor to other threads. The block may
+/// be on a thread the system preempted, which a pool of spinning jobs on
+/// every processor would keep off them for milliseconds.
+fn pipelineWait(spins: *usize) void {
+    spins.* += 1;
+    if (spins.* < 64) {
+        std.atomic.spinLoopHint();
+    } else {
+        std.Thread.yield() catch {};
+    }
+}
 
 /// A one-thread 8-bit RGB 9/7 decode with ICT straight from the blocks
 /// (`StrictLazyRows97`) into `raster`; false, with nothing done, where the

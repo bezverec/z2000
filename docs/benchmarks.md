@@ -46,6 +46,32 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, 9/7 pipeline bands wait for done blocks, yielding
+
+Base `3292949`, interleaved `--timings` rounds of `decode-temp-jp2`,
+a host with background load, medians (MCT is the pipeline's time after
+its last block):
+
+| Stream | Threads | Rounds | Base total | This change | Block stage base -> this | MCT base -> this |
+| --- | --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 20 | 50 | 17.40 ms | 16.62 ms | 9.68 -> 9.30 ms | 3.02 -> 1.59 ms |
+| HT 9/7 | 12 | 30 | 18.20 ms | 17.86 ms | 12.31 -> 12.28 ms | 0.91 -> 0.87 ms |
+| HT 9/7 | 8 | 30 | 21.07 ms | 20.71 ms | 15.17 -> 15.28 ms | 1.02 -> 0.96 ms |
+| HT 9/7 | 4 | 30 | 26.53 ms | 25.95 ms | 20.50 -> 20.81 ms | 1.17 -> 1.19 ms |
+| HT 9/7 | 2 | 30 | 44.38 ms | 44.92 ms | 36.78 -> 37.20 ms | 1.78 -> 1.76 ms |
+| Part 1 9/7 | 20 | 25 | 47.70 ms | 47.87 ms | 42.62 -> 42.98 ms | 0.70 -> 0.65 ms |
+| Part 1 9/7 | 8 | 12 | 82.73 ms | 82.93 ms | 78.05 -> 78.83 ms | 0.86 -> 0.87 ms |
+
+A per-band timeline on 20 threads (instrumented build) showed the cause:
+bands taken when their blocks were handed out finished up to 10 ms
+later, their jobs decoding later blocks while they waited; with the
+bands gated on done blocks, waits for a handed-out block that only spun
+still reached 5 to 12 ms (its thread preempted under the host's
+background load, the pool spinning on every processor); with yielding
+the worst waits were about 1 to 2 ms. Starting the pipeline faults in
+its 48 MB of planes, 12 MB raster, and stream scratch on the pool: 1.5
+to 1.6 ms on 20 threads, 1.9 to 2.3 ms on 8.
+
 ## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 decode as one pipeline
 
 Base `f95bb1d`, interleaved `--timings` rounds of `decode-temp-jp2`
