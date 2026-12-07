@@ -3,7 +3,10 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
-## Unreleased
+## 0.2.0 — 2026-12-07
+
+The code of `0.2.0-rc.7` with the change below; `docs/releases/v0.2.0.md`
+summarises the release candidates.
 
 ### HTJ2K Codestreams Fail Closed As Unsupported
 
