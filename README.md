@@ -22,8 +22,10 @@ lossless and lossy HTJ2K codestreams and JPH files, to a quantization
 step or a rate target.
 
 The current release is [`v0.2.0`](https://github.com/bezverec/z2000/releases/tag/v0.2.0),
-with binaries for Windows x86-64, Linux x86-64, and Linux RISC-V 64. It has no
-macOS archive; on macOS, build from source with Zig 0.17.
+with binaries for Windows x86-64, Linux x86-64, and Linux RISC-V 64. The
+current prerelease, [`v0.3.0-rc.1`](https://github.com/bezverec/z2000/releases/tag/v0.3.0-rc.1),
+adds HTJ2K (Part 15) decode and encode and JPH files. Neither has a macOS
+archive; on macOS, build from source with Zig 0.17.
 
 ## Features
 

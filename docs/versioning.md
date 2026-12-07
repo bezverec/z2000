@@ -92,8 +92,8 @@ should prefer a full clone so the default commit count remains meaningful.
   work that does not intentionally broaden or break the public surface.
 - Increment `MINOR` for meaningful new codec profiles, formats, CLI/API
   capability, or intentional pre-1.0 compatibility changes.
-- Keep release tags in the form `vMAJOR.MINOR.PATCH`; the current line is
-  `v0.2.0`.
+- Keep release tags in the form `vMAJOR.MINOR.PATCH`; the current release
+  is `v0.2.0`, and `VERSION` names the 0.3.0 line.
 - Keep prerelease tags in the form `vMAJOR.MINOR.PATCH-rc.N`. The
   `v0.2.0` candidates ran from `v0.2.0-rc.1` to `v0.2.0-rc.7`; `v0.2.0` was
   released on 2026-12-07 from the code of rc.7 on the `release/0.2`
@@ -103,7 +103,8 @@ should prefer a full clone so the default commit count remains meaningful.
   and a threaded 9/7 fix; rc.5 carried rc.4's with faster decode; rc.4
   replaced rc.3, which ended quality layers at undecodable pass lengths;
   rc.3 replaced rc.2, which rejected Part 1 profile streams). The 0.3.0
-  line, which adds HTJ2K, is developed on `main`.
+  line, which adds HTJ2K, is developed on `main`; its first candidate is
+  `v0.3.0-rc.1`.
 - Do not reset or hand-edit `BUILD`; it is derived from repository history.
 
 The `VERSION` file names the next release line during development. After a

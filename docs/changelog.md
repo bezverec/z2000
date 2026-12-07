@@ -3,7 +3,10 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
-## Unreleased
+## 0.3.0-rc.1 — 2026-12-07
+
+The first candidate of the 0.3.0 line: HTJ2K decode and encode, JPH
+files, and faster decoding; `docs/releases/v0.3.0-rc.1.md` summarises it.
 
 ### Zig 0.17.1 (0.3.0 line)
 

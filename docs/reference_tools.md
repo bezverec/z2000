@@ -12,8 +12,8 @@ to find when a new sweep hits the same wall. The
 lookup table.
 
 Versions measured: **Kakadu 8.4.1**, **OpenJPEG 2.5.4**, **Grok 20.3.6**, and
-where stated **Grok 20.4.12** or **Grok 20.4.19** (re-measured on the same
-files).
+where stated **Grok 20.4.12**, **Grok 20.4.19**, or **Grok 21.1.0**
+(re-measured on the same files).
 
 ## Running The References For Measurement
 
@@ -31,6 +31,11 @@ files).
   1- to 16-bit streams exactly and fails at 24 bits. On the i5-14500 its t20
   decode of the common 2048x2048 stream is about 25% slower than 20.4.14 and
   20.4.12 at an unchanged t1, so benchmark records name the Grok version.
+- **Grok 21.1.0** (released 2026-12-01, the `grok-windows-latest.zip` of its
+  GitHub release) decodes z2000's HT files exactly as 20.4.19 does
+  (2026-12-07, the ten lossless, 9/7, `--qstep`, and `--rates` variants of
+  the 0.3.0-rc.1 check: lossless ones exact, the others within one LSB of
+  z2000's decode).
 
 ## What The Producers Cannot Emit
 
