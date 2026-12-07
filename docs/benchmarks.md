@@ -46,6 +46,29 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 tail streamed in row bands
+
+Base `0027b93`, interleaved `--timings` rounds of `decode-temp-jp2`
+(2048x2048 RGB, 8-bit), a host with about 25% background load, medians;
+"tail" is inverse DWT plus inverse MCT (the change times both as MCT):
+
+| Stream | Threads | Rounds | Base total | This change | Tail base -> this |
+| --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 20 | 40 | 29.22 ms | 26.36 ms | 6.61 -> 3.79 ms |
+| HT 9/7 | 12 | 40 | 40.36 ms | 39.08 ms | 6.84 -> 4.89 ms |
+| HT 9/7 | 8 | 40 | 36.86 ms | 33.55 ms | 7.11 -> 4.99 ms |
+| HT 9/7 | 4 | 40 | 39.28 ms | 33.97 ms | 6.82 -> 4.58 ms |
+| HT 9/7 | 2 | 40 | 62.15 ms | 65.29 ms | 7.59 -> 5.92 ms |
+| Part 1 9/7 | 20 | 12 | 71.31 ms | 72.41 ms | 4.26 -> 2.40 ms |
+| Part 1 9/7 | 8 | 12 | 124.93 ms | 123.40 ms | 4.45 -> 3.04 ms |
+
+Totals move with the block stage, which this change does not touch (a
+second HT two-thread run: block payload 43.76 against 47.12 ms, tail
+7.68 -> 5.56 ms). Bands per thread on 20 / 8 / 4 threads, tail with
+each worker allocating its own scratch: one band 5.09 / 5.60 / 5.45 ms, two 4.75 / 5.14 /
+6.27, four 4.73 / 4.83 / 4.58; one scratch block faulted in on the pool
+then took the 20-thread total from 27.97 to 25.40 ms.
+
 ## 2026-12-07: Intel Core i5-14500, 9/7 plane 0 finished in the pool only when it fits
 
 Base `862dfef`, interleaved `--timings` rounds, a host with about 25%

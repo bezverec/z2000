@@ -13238,8 +13238,10 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
         }
         const first = reconstruction.jobs[0];
         if (rgb8) |raster| {
-            if (header.mct != .none and header.bit_depth == 8 and options.threads <= 1) {
-                // One thread streams every level and the ICT row by row.
+            if (header.mct != .none and header.bit_depth == 8) {
+                // Every level of the unfinished planes and the inverse ICT
+                // row by row: on one thread top to bottom, on several in row
+                // bands.
                 if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
                 try reconstruction.checkShapes(header, 0);
                 const color_start = monotonicNs();
@@ -13249,21 +13251,8 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
                 const planes = reconstruction.reconstructed.planes;
                 var levels: [3]u8 = undefined;
                 for (&levels, tail_planes) |*plane_levels, tail| plane_levels.* = if (tail.len != 0) first.levels else 0;
-                return writeStrictRgb8Stream97(allocator, header, .{ planes[0], planes[1], planes[2] }, levels, first.x0, first.y0, raster);
-            }
-            if (header.mct != .none and header.bit_depth == 8) {
-                // As `finishStrictRgb8InBands`: the finest level of the
-                // unfinished planes and the inverse ICT run in row bands.
-                const has_finest = try wavelet.inverse97ParallelAllButFinest(std.heap.smp_allocator, tail_planes, first.width, first.height, first.levels, first.x0, first.y0, options.threads);
-                if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
-                try reconstruction.checkShapes(header, 0);
-                const color_start = monotonicNs();
-                defer if (timings) |t| {
-                    t.color_transform_ns += elapsedNs(color_start);
-                };
-                const planes = reconstruction.reconstructed.planes;
-                const pending = [3]bool{ tail_planes[0].len != 0, tail_planes[1].len != 0, tail_planes[2].len != 0 };
-                return writeStrictRgb8Bands(f32, allocator, header, .{ planes[0], planes[1], planes[2] }, pending, has_finest, first.x0, first.y0, options.threads, false, raster);
+                if (options.threads <= 1) return writeStrictRgb8Stream97(allocator, header, .{ planes[0], planes[1], planes[2] }, levels, first.x0, first.y0, raster);
+                return writeStrictRgb8Stream97Bands(allocator, header, .{ planes[0], planes[1], planes[2] }, levels, first.x0, first.y0, options.threads, raster);
             }
         }
         try wavelet.inverse97Parallel(std.heap.smp_allocator, tail_planes, first.width, first.height, first.levels, first.x0, first.y0, options.threads);
@@ -13399,28 +13388,23 @@ fn finishStrictRgb8InBands(
         t.color_transform_ns += elapsedNs(color_start);
     };
     const is_pending = [3]bool{ pending[0].len != 0, pending[1].len != 0, pending[2].len != 0 };
-    return writeStrictRgb8Bands(i32, allocator, header, .{ planes.planes[0], planes.planes[1], planes.planes[2] }, is_pending, has_finest, 0, 0, threads, saturate, raster);
+    return writeStrictRgb8Bands(allocator, header, .{ planes.planes[0], planes.planes[1], planes.planes[2] }, is_pending, has_finest, threads, saturate, raster);
 }
 
-/// The band pass of `finishStrictRgb8InBands` (reversible, `Sample` i32) or
-/// of the irreversible 8-bit RGB tail (`Sample` f32): in row bands on the
-/// pool, the finest wavelet level of each `pending` plane (the others are
-/// finished) and the inverse RCT or ICT straight into `raster`. `x0`, `y0`
-/// are the full-resolution origin; the reversible bands take it as zero.
+/// The band pass of `finishStrictRgb8InBands`: in row bands on the pool,
+/// the finest inverse 5/3 level of each `pending` plane (the others are
+/// finished) and the inverse RCT straight into `raster`.
 fn writeStrictRgb8Bands(
-    comptime Sample: type,
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
-    planes: [3][]Sample,
+    planes: [3][]i32,
     pending: [3]bool,
     has_finest: bool,
-    x0: u32,
-    y0: u32,
     threads: u8,
     saturate: bool,
     raster: *Rgb8Raster,
 ) !image.RgbImage {
-    const Bands = StrictRgb8Bands(Sample);
+    const Bands = StrictRgb8Bands;
     const width = header.width;
     const height = header.height;
     const out = try allocateRgb8Raster(allocator, raster, width, height);
@@ -13435,12 +13419,10 @@ fn writeStrictRgb8Bands(
         .planes = planes,
         .pending = pending,
         .slot_len = slot_len,
-        .scratch = try std.heap.smp_allocator.alloc(Sample, try std.math.mul(usize, slot_len, slot_count)),
+        .scratch = try std.heap.smp_allocator.alloc(i32, try std.math.mul(usize, slot_len, slot_count)),
         .busy = try std.heap.smp_allocator.alloc(std.atomic.Value(bool), slot_count),
         .width = width,
         .height = height,
-        .x0 = x0,
-        .y0 = y0,
         .has_finest = has_finest,
         .saturate = saturate,
         .out = out,
@@ -13473,6 +13455,102 @@ fn writeStrictRgb8Stream97(
     try streamStrictRgb8In97(wavelet.PlaneRows, allocator, header, sources, levels, x0, y0, raster);
     return rgb8ImageShell(allocator, header);
 }
+
+/// `writeStrictRgb8Stream97` on up to `threads` threads: each job streams
+/// every level and the ICT for its own band of rows (`Inverse97StreamOf.seek`
+/// four rows above it per level), so the planes are read once and no level
+/// is written back.
+fn writeStrictRgb8Stream97Bands(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    planes: [3][]const f32,
+    levels: [3]u8,
+    x0: u32,
+    y0: u32,
+    threads: usize,
+    raster: *Rgb8Raster,
+) !image.RgbImage {
+    const width = header.width;
+    const height = header.height;
+    const out = try allocateRgb8Raster(allocator, raster, width, height);
+    errdefer freeRgb8Raster(allocator, raster);
+    const Stream = wavelet.Inverse97Stream;
+    // A few bands per thread balance fast and slow cores; each band costs
+    // four extra rows per level.
+    const wanted = @max(1, @min(height, threads * rgb8_stream_bands_per_thread));
+    const band_rows = std.math.divCeil(usize, height, wanted) catch unreachable;
+    const band_count = std.math.divCeil(usize, height, band_rows) catch unreachable;
+    const Worker = struct {
+        planes: [3][]const f32,
+        levels: [3]u8,
+        x0: u32,
+        y0: u32,
+        width: usize,
+        height: usize,
+        band_rows: usize,
+        band_count: usize,
+        next_band: *std.atomic.Value(usize),
+        out: []u8,
+        scratch: []f32,
+        result: anyerror!void = {},
+
+        fn run(self: *@This()) void {
+            self.result = self.stream();
+        }
+
+        /// Bands in the order the workers take them, with one scratch.
+        fn stream(self: *@This()) !void {
+            const scratch_len = Stream.scratchLen(self.width);
+            const scratch = self.scratch;
+            const row_bytes = self.width * 3;
+            while (true) {
+                const band = self.next_band.fetchAdd(1, .monotonic);
+                if (band >= self.band_count) return;
+                const first = band * self.band_rows;
+                const end = @min(self.height, first + self.band_rows);
+                var streams: [3]Stream = undefined;
+                for (&streams, 0..) |*component_stream, component| {
+                    component_stream.* = try Stream.init(.{ .plane = self.planes[component], .stride = self.width }, self.width, self.height, self.levels[component], self.x0, self.y0, scratch[component * scratch_len ..][0..scratch_len]);
+                    component_stream.seek(first);
+                }
+                for (first..end) |row| {
+                    try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), self.out[row * row_bytes ..][0..row_bytes]);
+                }
+            }
+        }
+    };
+    var next_band = std.atomic.Value(usize).init(0);
+    const jobs = try allocator.alloc(Worker, @max(1, @min(threads, band_count)));
+    defer allocator.free(jobs);
+    // Every worker's stream scratch in one block, faulted in on the pool
+    // with the raster.
+    const worker_scratch = try std.math.mul(usize, 3, Stream.scratchLen(width));
+    const scratch = try std.heap.smp_allocator.alloc(f32, try std.math.mul(usize, jobs.len, worker_scratch));
+    defer worker_pool.deinitInBackground(SmpBuffer(f32){ .items = scratch });
+    worker_pool.touchPages(threads, &.{ out, std.mem.sliceAsBytes(scratch) });
+    for (jobs, 0..) |*job, index| {
+        job.* = .{
+            .planes = planes,
+            .levels = levels,
+            .x0 = x0,
+            .y0 = y0,
+            .width = width,
+            .height = height,
+            .band_rows = band_rows,
+            .band_count = band_count,
+            .next_band = &next_band,
+            .out = out,
+            .scratch = scratch[index * worker_scratch ..][0..worker_scratch],
+        };
+    }
+    if (jobs.len < 2 or !worker_pool.runJobs(Worker, jobs, Worker.run)) {
+        for (jobs) |*job| job.run();
+    }
+    for (jobs) |job| try job.result;
+    return rgb8ImageShell(allocator, header);
+}
+
+const rgb8_stream_bands_per_thread = 4;
 
 /// `writeStrictRgb8Stream97` from rows that `sources` give
 /// (`wavelet.Inverse97StreamOf`).
@@ -13798,106 +13876,82 @@ const StrictLazyRows97 = struct {
 };
 
 /// The bands of `writeStrictRgb8Bands`, each on a free scratch slot.
-fn StrictRgb8Bands(comptime Sample: type) type {
-    const reversible = Sample == i32;
-    return struct {
-        const Self = @This();
+const StrictRgb8Bands = struct {
+    const Self = @This();
 
-        planes: [3][]Sample,
-        pending: [3]bool,
-        width: usize,
-        height: usize,
-        x0: u32,
-        y0: u32,
-        has_finest: bool,
-        saturate: bool,
-        out: []u8,
-        results: []BandError!void,
-        /// Per slot: reversible, the band's rows of each unfinished plane,
-        /// then the finest-level scratch; irreversible, the finest-level
-        /// scratch (which holds the band's rows) of each unfinished plane.
-        slot_len: usize,
-        scratch: []Sample,
-        busy: []std.atomic.Value(bool),
+    planes: [3][]i32,
+    pending: [3]bool,
+    width: usize,
+    height: usize,
+    has_finest: bool,
+    saturate: bool,
+    out: []u8,
+    results: []BandError!void,
+    /// Per slot: the band's rows of each unfinished plane, then the
+    /// finest-level scratch.
+    slot_len: usize,
+    scratch: []i32,
+    busy: []std.atomic.Value(bool),
 
-        const BandError = std.mem.Allocator.Error || color.ColorError;
-        const band_rows = rgb8_band_rows;
+    const BandError = std.mem.Allocator.Error || color.ColorError;
+    const band_rows = rgb8_band_rows;
 
-        fn slotLen(width: usize, pending_count: usize) usize {
-            return if (reversible)
-                pending_count * band_rows * width + wavelet_int.finestRowsScratchLen(width, band_rows)
-            else
-                pending_count * wavelet.finest97RowsScratchLen(width, band_rows);
-        }
+    fn slotLen(width: usize, pending_count: usize) usize {
+        return pending_count * band_rows * width + wavelet_int.finestRowsScratchLen(width, band_rows);
+    }
 
-        fn deinit(self: *Self) void {
-            // Many threads touched the scratch; unmapping it waits for all of
-            // them, so it goes to a background thread.
-            worker_pool.deinitInBackground(SmpBuffer(Sample){ .items = self.scratch });
-            std.heap.smp_allocator.free(self.busy);
-            std.heap.smp_allocator.free(self.results);
-        }
+    fn deinit(self: *Self) void {
+        // Many threads touched the scratch; unmapping it waits for all of
+        // them, so it goes to a background thread.
+        worker_pool.deinitInBackground(SmpBuffer(i32){ .items = self.scratch });
+        std.heap.smp_allocator.free(self.busy);
+        std.heap.smp_allocator.free(self.results);
+    }
 
-        fn run(context: *anyopaque, index: usize) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            self.results[index] = self.band(index);
-        }
+    fn run(context: *anyopaque, index: usize) void {
+        const self: *Self = @ptrCast(@alignCast(context));
+        self.results[index] = self.band(index);
+    }
 
-        fn band(self: *Self, index: usize) BandError!void {
-            const slot_index = self.claimSlot();
-            defer self.busy[slot_index].store(false, .release);
-            const width = self.width;
-            const slot_buffer = self.scratch[slot_index * self.slot_len ..][0..self.slot_len];
-            const first_row = index * band_rows;
-            const end_row = @min(self.height, first_row + band_rows);
-            const pixels = (end_row - first_row) * width;
-            const out = self.out[first_row * width * 3 ..][0 .. pixels * 3];
-            var next_buffer: usize = 0;
-            if (reversible) {
-                const band_len = band_rows * width;
-                var pending_count: usize = 0;
-                for (self.pending) |is_pending| pending_count += @intFromBool(is_pending);
-                const scratch = slot_buffer[pending_count * band_len ..];
-                var sources: [3][]i32 = undefined;
-                for (&sources, 0..) |*source, component| {
-                    if (self.pending[component]) {
-                        const rows = slot_buffer[next_buffer * band_len ..][0..pixels];
-                        next_buffer += 1;
-                        wavelet_int.inverse53FinestRows(self.planes[component], width, self.height, self.has_finest, first_row, end_row, rows, scratch);
-                        source.* = rows;
-                    } else {
-                        source.* = self.planes[component][first_row * width ..][0..pixels];
-                    }
-                }
-                try color.inverseRctBandInto8(sources[0], sources[1], sources[2], out, self.saturate);
+    fn band(self: *Self, index: usize) BandError!void {
+        const slot_index = self.claimSlot();
+        defer self.busy[slot_index].store(false, .release);
+        const width = self.width;
+        const slot_buffer = self.scratch[slot_index * self.slot_len ..][0..self.slot_len];
+        const first_row = index * band_rows;
+        const end_row = @min(self.height, first_row + band_rows);
+        const pixels = (end_row - first_row) * width;
+        const out = self.out[first_row * width * 3 ..][0 .. pixels * 3];
+        const band_len = band_rows * width;
+        var pending_count: usize = 0;
+        for (self.pending) |is_pending| pending_count += @intFromBool(is_pending);
+        const scratch = slot_buffer[pending_count * band_len ..];
+        var next_buffer: usize = 0;
+        var sources: [3][]i32 = undefined;
+        for (&sources, 0..) |*source, component| {
+            if (self.pending[component]) {
+                const rows = slot_buffer[next_buffer * band_len ..][0..pixels];
+                next_buffer += 1;
+                wavelet_int.inverse53FinestRows(self.planes[component], width, self.height, self.has_finest, first_row, end_row, rows, scratch);
+                source.* = rows;
             } else {
-                const plane_scratch_len = wavelet.finest97RowsScratchLen(width, band_rows);
-                var sources: [3][]const f32 = undefined;
-                for (&sources, 0..) |*source, component| {
-                    if (self.pending[component]) {
-                        const scratch = slot_buffer[next_buffer * plane_scratch_len ..][0..plane_scratch_len];
-                        next_buffer += 1;
-                        source.* = wavelet.inverse97FinestRows(self.planes[component], width, self.height, self.x0, self.y0, self.has_finest, first_row, end_row, scratch);
-                    } else {
-                        source.* = self.planes[component][first_row * width ..][0..pixels];
-                    }
-                }
-                try color.inverseIctBandInto8(sources[0], sources[1], sources[2], out);
+                source.* = self.planes[component][first_row * width ..][0..pixels];
             }
         }
+        try color.inverseRctBandInto8(sources[0], sources[1], sources[2], out, self.saturate);
+    }
 
-        /// More threads than slots can only come from a pool started larger
-        /// by an earlier decode; they wait for a slot.
-        fn claimSlot(self: *Self) usize {
-            while (true) {
-                for (self.busy, 0..) |*busy, index| {
-                    if (busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return index;
-                }
-                std.atomic.spinLoopHint();
+    /// More threads than slots can only come from a pool started larger
+    /// by an earlier decode; they wait for a slot.
+    fn claimSlot(self: *Self) usize {
+        while (true) {
+            for (self.busy, 0..) |*busy, index| {
+                if (busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return index;
             }
+            std.atomic.spinLoopHint();
         }
-    };
-}
+    }
+};
 
 /// Allocates `raster.bytes` (prefix, three bytes per pixel, suffix) and
 /// returns the pixel part.

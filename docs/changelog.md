@@ -5,6 +5,25 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Several-Thread 8-Bit 9/7 Tail Streamed In Row Bands (0.3.0 line)
+
+- On several threads an 8-bit RGB 9/7 ICT decode no longer runs the
+  coarser inverse 9/7 levels of the unfinished planes in place on the
+  pool and then each band's finest level and the inverse ICT: each job
+  streams every level and the ICT for its own band of rows
+  (`wavelet.Inverse97Stream` with the new `seek`, which starts each level
+  four rows, the lifting reach, above the rows it delivers), four bands
+  per thread taken from a shared counter, so the planes are read once and
+  no level is written back. The workers' stream scratch is one block,
+  faulted in on the pool with the raster (per-band scratch allocations
+  stalled the workers on page faults). One thread keeps its top-to-bottom
+  stream. `wavelet.inverse97ParallelAllButFinest` and
+  `wavelet.inverse97FinestRows` are gone; the band driver they fed is
+  reversible only. Output unchanged (165 decodes on 1, 3, and 20 threads,
+  16 Kakadu streams and the lossy HT and Part 1 images on 2 to 20 threads
+  byte-identical). Inverse DWT and ICT of the lossy HT image: 6.6 to
+  3.8 ms on 20 threads, 7.1 to 5.0 on 8, 6.8 to 4.6 on 4.
+
 ### 9/7 Plane 0 Finished In The Block Pool Only When It Fits (0.3.0 line)
 
 - On several threads the block pool no longer always gives the first
