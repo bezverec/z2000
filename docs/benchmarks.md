@@ -46,6 +46,24 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, every 9/7 level streamed on one thread
+
+Same files and method as the entry below, a quiet host, 20 rounds (HT)
+and 8 (Part 1); base `9b34e75`, then the finest level streamed
+(`a6a3d95`), then every level:
+
+| Stream | Inverse DWT | Inverse MCT | Total |
+| --- | --- | --- | --- |
+| HT 9/7 | 16.87 / 4.03 / 0 ms | 5.52 / 11.22 / 13.50 ms | 91.8 / 84.4 / 81.9 ms |
+| Part 1 9/7 | 15.96 / - / 0 ms | 5.40 / - / 13.69 ms | 562.2 / - / 560.0 ms (minimum 555.3 -> 549.0) |
+
+All synthesis now counts as MCT time. Rejected: storing the inverse ICT's
+and RCT's RGB bytes through one 24-byte shuffle per eight pixels instead
+of 24 scalar stores (HT 9/7 MCT 11.14 -> 11.16 ms, lossless HT 3.42 ->
+3.34 ms at one thread, 2.62 -> 2.54 at twenty: noise); faulting the
+planes in with `VirtualLock` (48 MB: 15-23 ms against 8-11 ms for the
+page-by-page touches, in a microbenchmark under load).
+
 ## 2026-12-07: Intel Core i5-14500, streamed 9/7 finest level on one thread
 
 Base `9b34e75`, `bench-rgb-2048.tif` coded with `--ht --transform 9-7`

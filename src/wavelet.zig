@@ -492,10 +492,16 @@ fn liftSplitOddInterleaveScaled(comptime scaled: bool, data: []f32, even: []cons
 /// copying, transforming, and scaling the row in three passes.
 fn inverse97RowScaled(dest: []f32, source: []const f32, scratch: []f32, scale: f32) void {
     const even_count = (source.len + 1) / 2;
-    const even = scratch[0..even_count];
-    const odd = scratch[even_count..source.len];
-    scaleSplitInto(even, source[0..even_count], dwt97_k);
-    scaleSplitInto(odd, source[even_count..], dwt97_inv_k);
+    inverse97RowScaledSplit(dest, source[0..even_count], source[even_count..], scratch, scale);
+}
+
+/// `inverse97RowScaled` of the row whose low half is `low` and high half
+/// `high`.
+fn inverse97RowScaledSplit(dest: []f32, low: []const f32, high: []const f32, scratch: []f32, scale: f32) void {
+    const even = scratch[0..low.len];
+    const odd = scratch[low.len..][0..high.len];
+    scaleSplitInto(even, low, dwt97_k);
+    scaleSplitInto(odd, high, dwt97_inv_k);
     liftSplitEven(even, odd, -dwt97_delta);
     liftSplitOdd(even, odd, -dwt97_gamma);
     liftSplitEven(even, odd, -dwt97_beta);
@@ -1372,96 +1378,138 @@ pub fn inverse97FinestRows(
     return window[(first_row - lo) * width ..][0 .. band_rows * width];
 }
 
-/// Rows of `Finest97Stream.ring`: a row is read by the lifting steps until
-/// five rows after it have been loaded.
-const finest97_ring_rows = 8;
+/// Rows of a level's ring in `Inverse97Stream`: a row is read by the
+/// lifting steps until five rows after it have been loaded.
+const stream97_ring_rows = 8;
 
-/// Scratch `Finest97Stream` needs.
-pub fn finest97StreamScratchLen(width: usize) usize {
-    return width * (finest97_ring_rows + 1);
-}
-
-/// A plane's finest inverse 9/7 level row by row, top to bottom, given the
-/// plane after `inverse97ParallelAllButFinest` (`has_finest` is what that
-/// returned). Row `t` of the level is loaded (the horizontal pass and the
-/// column scaling, as `inverse97FinestRows`) once row `t - 1` is out, and
-/// lifting step `s` then runs on row `t - s` when the step updates that
-/// row's parity: its neighbours have had step `s - 1` by then, so every row
-/// gets the operations of the in-place transform in their order and the
-/// rows come out identical, while only eight rows are held. The plane is
-/// only read.
-pub const Finest97Stream = struct {
+/// The whole inverse 9/7 of a plane row by row, top to bottom, the plane
+/// only read. Each level (`Level`) loads row `t` of its region (the
+/// horizontal pass and the column scaling) once row `t - 1` is out, taking
+/// a low row's low-pass half from the next coarser level's output and the
+/// rest from the plane; lifting step `s` then runs on row `t - s` when the
+/// step updates that row's parity, its neighbours having had step `s - 1`
+/// by then. So every sample gets the operations of the in-place transform
+/// (`inverse2DOrigin`, `inverse97Parallel`) in their order, and the rows
+/// come out identical, with eight rows per level held.
+pub const Inverse97Stream = struct {
     plane: []const f32,
-    width: usize,
-    height: usize,
-    x0: u32,
-    y0: u32,
-    has_finest: bool,
-    /// `finest97StreamScratchLen(width)` samples: the ring of rows, then
-    /// one row of line scratch.
-    scratch: []f32,
-    /// The next row to load.
-    time: usize = 0,
+    /// The plane's row stride: its full width.
+    stride: usize,
+    levels: [32]Level = undefined,
+    /// Levels with a region; level 0 is the finest.
+    level_count: usize = 0,
+    scratch: []f32 = &.{},
 
-    pub fn init(plane: []const f32, width: usize, height: usize, x0: u32, y0: u32, has_finest: bool, scratch: []f32) Finest97Stream {
-        std.debug.assert(scratch.len >= finest97StreamScratchLen(width));
-        return .{ .plane = plane, .width = width, .height = height, .x0 = x0, .y0 = y0, .has_finest = has_finest, .scratch = scratch };
+    const Level = struct {
+        shape: LevelShape,
+        /// `stream97_ring_rows` rows, then one row of line scratch.
+        ring: []f32,
+        /// The next row to load.
+        time: usize = 0,
+    };
+
+    /// Scratch for a plane of `width` columns.
+    pub fn scratchLen(width: usize) usize {
+        // A level is at most half its finer one plus a column.
+        return (stream97_ring_rows + 1) * (2 * width + 32);
     }
 
-    fn ringRow(self: *const Finest97Stream, index: usize) []f32 {
-        return self.scratch[(index % finest97_ring_rows) * self.width ..][0..self.width];
-    }
-
-    /// Row `row` of the level, with rows `0..row` asked for before it, in
-    /// order. The slice stays valid until the next call.
-    pub fn next(self: *Finest97Stream, row: usize) []const f32 {
-        std.debug.assert(row < self.height);
-        const width = self.width;
-        if (!self.has_finest) return self.plane[row * width ..][0..width];
-        const line = self.scratch[finest97_ring_rows * width ..][0..width];
-        if (self.height < 2) {
-            // The column pass of a single row is the one-sample rule alone.
-            const out = self.ringRow(0);
-            @memcpy(out, self.plane[0..width]);
-            inverse1DOrigin(out, line, .irreversible_9_7, self.x0);
-            if ((self.y0 & 1) == 1) {
-                for (out) |*value| value.* = value.* / 2.0;
-            }
-            return out;
+    /// `scratch` holds `scratchLen(width)` samples; `levels` 0 streams the
+    /// plane's rows as they are.
+    pub fn init(plane: []const f32, width: usize, height: usize, levels: u8, x0: u32, y0: u32, scratch: []f32) TransformError!Inverse97Stream {
+        if (width == 0 or height == 0 or plane.len != width * height) return TransformError.InvalidDimensions;
+        if (levels > 32) return TransformError.TooManyLevels;
+        if (scratch.len < scratchLen(width)) return TransformError.InvalidDimensions;
+        var self = Inverse97Stream{ .plane = plane, .stride = width, .scratch = scratch };
+        var shape = LevelShape{ .width = width, .height = height, .x0 = x0, .y0 = y0 };
+        var used: usize = 0;
+        // See `inverse2DReducedOrigin`: every signalled level is descended,
+        // and an empty region synthesizes to itself, as do the coarser
+        // ones inside it.
+        for (0..levels) |_| {
+            if (shape.width == 0 or shape.height == 0) break;
+            const ring_len = (stream97_ring_rows + 1) * shape.width;
+            self.levels[self.level_count] = .{ .shape = shape, .ring = scratch[used..][0..ring_len] };
+            used += ring_len;
+            self.level_count += 1;
+            shape = .{
+                .width = lowCountOrigin(shape.width, shape.x0),
+                .height = lowCountOrigin(shape.height, shape.y0),
+                .x0 = ceilDiv2(shape.x0),
+                .y0 = ceilDiv2(shape.y0),
+            };
         }
-        const height = self.height;
-        const origin_odd = (self.y0 & 1) == 1;
+        return self;
+    }
+
+    /// Row `row` of the synthesized plane, with rows `0..row` asked for
+    /// before it, in order. The slice stays valid until the next call.
+    pub fn next(self: *Inverse97Stream, row: usize) []const f32 {
+        if (self.level_count == 0) return self.plane[row * self.stride ..][0..self.stride];
+        return self.levelRow(0, row);
+    }
+
+    fn ringRow(level: *const Level, index: usize) []f32 {
+        return level.ring[(index % stream97_ring_rows) * level.shape.width ..][0..level.shape.width];
+    }
+
+    /// Row `row` of level `index`'s output (its region of the plane after
+    /// the in-place transform's level).
+    fn levelRow(self: *Inverse97Stream, index: usize, row: usize) []const f32 {
+        const level = &self.levels[index];
+        const shape = level.shape;
+        const width = shape.width;
+        const height = shape.height;
+        std.debug.assert(row < height);
+        const line = level.ring[stream97_ring_rows * width ..][0..width];
+        const origin_odd = (shape.y0 & 1) == 1;
         const low_parity: usize = @intFromBool(origin_odd);
         const high_parity = 1 - low_parity;
-        const low_count = if (origin_odd) height / 2 else (height + 1) / 2;
+        const low_count = lowCountOrigin(height, shape.y0);
+        const low_width = lowCountOrigin(width, shape.x0);
         const coefficients = [4]f32{ -dwt97_delta, -dwt97_gamma, -dwt97_beta, -dwt97_alpha };
-        // Row `row` has had its last step once row `row + 4` is loaded (or
-        // every row is).
-        while (self.time <= row + 4 and self.time < height + 4) : (self.time += 1) {
-            const t = self.time;
+        // With one row the column pass is the one-sample rule alone, at
+        // load time; otherwise row `row` has had its last step once row
+        // `row + 4` is loaded (or every row is).
+        const lag: usize = if (height < 2) 0 else 4;
+        while (level.time <= row + lag and level.time < height + lag) : (level.time += 1) {
+            const t = level.time;
             if (t < height) {
-                const source = if ((t & 1) == low_parity) t / 2 else low_count + t / 2;
-                const out = self.ringRow(t);
-                const scale = if ((t & 1) == low_parity) dwt97_k else dwt97_inv_k;
-                if ((self.x0 & 1) == 0 and width >= 2) {
-                    inverse97RowScaled(out, self.plane[source * width ..][0..width], line, scale);
+                const low = (t & 1) == low_parity;
+                const source_row = if (low) t / 2 else low_count + t / 2;
+                const source = self.plane[source_row * self.stride ..][0..width];
+                // A low row's low-pass half is the coarser level's output.
+                const coarse: []const f32 = if (low and index + 1 < self.level_count)
+                    self.levelRow(index + 1, t / 2)
+                else
+                    source[0..low_width];
+                const out = ringRow(level, t);
+                const scale: f32 = if (height < 2)
+                    (if (origin_odd) 0.5 else 1.0)
+                else if (low) dwt97_k else dwt97_inv_k;
+                if ((shape.x0 & 1) == 0 and width >= 2) {
+                    inverse97RowScaledSplit(out, coarse, source[low_width..], line, scale);
                 } else {
-                    @memcpy(out, self.plane[source * width ..][0..width]);
-                    inverse1DOrigin(out, line, .irreversible_9_7, self.x0);
-                    for (out) |*value| value.* *= scale;
+                    @memcpy(out[0..low_width], coarse);
+                    @memcpy(out[low_width..], source[low_width..]);
+                    inverse1DOrigin(out, line, .irreversible_9_7, shape.x0);
+                    if (height >= 2 or origin_odd) {
+                        for (out) |*value| value.* *= scale;
+                    }
                 }
             }
+            if (height < 2) continue;
             inline for (coefficients, 1..) |coefficient, s| {
                 const parity = if (s & 1 == 1) low_parity else high_parity;
                 if (t >= s and t - s < height and ((t - s) & 1) == parity) {
-                    const index = t - s;
-                    const left_index = if (index > 0) index - 1 else 1;
-                    const right_index = if (index + 1 < height) index + 1 else index - 1;
-                    liftRow(self.ringRow(index), self.ringRow(left_index), self.ringRow(right_index), coefficient);
+                    const target = t - s;
+                    const left_index = if (target > 0) target - 1 else 1;
+                    const right_index = if (target + 1 < height) target + 1 else target - 1;
+                    liftRow(ringRow(level, target), ringRow(level, left_index), ringRow(level, right_index), coefficient);
                 }
             }
         }
-        return self.ringRow(row);
+        return ringRow(level, row);
     }
 };
 

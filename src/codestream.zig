@@ -13219,10 +13219,22 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
         }
         const first = reconstruction.jobs[0];
         if (rgb8) |raster| {
+            if (header.mct != .none and header.bit_depth == 8 and options.threads <= 1) {
+                // One thread streams every level and the ICT row by row.
+                if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
+                try reconstruction.checkShapes(header, 0);
+                const color_start = monotonicNs();
+                defer if (timings) |t| {
+                    t.color_transform_ns += elapsedNs(color_start);
+                };
+                const planes = reconstruction.reconstructed.planes;
+                var levels: [3]u8 = undefined;
+                for (&levels, tail_planes) |*plane_levels, tail| plane_levels.* = if (tail.len != 0) first.levels else 0;
+                return writeStrictRgb8Stream97(allocator, header, .{ planes[0], planes[1], planes[2] }, levels, first.x0, first.y0, raster);
+            }
             if (header.mct != .none and header.bit_depth == 8) {
                 // As `finishStrictRgb8InBands`: the finest level of the
-                // unfinished planes and the inverse ICT run in row bands (on
-                // one thread, row by row).
+                // unfinished planes and the inverse ICT run in row bands.
                 const has_finest = try wavelet.inverse97ParallelAllButFinest(std.heap.smp_allocator, tail_planes, first.width, first.height, first.levels, first.x0, first.y0, options.threads);
                 if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
                 try reconstruction.checkShapes(header, 0);
@@ -13394,21 +13406,6 @@ fn writeStrictRgb8Bands(
     const height = header.height;
     const out = try allocateRgb8Raster(allocator, raster, width, height);
     errdefer freeRgb8Raster(allocator, raster);
-    if (Sample == f32 and threads <= 1) {
-        // One thread streams the finest level row by row: no context rows
-        // to repeat, and only eight rows per plane in the cache.
-        const scratch_len = wavelet.finest97StreamScratchLen(width);
-        const scratch = try allocator.alloc(f32, 3 * scratch_len);
-        defer allocator.free(scratch);
-        var streams: [3]wavelet.Finest97Stream = undefined;
-        for (&streams, 0..) |*stream, component| {
-            stream.* = wavelet.Finest97Stream.init(planes[component], width, height, x0, y0, has_finest and pending[component], scratch[component * scratch_len ..][0..scratch_len]);
-        }
-        for (0..height) |row| {
-            try color.inverseIctBandInto8(streams[0].next(row), streams[1].next(row), streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
-        }
-        return rgb8ImageShell(allocator, header);
-    }
     // One scratch slot per thread that can run a band, carved from a single
     // allocation: per-slot buffers cost a mapping and an unmapping each.
     var pending_count: usize = 0;
@@ -13436,6 +13433,36 @@ fn writeStrictRgb8Bands(
         for (0..bands.results.len) |index| Bands.run(&bands, index);
     }
     for (bands.results) |result| try result;
+    return rgb8ImageShell(allocator, header);
+}
+
+/// The inverse 9/7 of the planes (`levels` each; 0 for a plane already
+/// synthesized) and the inverse ICT into `raster`, row by row on the
+/// calling thread (`wavelet.Inverse97Stream`): no plane is written, and
+/// each is read once.
+fn writeStrictRgb8Stream97(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    planes: [3][]const f32,
+    levels: [3]u8,
+    x0: u32,
+    y0: u32,
+    raster: *Rgb8Raster,
+) !image.RgbImage {
+    const width = header.width;
+    const height = header.height;
+    const out = try allocateRgb8Raster(allocator, raster, width, height);
+    errdefer freeRgb8Raster(allocator, raster);
+    const scratch_len = wavelet.Inverse97Stream.scratchLen(width);
+    const scratch = try allocator.alloc(f32, try std.math.mul(usize, 3, scratch_len));
+    defer allocator.free(scratch);
+    var streams: [3]wavelet.Inverse97Stream = undefined;
+    for (&streams, 0..) |*stream, component| {
+        stream.* = try wavelet.Inverse97Stream.init(planes[component], width, height, levels[component], x0, y0, scratch[component * scratch_len ..][0..scratch_len]);
+    }
+    for (0..height) |row| {
+        try color.inverseIctBandInto8(streams[0].next(row), streams[1].next(row), streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
+    }
     return rgb8ImageShell(allocator, header);
 }
 

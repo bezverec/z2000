@@ -14054,6 +14054,7 @@ test "inverse 9/7 finest level and ICT in row bands match the full-plane passes"
             for ([_]u8{ 0, 1, 2, 6 }) |levels| {
                 var reference: [3][]f32 = undefined;
                 var banded: [3][]f32 = undefined;
+                var original: [3][]f32 = undefined;
                 var seed: u32 = @intCast(width * 31 + height * 977 + levels + origin[0] * 7 + origin[1] * 13);
                 for (0..3) |c| {
                     reference[c] = try allocator.alloc(f32, width * height);
@@ -14062,10 +14063,12 @@ test "inverse 9/7 finest level and ICT in row bands match the full-plane passes"
                         sample.* = @as(f32, @floatFromInt(@as(i32, @intCast((seed >> 12) & 0x7ff)) - 1024)) * 0.1 + @as(f32, @floatFromInt(index % 7));
                     }
                     banded[c] = try allocator.dupe(f32, reference[c]);
+                    original[c] = try allocator.dupe(f32, reference[c]);
                 }
                 defer for (0..3) |c| {
                     allocator.free(reference[c]);
                     allocator.free(banded[c]);
+                    allocator.free(original[c]);
                 };
                 // Plane 1 is finished already, as the decode pool leaves it.
                 const none: []f32 = &.{};
@@ -14097,16 +14100,18 @@ test "inverse 9/7 finest level and ICT in row bands match the full-plane passes"
                     try std.testing.expectEqualSlices(u8, expected, out);
                 }
 
-                // Row by row, as one thread streams it.
-                const stream_len = wavelet.finest97StreamScratchLen(width);
-                const stream_scratch = try allocator.alloc(f32, 2 * stream_len);
+                // Every level row by row from the untransformed plane, as one
+                // thread streams it; the plane stays as it was.
+                const stream_len = wavelet.Inverse97Stream.scratchLen(width);
+                const stream_scratch = try allocator.alloc(f32, stream_len);
                 defer allocator.free(stream_scratch);
-                var y_stream = wavelet.Finest97Stream.init(banded[0], width, height, origin[0], origin[1], has_finest, stream_scratch[0..stream_len]);
-                var cr_stream = wavelet.Finest97Stream.init(banded[2], width, height, origin[0], origin[1], has_finest, stream_scratch[stream_len..]);
+                const untouched = try allocator.dupe(f32, original[0]);
+                defer allocator.free(untouched);
+                var stream = try wavelet.Inverse97Stream.init(original[0], width, height, levels, origin[0], origin[1], stream_scratch);
                 for (0..height) |row| {
-                    try std.testing.expectEqualSlices(f32, reference[0][row * width ..][0..width], y_stream.next(row));
-                    try std.testing.expectEqualSlices(f32, reference[2][row * width ..][0..width], cr_stream.next(row));
+                    try std.testing.expectEqualSlices(f32, reference[0][row * width ..][0..width], stream.next(row));
                 }
+                try std.testing.expectEqualSlices(f32, untouched, original[0]);
             }
         }
     }

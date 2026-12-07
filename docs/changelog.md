@@ -17,6 +17,13 @@ entries are grouped by development milestone rather than semantic version.
   against the in-place transform for nine sizes, four origins, four
   level counts; 90 HT and Part 1 9/7 decodes byte-identical). Inverse
   DWT and ICT of the lossy HT image take 17.5 ms at one thread (was 23.6).
+- The coarser levels stream too: each level takes a low row's low-pass
+  half from the next coarser level's output row as it loads it, so on one
+  thread no 9/7 level writes the coefficient planes any more, and the
+  plane rows are read once. Output unchanged (the unit test now streams
+  every level from the untransformed plane); inverse DWT and ICT of the
+  lossy HT image 13.5 ms at one thread, the decode 81.9 ms (`--timings`,
+  was 91.8 before the finest level streamed).
 
 ## 0.3.0-rc.1 — 2026-12-07
 
