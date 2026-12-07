@@ -38896,6 +38896,56 @@ test "JP2-to-TIFF conversion dispatch streams every bounded layout" {
     }
 }
 
+test "one-thread 8-bit 9/7 JP2-to-TIFF conversion streams the same file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const width = 150;
+    const height = 131;
+    var samples: [width * height * 3]u16 = undefined;
+    for (&samples, 0..) |*sample, index| {
+        const pixel = index / 3;
+        sample.* = @intCast(((pixel % width) * 3 + (pixel / width) * 2 + (index % 3) * 40 + (index * 7919) % 13) % 256);
+    }
+    var icc = [_]u8{ 1, 2, 3, 4, 5 };
+    var case_index: usize = 0;
+    for ([_]?[]u8{ null, &icc }) |icc_profile| {
+        for ([_]bool{ false, true }) |high_throughput| {
+            defer case_index += 1;
+            const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = &samples, .icc_profile = icc_profile };
+            const encoded = try codestream.encodeLosslessWithOptions(allocator, rgb, .{
+                .levels = 3,
+                .mct = .ict,
+                .transform = .irreversible_9_7,
+                .quantization = .scalar_expounded,
+                .high_throughput = high_throughput,
+                .block_width = 32,
+                .block_height = 32,
+            });
+            defer allocator.free(encoded);
+            const wrapped = try jp2.wrapRgbCodestream(allocator, rgb, encoded);
+            defer allocator.free(wrapped);
+
+            var files: [2][]u8 = undefined;
+            var loaded: usize = 0;
+            defer for (files[0..loaded]) |file| allocator.free(file);
+            for ([_]u8{ 1, 2 }, 0..) |threads, index| {
+                var path_buffers: [2][160]u8 = undefined;
+                const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+                const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/rgb8-{}-{}.tif", .{ directory, case_index, threads });
+                const result = try convert.jp2ToTiff(io, allocator, wrapped, path, .{ .threads = threads }, false, false);
+                // One thread streams the rows; several fill the whole raster.
+                try std.testing.expectEqual(threads == 1, result.streamed);
+                files[index] = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+                loaded += 1;
+            }
+            try std.testing.expectEqualSlices(u8, files[1], files[0]);
+        }
+    }
+}
+
 test "streamed palette TIFF conversion matches the whole-raster expansion" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

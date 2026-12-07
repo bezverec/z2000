@@ -337,6 +337,8 @@ fn jp2ToTiffParsed(
     const decode_start = clock.monotonicNs();
     var rgb8_raster = codestream.Rgb8Raster{};
     defer allocator.free(rgb8_raster.bytes);
+    var file_rows: ?Rgb8FileRows = null;
+    defer if (file_rows) |*rows| rows.deinit();
     var decoded: tiff.DecodedImage = if (info.has_palette) palette: {
         var indexed = if (collect_decode_timings)
             try codestream.decodeLosslessGrayWithOptionsProfiled(allocator, j2k, options, &decode_timings)
@@ -440,6 +442,19 @@ fn jp2ToTiffParsed(
                     .prefix_len = try tiff.rgbRasterOffset(info.width, info.height, 8, icc_len),
                     .suffix_len = icc_len,
                 };
+                // On one thread a decode that produces rows top to bottom
+                // writes the file band by band as they come, which happens
+                // only once the tile-part audit has passed.
+                if (options.threads <= 1) {
+                    try audit.finish();
+                    file_rows = .{
+                        .io = io,
+                        .allocator = allocator,
+                        .path = output_path,
+                        .icc_profile = try jp2.extractParsedIccProfile(allocator, bytes, info),
+                    };
+                    rgb8_raster.rows = file_rows.?.sink();
+                }
                 rgb_options.rgb8_raster = &rgb8_raster;
             }
             break :rgb .{ .rgb = if (collect_decode_timings)
@@ -496,7 +511,9 @@ fn jp2ToTiffParsed(
 
     const write_start = clock.monotonicNs();
     switch (decoded) {
-        .rgb => |rgb| if (rgb8_raster.bytes.len != 0)
+        .rgb => |rgb| if (rgb8_raster.streamed)
+            try file_rows.?.finish()
+        else if (rgb8_raster.bytes.len != 0)
             try tiff.writeRgb8Raster(io, allocator, rgb8_raster.bytes, rgb.width, rgb.height, rgb.icc_profile, output_path)
         else
             try tiff.writeRgbThreaded(io, allocator, rgb, output_path, options.threads),
@@ -519,11 +536,48 @@ fn jp2ToTiffParsed(
         .info = info,
         .width = output_dimensions[0],
         .height = output_dimensions[1],
-        .streamed = false,
+        .streamed = rgb8_raster.streamed,
         .timings = command_timings,
         .decode_timings = decode_timings,
     };
 }
+
+/// `codestream.Rgb8RowSink` onto a `tiff.RgbBandWriter` created at the
+/// first band, with the image's size from the decoder.
+const Rgb8FileRows = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    icc_profile: ?[]u8,
+    writer: ?tiff.RgbBandWriter = null,
+
+    fn sink(self: *Rgb8FileRows) codestream.Rgb8RowSink {
+        return .{ .context = self, .write = write };
+    }
+
+    fn write(context: *anyopaque, width: usize, height: usize, rows: []const u8) anyerror!void {
+        const self: *Rgb8FileRows = @ptrCast(@alignCast(context));
+        if (self.writer == null) {
+            self.writer = try tiff.RgbBandWriter.init(self.io, self.allocator, self.path, width, height, 8, self.icc_profile);
+        }
+        const writer = &self.writer.?;
+        if (writer.layout.width != width or writer.layout.height != height) return tiff.TiffError.InvalidTagValue;
+        try writer.writeRows8(rows);
+    }
+
+    /// Appends the ICC profile and closes the file; fails unless every row
+    /// was written.
+    fn finish(self: *Rgb8FileRows) !void {
+        const writer = if (self.writer) |*writer| writer else return tiff.TiffError.InvalidTagValue;
+        try writer.finish();
+    }
+
+    fn deinit(self: *Rgb8FileRows) void {
+        if (self.writer) |*writer| writer.deinit();
+        if (self.icc_profile) |profile| self.allocator.free(profile);
+        self.* = undefined;
+    }
+};
 
 /// Expands each one-component index band through the JP2 palette and appends
 /// the resulting RGB rows to a streaming TIFF writer. The palette table is a

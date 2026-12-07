@@ -451,6 +451,21 @@ pub const RgbBandWriter = struct {
         self.rows_written += rows;
     }
 
+    /// `writeRows` of an 8-bit image's rows already in file order: three
+    /// bytes per pixel, red first.
+    pub fn writeRows8(self: *RgbBandWriter, bytes: []const u8) !void {
+        if (self.finished or self.layout.bit_depth != 8) return TiffError.InvalidTagValue;
+        const row_bytes = self.layout.width * 3;
+        if (row_bytes == 0 or bytes.len % row_bytes != 0) return TiffError.InvalidTagValue;
+        const rows = bytes.len / row_bytes;
+        if (rows == 0) return;
+        if (try std.math.add(usize, self.rows_written, rows) > self.layout.height) {
+            return TiffError.InvalidTagValue;
+        }
+        try self.file.writeStreamingAll(self.io, bytes);
+        self.rows_written += rows;
+    }
+
     /// Appends the ICC profile and closes the file. Fails closed unless exactly
     /// the declared number of rows was written.
     pub fn finish(self: *RgbBandWriter) !void {

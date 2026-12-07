@@ -319,11 +319,14 @@ whole-image path, so the streamed file is byte-identical. One-, two-, and four-c
 same way through `tiff.GrayBandWriter` and `tiff.AlphaBandWriter`, and a palette
 stream is expanded per band into `tiff.RgbBandWriter` by an adapter above the
 TIFF layer, since the palette table is a container concern. Those conversions
-therefore stream. A full-resolution three-component RGB conversion does not:
-an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
+therefore stream. A full-resolution three-component RGB conversion mostly does
+not: an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
 TIFF file buffer (the colour transform writes the interleaved samples between
 room for the header and the ICC trailer) and writes it once, and a 16-bit one
-serializes its whole raster on several threads.
+serializes its whole raster on several threads. The exception is an 8-bit 9/7
+ICT conversion on one thread: its decode streams rows top to bottom anyway, so
+it hands bands of rows to `tiff.RgbBandWriter` through `Rgb8Raster.rows` and
+streams.
 
 Codestream input is still read whole and a selected tile still runs a full
 inverse DWT into a full-tile plane, so those are the remaining memory

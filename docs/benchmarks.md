@@ -46,7 +46,20 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
-## 2026-12-07: Intel Core i5-14500, no coverage bitmap in the one-thread 9/7 stream
+## 2026-12-07: Intel Core i5-14500, one-thread 8-bit 9/7 TIFF written band by band
+
+Base `68880e1`, HT 9/7 image, one thread, pinned to the P-cores, medians
+of interleaved rounds. `--timings`, 40 rounds: inverse MCT (now holding
+the file writes) 12.26 -> 15.49 ms, TIFF write 4.23 -> 0.15 ms, total
+75.36 -> 74.95 ms (minimum 69.72 -> 68.50). Process wall time, 40 rounds:
+119.9 -> 118.4 ms (minimum 105.5 -> 105.2), Kakadu `-num_threads 0`
+128.9 ms. A scratch benchmark promised more: filling a fresh 12 MB buffer
+and writing it once took 6.7 ms against 4.4 ms for 1 MiB bands from one
+reused buffer (5.1 ms for 256 KiB bands, 5.5 ms for 64 KiB); in the
+decode most of that difference does not show. The change mainly drops
+the 12 MB raster from peak memory.
+
+
 
 Base `75862bb`, HT 9/7 image, one thread, 40 interleaved `--timings`
 rounds pinned to the P-cores, medians: inverse MCT (which holds the

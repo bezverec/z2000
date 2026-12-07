@@ -5,7 +5,23 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
-### One-Thread 9/7 Stream Skips The Coverage Bitmap (0.3.0 line)
+### One-Thread 8-Bit 9/7 TIFF Written Band By Band (0.3.0 line)
+
+- On one thread an 8-bit RGB 9/7 ICT JP2-to-TIFF conversion writes the
+  file as the decode produces its rows, about 1 MiB of pixels at a time
+  through `tiff.RgbBandWriter`, instead of filling a 12 MB raster for a
+  2048x2048 image and writing it once: no raster allocation or page
+  faults, and the kernel copies each band from the cache. New
+  `Rgb8Raster.rows` (`Rgb8RowSink`) and `RgbBandWriter.writeRows8`; the
+  conversion reports `streamed`. As with the other streamed conversions,
+  a decode error after the first band leaves a partial file. Output
+  unchanged (unit test against the two-thread whole-raster file, with and
+  without ICC, HT and Part 1; 165 decodes on 1, 3, and 20 threads and 16
+  Kakadu streams byte-identical; 240 mutated files in ReleaseSafe without
+  a panic). The lossy HT image: 118.4 ms process wall time at one thread
+  (was 119.9; Kakadu 128.9).
+
+
 
 - The one-thread 9/7 block-row stream no longer builds the per-plane
   coverage bitmap (512 KB per 2048x2048 plane): blocks it accepts already

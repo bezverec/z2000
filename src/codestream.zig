@@ -473,11 +473,32 @@ pub const DecodeOptions = struct {
 /// file header and trailer), and the returned image carries no samples.
 /// Elsewhere `bytes` stays empty and the image carries its 16-bit samples.
 /// The caller frees `bytes` with the decode allocator.
+///
+/// With `rows` set, a decode that produces its pixels top to bottom on one
+/// thread (8-bit 9/7 with ICT) hands them to `rows` in bands of whole rows
+/// instead, sets `streamed`, and leaves `bytes` empty; the image is then
+/// complete only when the decode returns without an error.
 pub const Rgb8Raster = struct {
     prefix_len: usize = 0,
     suffix_len: usize = 0,
     bytes: []u8 = &.{},
+    rows: ?Rgb8RowSink = null,
+    streamed: bool = false,
 };
+
+/// Receives an image's interleaved 8-bit RGB rows in order, a band of whole
+/// rows per call, for `Rgb8Raster.rows`. `width` and `height` are the whole
+/// image's and the same on every call.
+pub const Rgb8RowSink = struct {
+    context: *anyopaque,
+    write: *const fn (context: *anyopaque, width: usize, height: usize, rows: []const u8) anyerror!void,
+};
+
+/// Rows per `Rgb8RowSink` band: about 1 MiB of pixels, which stays in the
+/// cache from the colour transform to the sink.
+fn rgb8SinkBandRows(width: usize) usize {
+    return @max(1, (1 << 20) / @max(1, width * 3));
+}
 
 /// One component window inside a `TileSinkRegion`. Coordinates are absolute
 /// reduced component-grid positions, so a sink can place the window without
@@ -13468,8 +13489,15 @@ fn streamStrictRgb8In97(
     const Stream = wavelet.Inverse97StreamOf(Source);
     const width = header.width;
     const height = header.height;
-    const out = try allocateRgb8Raster(allocator, raster, width, height);
-    errdefer freeRgb8Raster(allocator, raster);
+    const row_bytes = try std.math.mul(usize, width, 3);
+    // With a row sink the pixels go out a band at a time from one buffer.
+    const band_rows = if (raster.rows != null) @min(height, rgb8SinkBandRows(width)) else height;
+    const band = if (raster.rows != null)
+        try allocator.alloc(u8, try std.math.mul(usize, band_rows, row_bytes))
+    else
+        try allocateRgb8Raster(allocator, raster, width, height);
+    defer if (raster.rows != null) allocator.free(band);
+    errdefer if (raster.rows == null) freeRgb8Raster(allocator, raster);
     const scratch_len = Stream.scratchLen(width);
     const scratch = try allocator.alloc(f32, try std.math.mul(usize, 3, scratch_len));
     defer allocator.free(scratch);
@@ -13477,9 +13505,18 @@ fn streamStrictRgb8In97(
     for (&streams, 0..) |*stream, component| {
         stream.* = try Stream.init(sources[component], width, height, levels[component], x0, y0, scratch[component * scratch_len ..][0..scratch_len]);
     }
-    for (0..height) |row| {
-        try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
+    var band_start: usize = 0;
+    while (band_start < height) {
+        const rows = @min(band_rows, height - band_start);
+        for (0..rows) |index| {
+            const row = band_start + index;
+            const out = band[(if (raster.rows != null) index else row) * row_bytes ..][0..row_bytes];
+            try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), out);
+        }
+        if (raster.rows) |sink| try sink.write(sink.context, width, height, band[0 .. rows * row_bytes]);
+        band_start += rows;
     }
+    raster.streamed = raster.rows != null;
 }
 
 /// A one-thread 8-bit RGB 9/7 decode with ICT straight from the blocks
