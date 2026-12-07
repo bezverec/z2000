@@ -13610,10 +13610,9 @@ const StrictLazyRows97 = struct {
                 .plane = &.{},
                 .dequantize = deltas[component],
             };
-            const plane_bands = self.targets[component].bands;
-            // As `StrictFillCheckJob.check` for a full decode: every sample
-            // in exactly one block.
-            try validateStrictBlockCatalogCoverageBits(std.heap.smp_allocator, width, height, width, height, blocks, plane_bands, 0);
+            // Blocks that tile every band in whole rows (`initBands`) put
+            // every sample in exactly one block, as `StrictFillCheckJob.check`
+            // requires of a full decode; otherwise the plane path checks.
             if (usable) usable = try self.initBands(component);
         }
         if (!usable) {
@@ -13648,6 +13647,10 @@ const StrictLazyRows97 = struct {
             band.order[counts[block.band_index]] = @intCast(index);
             counts[block.band_index] += 1;
         }
+        // The bands partition the plane (their areas sum to its own).
+        var area: usize = 0;
+        for (bands) |band| area += @as(usize, band.rect.width) * band.rect.height;
+        if (area != target.width * target.height) return false;
         const Order = struct {
             blocks: []const StrictPacketBlock,
             fn lessThan(context: @This(), a: u32, b: u32) bool {
@@ -13670,12 +13673,12 @@ const StrictLazyRows97 = struct {
             var index: usize = 0;
             while (index < band.order.len) {
                 const first = target.blocks[band.order[index]].rect;
-                if (first.y != y or first.x != band.rect.x) return false;
+                if (first.height == 0 or first.y != y or first.x != band.rect.x) return false;
                 var x: usize = band.rect.x;
                 while (index < band.order.len) : (index += 1) {
                     const rect = target.blocks[band.order[index]].rect;
                     if (rect.y != first.y) break;
-                    if (rect.height != first.height or rect.x != x) return false;
+                    if (rect.width == 0 or rect.height != first.height or rect.x != x) return false;
                     x += rect.width;
                 }
                 if (x != band.rect.x + band.rect.width) return false;

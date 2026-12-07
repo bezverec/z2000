@@ -46,6 +46,13 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, no coverage bitmap in the one-thread 9/7 stream
+
+Base `75862bb`, HT 9/7 image, one thread, 40 interleaved `--timings`
+rounds pinned to the P-cores, medians: inverse MCT (which holds the
+stream set-up) 13.20 -> 12.34 ms, total 77.26 -> 75.39 ms (block stage
+51.70 -> 51.68, so most of the total's difference is noise).
+
 ## 2026-12-07: Intel Core i5-14500, inverse ICT with one shuffle per eight pixels
 
 Base `798bd1c`, HT 9/7 image, one thread, 40 interleaved `--timings`

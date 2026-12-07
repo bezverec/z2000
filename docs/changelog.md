@@ -5,6 +5,17 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### One-Thread 9/7 Stream Skips The Coverage Bitmap (0.3.0 line)
+
+- The one-thread 9/7 block-row stream no longer builds the per-plane
+  coverage bitmap (512 KB per 2048x2048 plane): blocks it accepts already
+  tile every band in whole rows, nonzero in size, and the bands' areas
+  sum to the plane's, so every sample lies in exactly one block. Streams
+  it declines still get the bitmap check on the plane path. Output
+  unchanged (165 decodes on 1, 3, and 20 threads and 16 Kakadu streams
+  byte-identical; 360 mutated files in ReleaseSafe without a panic);
+  inverse DWT and ICT of the lossy HT image 13.2 -> 12.3 ms at one thread.
+
 ### Inverse ICT Stores 8-Bit Pixels With One Shuffle (0.3.0 line)
 
 - The inverse ICT clamps each sample to [0, max] before rounding it (the
