@@ -5,6 +5,27 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Several-Thread 8-Bit 9/7 TIFF Written While Its Bands Are Computed (0.3.0 line)
+
+- An 8-bit RGB 9/7 ICT JP2-to-TIFF conversion on several threads now
+  writes the file band by band too: the first row-band job opens the file
+  (an empty band to `Rgb8Raster.rows`) while the others compute, then
+  hands the finished bands at the head of the image to the sink in order,
+  as many as are ready per write, and computes a band itself while the
+  next one is not ready. The 12 MB write of a 2048x2048 image (4 to 6 ms
+  on this host, the slowest part of the tail) thus overlaps the inverse
+  DWT and ICT instead of following them. The bands still go through the
+  raster, which the caller frees as before. The tile-part audit is
+  finished before the file is created, now at the first band on any
+  thread count. As on one thread, a decode error after the first band
+  leaves a partial file. Output unchanged (unit test against the decoded
+  samples written whole on 1, 2, 3, and 8 threads, with and without ICC,
+  HT and Part 1; 165 decodes on 1, 3, and 20 threads and 16 Kakadu
+  streams plus the lossy HT and Part 1 images on 2 to 20 threads
+  byte-identical; 240 mutated files on 8 threads in ReleaseSafe without a
+  panic). Inverse DWT, ICT, and TIFF write of the lossy HT image: 10.0 to
+  7.7 ms on 20 threads, 10.5 to 7.7 on 8, 10.4 to 7.0 on 4.
+
 ### Several-Thread 8-Bit 9/7 Tail Streamed In Row Bands (0.3.0 line)
 
 - On several threads an 8-bit RGB 9/7 ICT decode no longer runs the

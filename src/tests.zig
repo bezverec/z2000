@@ -38902,7 +38902,7 @@ test "JP2-to-TIFF conversion dispatch streams every bounded layout" {
     }
 }
 
-test "one-thread 8-bit 9/7 JP2-to-TIFF conversion streams the same file" {
+test "8-bit 9/7 JP2-to-TIFF conversion streams the same file on any thread count" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -38934,20 +38934,27 @@ test "one-thread 8-bit 9/7 JP2-to-TIFF conversion streams the same file" {
             const wrapped = try jp2.wrapRgbCodestream(allocator, rgb, encoded);
             defer allocator.free(wrapped);
 
-            var files: [2][]u8 = undefined;
-            var loaded: usize = 0;
-            defer for (files[0..loaded]) |file| allocator.free(file);
-            for ([_]u8{ 1, 2 }, 0..) |threads, index| {
-                var path_buffers: [2][160]u8 = undefined;
-                const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            var path_buffers: [2][160]u8 = undefined;
+            const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            // The reference: the decoded samples written whole.
+            var decoded = try codestream.decodeLosslessTemporaryWithOptions(allocator, encoded, .{});
+            defer decoded.deinit();
+            var reference_image = decoded;
+            reference_image.icc_profile = icc_profile;
+            const reference_path = try std.fmt.bufPrint(&path_buffers[1], "{s}/rgb8-{}-whole.tif", .{ directory, case_index });
+            try tiff.writeRgb(io, allocator, reference_image, reference_path);
+            const reference = try std.Io.Dir.cwd().readFileAlloc(io, reference_path, allocator, .limited(1 << 20));
+            defer allocator.free(reference);
+            // One thread streams top to bottom; several hand finished row
+            // bands to the file in order while others are computed.
+            for ([_]u8{ 1, 2, 3, 8 }) |threads| {
                 const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/rgb8-{}-{}.tif", .{ directory, case_index, threads });
                 const result = try convert.jp2ToTiff(io, allocator, wrapped, path, .{ .threads = threads }, false, false);
-                // One thread streams the rows; several fill the whole raster.
-                try std.testing.expectEqual(threads == 1, result.streamed);
-                files[index] = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
-                loaded += 1;
+                try std.testing.expect(result.streamed);
+                const file = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+                defer allocator.free(file);
+                try std.testing.expectEqualSlices(u8, reference, file);
             }
-            try std.testing.expectEqualSlices(u8, files[1], files[0]);
         }
     }
 }

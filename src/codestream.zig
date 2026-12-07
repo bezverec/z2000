@@ -474,10 +474,11 @@ pub const DecodeOptions = struct {
 /// Elsewhere `bytes` stays empty and the image carries its 16-bit samples.
 /// The caller frees `bytes` with the decode allocator.
 ///
-/// With `rows` set, a decode that produces its pixels top to bottom on one
-/// thread (8-bit 9/7 with ICT) hands them to `rows` in bands of whole rows
-/// instead, sets `streamed`, and leaves `bytes` empty; the image is then
-/// complete only when the decode returns without an error.
+/// With `rows` set, a decode that produces its pixels in row bands (8-bit
+/// 9/7 with ICT) hands them to `rows` in bands of whole rows instead and
+/// sets `streamed`; the image is then complete only when the decode returns
+/// without an error. One thread leaves `bytes` empty; several fill it on
+/// the way (the caller frees it as usual).
 pub const Rgb8Raster = struct {
     prefix_len: usize = 0,
     suffix_len: usize = 0,
@@ -13459,7 +13460,9 @@ fn writeStrictRgb8Stream97(
 /// `writeStrictRgb8Stream97` on up to `threads` threads: each job streams
 /// every level and the ICT for its own band of rows (`Inverse97StreamOf.seek`
 /// four rows above it per level), so the planes are read once and no level
-/// is written back.
+/// is written back. With `raster.rows` the first job also hands the
+/// finished bands at the head of the image to the sink, in order, while
+/// the others still compute.
 fn writeStrictRgb8Stream97Bands(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
@@ -13490,36 +13493,81 @@ fn writeStrictRgb8Stream97Bands(
         band_rows: usize,
         band_count: usize,
         next_band: *std.atomic.Value(usize),
+        /// Per band, set once its rows are in `out`.
+        done: []std.atomic.Value(bool),
+        /// Set when a job fails, so the writing job stops waiting.
+        failed: *std.atomic.Value(bool),
         out: []u8,
         scratch: []f32,
+        /// The first job's: the sink it writes the bands to.
+        sink: ?Rgb8RowSink = null,
         result: anyerror!void = {},
 
         fn run(self: *@This()) void {
-            self.result = self.stream();
+            self.result = if (self.sink) |sink| self.write(sink) else self.stream();
+            if (self.result) |_| {} else |_| self.failed.store(true, .release);
         }
 
         /// Bands in the order the workers take them, with one scratch.
         fn stream(self: *@This()) !void {
-            const scratch_len = Stream.scratchLen(self.width);
-            const scratch = self.scratch;
-            const row_bytes = self.width * 3;
             while (true) {
                 const band = self.next_band.fetchAdd(1, .monotonic);
                 if (band >= self.band_count) return;
-                const first = band * self.band_rows;
-                const end = @min(self.height, first + self.band_rows);
-                var streams: [3]Stream = undefined;
-                for (&streams, 0..) |*component_stream, component| {
-                    component_stream.* = try Stream.init(.{ .plane = self.planes[component], .stride = self.width }, self.width, self.height, self.levels[component], self.x0, self.y0, scratch[component * scratch_len ..][0..scratch_len]);
-                    component_stream.seek(first);
+                try self.compute(band);
+            }
+        }
+
+        /// The bands to the sink in order, as many finished ones at a time
+        /// as there are; while the next is not finished, a band of its own.
+        fn write(self: *@This(), sink: Rgb8RowSink) !void {
+            const row_bytes = self.width * 3;
+            // An empty band first: the sink opens its file while the other
+            // jobs compute the first bands.
+            try sink.write(sink.context, self.width, self.height, self.out[0..0]);
+            var next: usize = 0;
+            while (next < self.band_count) {
+                var end = next;
+                while (end < self.band_count and self.done[end].load(.acquire)) end += 1;
+                if (end > next) {
+                    const first_row = next * self.band_rows;
+                    const end_row = @min(self.height, end * self.band_rows);
+                    try sink.write(sink.context, self.width, self.height, self.out[first_row * row_bytes .. end_row * row_bytes]);
+                    next = end;
+                    continue;
                 }
-                for (first..end) |row| {
-                    try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), self.out[row * row_bytes ..][0..row_bytes]);
+                // Another job failed: its error is the decode's.
+                if (self.failed.load(.acquire)) return;
+                const band = self.next_band.fetchAdd(1, .monotonic);
+                if (band < self.band_count) {
+                    try self.compute(band);
+                } else {
+                    std.atomic.spinLoopHint();
                 }
             }
         }
+
+        fn compute(self: *@This(), band: usize) !void {
+            const scratch_len = Stream.scratchLen(self.width);
+            const scratch = self.scratch;
+            const row_bytes = self.width * 3;
+            const first = band * self.band_rows;
+            const end = @min(self.height, first + self.band_rows);
+            var streams: [3]Stream = undefined;
+            for (&streams, 0..) |*component_stream, component| {
+                component_stream.* = try Stream.init(.{ .plane = self.planes[component], .stride = self.width }, self.width, self.height, self.levels[component], self.x0, self.y0, scratch[component * scratch_len ..][0..scratch_len]);
+                component_stream.seek(first);
+            }
+            for (first..end) |row| {
+                try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), self.out[row * row_bytes ..][0..row_bytes]);
+            }
+            self.done[band].store(true, .release);
+        }
     };
     var next_band = std.atomic.Value(usize).init(0);
+    var failed = std.atomic.Value(bool).init(false);
+    const done = try allocator.alloc(std.atomic.Value(bool), band_count);
+    defer allocator.free(done);
+    for (done) |*band_done| band_done.* = std.atomic.Value(bool).init(false);
     const jobs = try allocator.alloc(Worker, @max(1, @min(threads, band_count)));
     defer allocator.free(jobs);
     // Every worker's stream scratch in one block, faulted in on the pool
@@ -13539,14 +13587,19 @@ fn writeStrictRgb8Stream97Bands(
             .band_rows = band_rows,
             .band_count = band_count,
             .next_band = &next_band,
+            .done = done,
+            .failed = &failed,
             .out = out,
             .scratch = scratch[index * worker_scratch ..][0..worker_scratch],
+            .sink = if (index == 0) raster.rows else null,
         };
     }
+    // Run in order without the pool, the first job computes every band.
     if (jobs.len < 2 or !worker_pool.runJobs(Worker, jobs, Worker.run)) {
         for (jobs) |*job| job.run();
     }
     for (jobs) |job| try job.result;
+    raster.streamed = raster.rows != null;
     return rgb8ImageShell(allocator, header);
 }
 

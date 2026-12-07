@@ -46,6 +46,31 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 TIFF written while its bands are computed
+
+Base `2bc0d23`, interleaved `--timings` rounds of `decode-temp-jp2`
+(2048x2048 RGB, 8-bit, 12 MB TIFF), a host with background load,
+medians; "tail" is inverse MCT (which now includes the streamed write)
+plus TIFF write:
+
+| Stream | Threads | Rounds | Base total | This change | Tail base -> this |
+| --- | --- | --- | --- | --- | --- |
+| HT 9/7 | 20 | 30 | 24.04 ms | 21.88 ms | 9.99 -> 7.74 ms |
+| HT 9/7 | 12 | 30 | 28.05 ms | 28.44 ms | 10.81 -> 7.78 ms |
+| HT 9/7 | 8 | 30 | 35.59 ms | 33.55 ms | 10.48 -> 7.74 ms |
+| HT 9/7 | 4 | 30 | 40.36 ms | 37.36 ms | 10.42 -> 7.02 ms |
+| HT 9/7 | 2 | 30 | 64.50 ms | 62.34 ms | 10.78 -> 8.71 ms |
+| Part 1 9/7 | 20 | 12 | 66.25 ms | 68.97 ms | 8.45 -> 6.94 ms |
+| Part 1 9/7 | 8 | 12 | 123.03 ms | 115.80 ms | 8.61 -> 6.51 ms |
+
+Totals move with the block stage (12 threads: block payload 11.84
+against 14.05 ms). An instrumented build showed the writing job's
+first band ready 0.4 to 2.5 ms into the tail and the write itself 4.2
+to 6.8 ms in one to five calls, so the write bounds the tail; opening
+the file before the first band is ready took 0.3 ms (20 threads) and
+0.8 ms (8 threads) more off the tail. A scratch benchmark writes the
+same 12 MB in 3.4 ms at best, 4.7 ms on average, here.
+
 ## 2026-12-07: Intel Core i5-14500, several-thread 8-bit 9/7 tail streamed in row bands
 
 Base `0027b93`, interleaved `--timings` rounds of `decode-temp-jp2`

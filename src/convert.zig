@@ -442,19 +442,17 @@ fn jp2ToTiffParsed(
                     .prefix_len = try tiff.rgbRasterOffset(info.width, info.height, 8, icc_len),
                     .suffix_len = icc_len,
                 };
-                // On one thread a decode that produces rows top to bottom
-                // writes the file band by band as they come, which happens
-                // only once the tile-part audit has passed.
-                if (options.threads <= 1) {
-                    try audit.finish();
-                    file_rows = .{
-                        .io = io,
-                        .allocator = allocator,
-                        .path = output_path,
-                        .icc_profile = try jp2.extractParsedIccProfile(allocator, bytes, info),
-                    };
-                    rgb8_raster.rows = file_rows.?.sink();
-                }
+                // A decode that produces rows in bands writes the file band
+                // by band as they come, from the first band on, once the
+                // tile-part audit has passed.
+                file_rows = .{
+                    .io = io,
+                    .allocator = allocator,
+                    .path = output_path,
+                    .icc_profile = try jp2.extractParsedIccProfile(allocator, bytes, info),
+                    .audit = audit,
+                };
+                rgb8_raster.rows = file_rows.?.sink();
                 rgb_options.rgb8_raster = &rgb8_raster;
             }
             break :rgb .{ .rgb = if (collect_decode_timings)
@@ -549,6 +547,8 @@ const Rgb8FileRows = struct {
     allocator: std.mem.Allocator,
     path: []const u8,
     icc_profile: ?[]u8,
+    /// Finished before the file is created.
+    audit: *TilePartAuditTask,
     writer: ?tiff.RgbBandWriter = null,
 
     fn sink(self: *Rgb8FileRows) codestream.Rgb8RowSink {
@@ -558,6 +558,7 @@ const Rgb8FileRows = struct {
     fn write(context: *anyopaque, width: usize, height: usize, rows: []const u8) anyerror!void {
         const self: *Rgb8FileRows = @ptrCast(@alignCast(context));
         if (self.writer == null) {
+            try self.audit.finish();
             self.writer = try tiff.RgbBandWriter.init(self.io, self.allocator, self.path, width, height, 8, self.icc_profile);
         }
         const writer = &self.writer.?;

@@ -324,9 +324,11 @@ not: an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
 TIFF file buffer (the colour transform writes the interleaved samples between
 room for the header and the ICC trailer) and writes it once, and a 16-bit one
 serializes its whole raster on several threads. The exception is an 8-bit 9/7
-ICT conversion on one thread: its decode streams rows top to bottom anyway, so
-it hands bands of rows to `tiff.RgbBandWriter` through `Rgb8Raster.rows` and
-streams.
+ICT conversion: its decode produces rows in bands anyway (top to bottom on one
+thread; on several, row-band jobs of which the first opens the file and hands
+the finished bands at the head of the image on in order while the others
+compute), so it hands them to `tiff.RgbBandWriter` through `Rgb8Raster.rows`
+and streams.
 
 Codestream input is still read whole and a selected tile still runs a full
 inverse DWT into a full-tile plane, so those are the remaining memory
