@@ -138,6 +138,26 @@ Windows/Linux/macOS builds, portable RISC-V and optional RVV compile/functional
 gates, strict corruption tests, deterministic threading, current interop,
 concise docs, and benchmark provenance green. See `versioning.md`.
 
+`v0.3.0-rc.1` was published on 2026-12-07 from commit `3defca9` (build 725)
+on `main`, the first candidate of the 0.3.0 line (HTJ2K decode and encode,
+JPH files, faster decoding). `tools/release_local.ps1 -Tag v0.3.0-rc.1
+-SkipMacos -CreateDraft` assembled it with Zig 0.17.1 in one clean run:
+native Windows Debug and ReleaseFast suites (682 tests each), the corpus
+with the optional T.803 and WG1 HTJ2K streams (188 passes, 23 expected
+rejections, no mismatch), the x86_64-linux-musl and riscv64-linux-musl
+ReleaseFast suites in Alpine 3.22 (RISC-V under QEMU), both CLI names
+reporting `z2000 0.3.0-rc.1+build.725.g3defca9a` on every platform, and one
+fixture converted to identical bytes on all three. Before it the interop
+scripts passed against Kakadu 8.4.1, OpenJPEG 2.5.4, and Grok 20.4.19 and
+21.1.0, and ten HT encodes (lossless on one tile and on 512x512 tiles,
+three layers in LRCP, CPRL with 32x32 blocks, vertically causal; 9/7,
+`--qstep`, and `--rates` with layers and tiles) decoded in all four
+references as the release notes state. No macOS archive; the uploaded
+archives were checked against `SHA256SUMS` before the draft was published
+as a prerelease, `v0.2.0` staying the latest release. The next release
+action is to collect feedback on the HTJ2K support and decide between a
+final `v0.3.0` and `v0.3.0-rc.2`.
+
 `v0.2.0` was published on 2026-12-07 from commit `cfb6c20` (build 690) on
 the `release/0.2` branch: rc.7's code (`c6fb074`) plus the HTJ2K fail-closed
 error change (`f659f5f`) and the release documentation, cut off `main`
