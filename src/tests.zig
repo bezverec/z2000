@@ -14096,6 +14096,17 @@ test "inverse 9/7 finest level and ICT in row bands match the full-plane passes"
                     }
                     try std.testing.expectEqualSlices(u8, expected, out);
                 }
+
+                // Row by row, as one thread streams it.
+                const stream_len = wavelet.finest97StreamScratchLen(width);
+                const stream_scratch = try allocator.alloc(f32, 2 * stream_len);
+                defer allocator.free(stream_scratch);
+                var y_stream = wavelet.Finest97Stream.init(banded[0], width, height, origin[0], origin[1], has_finest, stream_scratch[0..stream_len]);
+                var cr_stream = wavelet.Finest97Stream.init(banded[2], width, height, origin[0], origin[1], has_finest, stream_scratch[stream_len..]);
+                for (0..height) |row| {
+                    try std.testing.expectEqualSlices(f32, reference[0][row * width ..][0..width], y_stream.next(row));
+                    try std.testing.expectEqualSlices(f32, reference[2][row * width ..][0..width], cr_stream.next(row));
+                }
             }
         }
     }

@@ -1372,6 +1372,114 @@ pub fn inverse97FinestRows(
     return window[(first_row - lo) * width ..][0 .. band_rows * width];
 }
 
+/// Rows of `Finest97Stream.ring`: a row is read by the lifting steps until
+/// five rows after it have been loaded.
+const finest97_ring_rows = 8;
+
+/// Scratch `Finest97Stream` needs.
+pub fn finest97StreamScratchLen(width: usize) usize {
+    return width * (finest97_ring_rows + 1);
+}
+
+/// A plane's finest inverse 9/7 level row by row, top to bottom, given the
+/// plane after `inverse97ParallelAllButFinest` (`has_finest` is what that
+/// returned). Row `t` of the level is loaded (the horizontal pass and the
+/// column scaling, as `inverse97FinestRows`) once row `t - 1` is out, and
+/// lifting step `s` then runs on row `t - s` when the step updates that
+/// row's parity: its neighbours have had step `s - 1` by then, so every row
+/// gets the operations of the in-place transform in their order and the
+/// rows come out identical, while only eight rows are held. The plane is
+/// only read.
+pub const Finest97Stream = struct {
+    plane: []const f32,
+    width: usize,
+    height: usize,
+    x0: u32,
+    y0: u32,
+    has_finest: bool,
+    /// `finest97StreamScratchLen(width)` samples: the ring of rows, then
+    /// one row of line scratch.
+    scratch: []f32,
+    /// The next row to load.
+    time: usize = 0,
+
+    pub fn init(plane: []const f32, width: usize, height: usize, x0: u32, y0: u32, has_finest: bool, scratch: []f32) Finest97Stream {
+        std.debug.assert(scratch.len >= finest97StreamScratchLen(width));
+        return .{ .plane = plane, .width = width, .height = height, .x0 = x0, .y0 = y0, .has_finest = has_finest, .scratch = scratch };
+    }
+
+    fn ringRow(self: *const Finest97Stream, index: usize) []f32 {
+        return self.scratch[(index % finest97_ring_rows) * self.width ..][0..self.width];
+    }
+
+    /// Row `row` of the level, with rows `0..row` asked for before it, in
+    /// order. The slice stays valid until the next call.
+    pub fn next(self: *Finest97Stream, row: usize) []const f32 {
+        std.debug.assert(row < self.height);
+        const width = self.width;
+        if (!self.has_finest) return self.plane[row * width ..][0..width];
+        const line = self.scratch[finest97_ring_rows * width ..][0..width];
+        if (self.height < 2) {
+            // The column pass of a single row is the one-sample rule alone.
+            const out = self.ringRow(0);
+            @memcpy(out, self.plane[0..width]);
+            inverse1DOrigin(out, line, .irreversible_9_7, self.x0);
+            if ((self.y0 & 1) == 1) {
+                for (out) |*value| value.* = value.* / 2.0;
+            }
+            return out;
+        }
+        const height = self.height;
+        const origin_odd = (self.y0 & 1) == 1;
+        const low_parity: usize = @intFromBool(origin_odd);
+        const high_parity = 1 - low_parity;
+        const low_count = if (origin_odd) height / 2 else (height + 1) / 2;
+        const coefficients = [4]f32{ -dwt97_delta, -dwt97_gamma, -dwt97_beta, -dwt97_alpha };
+        // Row `row` has had its last step once row `row + 4` is loaded (or
+        // every row is).
+        while (self.time <= row + 4 and self.time < height + 4) : (self.time += 1) {
+            const t = self.time;
+            if (t < height) {
+                const source = if ((t & 1) == low_parity) t / 2 else low_count + t / 2;
+                const out = self.ringRow(t);
+                const scale = if ((t & 1) == low_parity) dwt97_k else dwt97_inv_k;
+                if ((self.x0 & 1) == 0 and width >= 2) {
+                    inverse97RowScaled(out, self.plane[source * width ..][0..width], line, scale);
+                } else {
+                    @memcpy(out, self.plane[source * width ..][0..width]);
+                    inverse1DOrigin(out, line, .irreversible_9_7, self.x0);
+                    for (out) |*value| value.* *= scale;
+                }
+            }
+            inline for (coefficients, 1..) |coefficient, s| {
+                const parity = if (s & 1 == 1) low_parity else high_parity;
+                if (t >= s and t - s < height and ((t - s) & 1) == parity) {
+                    const index = t - s;
+                    const left_index = if (index > 0) index - 1 else 1;
+                    const right_index = if (index + 1 < height) index + 1 else index - 1;
+                    liftRow(self.ringRow(index), self.ringRow(left_index), self.ringRow(right_index), coefficient);
+                }
+            }
+        }
+        return self.ringRow(row);
+    }
+};
+
+/// `target[i] + coefficient * (left[i] + right[i])` over a row.
+fn liftRow(target: []f32, left: []const f32, right: []const f32, coefficient: f32) void {
+    const coeff: F32Block = @splat(coefficient);
+    var j: usize = 0;
+    while (j + f32_block_lanes <= target.len) : (j += f32_block_lanes) {
+        const value: F32Block = target[j..][0..f32_block_lanes].*;
+        const l: F32Block = left[j..][0..f32_block_lanes].*;
+        const r: F32Block = right[j..][0..f32_block_lanes].*;
+        target[j..][0..f32_block_lanes].* = @as([f32_block_lanes]f32, value + coeff * (l + r));
+    }
+    while (j < target.len) : (j += 1) {
+        target[j] = target[j] + coefficient * (left[j] + right[j]);
+    }
+}
+
 // Irreversible 9/7 in f64 for components above 24 bits, where f32 synthesis
 // no longer carries a sample to the nearest integer. Scalar, with the same
 // lifting order, boundary rules, and origin handling as the f32 kernels.

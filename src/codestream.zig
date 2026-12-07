@@ -13219,11 +13219,10 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
         }
         const first = reconstruction.jobs[0];
         if (rgb8) |raster| {
-            // On one thread the whole-plane synthesis and ICT below beat
-            // the bands, whose context rows add a quarter to the finest level.
-            if (header.mct != .none and header.bit_depth == 8 and options.threads >= 2) {
+            if (header.mct != .none and header.bit_depth == 8) {
                 // As `finishStrictRgb8InBands`: the finest level of the
-                // unfinished planes and the inverse ICT run in row bands.
+                // unfinished planes and the inverse ICT run in row bands (on
+                // one thread, row by row).
                 const has_finest = try wavelet.inverse97ParallelAllButFinest(std.heap.smp_allocator, tail_planes, first.width, first.height, first.levels, first.x0, first.y0, options.threads);
                 if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
                 try reconstruction.checkShapes(header, 0);
@@ -13395,6 +13394,21 @@ fn writeStrictRgb8Bands(
     const height = header.height;
     const out = try allocateRgb8Raster(allocator, raster, width, height);
     errdefer freeRgb8Raster(allocator, raster);
+    if (Sample == f32 and threads <= 1) {
+        // One thread streams the finest level row by row: no context rows
+        // to repeat, and only eight rows per plane in the cache.
+        const scratch_len = wavelet.finest97StreamScratchLen(width);
+        const scratch = try allocator.alloc(f32, 3 * scratch_len);
+        defer allocator.free(scratch);
+        var streams: [3]wavelet.Finest97Stream = undefined;
+        for (&streams, 0..) |*stream, component| {
+            stream.* = wavelet.Finest97Stream.init(planes[component], width, height, x0, y0, has_finest and pending[component], scratch[component * scratch_len ..][0..scratch_len]);
+        }
+        for (0..height) |row| {
+            try color.inverseIctBandInto8(streams[0].next(row), streams[1].next(row), streams[2].next(row), out[row * width * 3 ..][0 .. width * 3]);
+        }
+        return rgb8ImageShell(allocator, header);
+    }
     // One scratch slot per thread that can run a band, carved from a single
     // allocation: per-slot buffers cost a mapping and an unmapping each.
     var pending_count: usize = 0;

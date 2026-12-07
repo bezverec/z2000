@@ -46,6 +46,25 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-07: Intel Core i5-14500, streamed 9/7 finest level on one thread
+
+Base `9b34e75`, `bench-rgb-2048.tif` coded with `--ht --transform 9-7`
+(8,128,094 bytes) and `--transform 9-7` (Part 1, 4,792,361 bytes),
+`decode-temp-jp2 --threads 1 --timings`, run on the P-cores
+(`win_affinity_run` mask `FFF`), interleaved rounds, medians; the host was
+busy (totals about 8 ms above the 2026-11-12 records):
+
+| Stream | Rounds | Inverse DWT | Inverse MCT | Total |
+| --- | --- | --- | --- | --- |
+| HT 9/7 | 30 | 16.96 -> 4.29 ms | 6.65 -> 13.20 ms | 101.5 -> 96.1 ms |
+| Part 1 9/7 | 8 | 16.75 -> 4.45 ms | 6.18 -> 13.25 ms | 583.4 -> 595.3 ms (minimum 575.0 -> 574.2) |
+
+The finest level's time moves from the inverse DWT line to the MCT one.
+Tried and rejected on the same stream: dequantizing in the HT quad writer
+(four f64 lanes per significant quad) instead of a pass over each decoded
+block, no change (90.1 -> 90.8 ms); skipping all-zero vectors in the block
+pass, within noise.
+
 ## 2026-11-12: Intel Core i5-14500, whole-plane 9/7 tail on one thread
 
 Base `53e125a`, lossy HT, one thread, 12 interleaved rounds: total

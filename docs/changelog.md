@@ -3,6 +3,21 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
+## Unreleased
+
+### Streamed 9/7 Finest Level On One Thread (0.3.0 line)
+
+- On one thread the 8-bit RGB 9/7 decode synthesizes the finest level
+  row by row, top to bottom, and feeds each output row of the three
+  planes straight to the inverse ICT: a row is loaded (horizontal pass
+  and column scaling) when the previous one is out, and each lifting
+  step runs on the row it can finish, so only eight rows per plane are
+  held and the planes are read once instead of being transformed in
+  place and read again by the ICT. Output is unchanged (unit test
+  against the in-place transform for nine sizes, four origins, four
+  level counts; 90 HT and Part 1 9/7 decodes byte-identical). Inverse
+  DWT and ICT of the lossy HT image take 17.5 ms at one thread (was 23.6).
+
 ## 0.3.0-rc.1 — 2026-12-07
 
 The first candidate of the 0.3.0 line: HTJ2K decode and encode, JPH
