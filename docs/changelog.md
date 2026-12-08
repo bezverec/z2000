@@ -5,6 +5,30 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Several-Thread 9/7 RGB Pipeline For Every Depth, Streamed (0.3.0 line)
+
+- The several-thread 9/7 pipeline (`StrictPipeline97`), which decodes the
+  blocks in the order the image rows need them and runs every 9/7 level
+  and the colour transform per row band while later blocks still decode,
+  now also serves interleaved RGB other than 8-bit with ICT: any depth up
+  to 16 bits, with ICT or without MCT, into the 16-bit samples of the
+  returned image (`color.inverseIctBandInto`,
+  `color.inverseNoTransformFloatBand`). Such a decode ran every block,
+  then each plane's inverse 9/7 (one on the worker that wrote its last
+  block, the rest on the pool), then the colour transform. A new
+  `Rgb8Raster.rows16` (`Rgb16RowSink`) receives the finished bands in
+  order the way `rows` does for 8-bit, and JP2-to-TIFF conversions use it
+  to write the file while the decode goes on, through
+  `RgbBandWriter.writeRows`, instead of serializing and writing the whole
+  raster afterwards. Output unchanged (unit test of 8- to 16-bit, ICT and
+  none, Part 1 and HT on 2, 3, and 8 threads against one thread, samples
+  and streamed rows; 195 decodes of 16-bit sources and 180 of 8-bit ones
+  on 1, 3, and 20 threads, and 12-bit Kakadu streams, byte-identical; 360
+  mutated 12- and 16-bit files on 8 and 20 threads in ReleaseSafe without
+  a panic). A 2048x2048 16-bit RGB 9/7 image on 20 threads: HT 41.0 ->
+  26.7 ms, Part 1 80.1 -> 56.7 ms; process wall HT 62.1 -> 45.0 ms
+  (Kakadu 59.3), Part 1 85.3 -> 73.4 ms (Kakadu 88.9).
+
 ### Several-Thread Planar 9/7 Decode In Row Bands (0.3.0 line)
 
 - A 9/7 decode to component planes (grayscale, and any output other than

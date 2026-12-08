@@ -14140,6 +14140,83 @@ test "planar 9/7 decode streams the same samples on several threads as on one" {
     }
 }
 
+test "9/7 RGB decode of any depth runs the pipeline and streams its rows on several threads" {
+    const allocator = std.testing.allocator;
+    const Case = struct { width: u32, height: u32, depth: u8, ict: bool, ht: bool, bw: u16, bh: u16, levels: u8 };
+    const cases = [_]Case{
+        .{ .width = 97, .height = 67, .depth = 12, .ict = true, .ht = true, .bw = 32, .bh = 32, .levels = 3 },
+        .{ .width = 150, .height = 131, .depth = 16, .ict = true, .ht = false, .bw = 64, .bh = 16, .levels = 5 },
+        .{ .width = 61, .height = 90, .depth = 8, .ict = false, .ht = true, .bw = 16, .bh = 64, .levels = 2 },
+        .{ .width = 33, .height = 9, .depth = 10, .ict = false, .ht = false, .bw = 8, .bh = 4, .levels = 1 },
+        .{ .width = 1, .height = 40, .depth = 16, .ict = true, .ht = true, .bw = 4, .bh = 8, .levels = 4 },
+    };
+    const Rows = struct {
+        samples: std.ArrayList(u16) = .empty,
+        width: usize,
+        height: usize,
+        depth: u8,
+
+        fn write(context: *anyopaque, width: usize, height: usize, bit_depth: u8, rows: []const u16) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try std.testing.expectEqual(self.width, width);
+            try std.testing.expectEqual(self.height, height);
+            try std.testing.expectEqual(self.depth, bit_depth);
+            try std.testing.expectEqual(@as(usize, 0), rows.len % (width * 3));
+            try self.samples.appendSlice(std.testing.allocator, rows);
+        }
+    };
+    for (cases) |case| {
+        const samples = try allocator.alloc(u16, @as(usize, case.width) * case.height * 3);
+        defer allocator.free(samples);
+        const max_sample = (@as(u32, 1) << @intCast(case.depth)) - 1;
+        var seed: u32 = case.width * 131 + case.height;
+        for (samples, 0..) |*sample, index| {
+            seed = seed *% 1664525 +% 1013904223;
+            const pixel = index / 3;
+            const x = pixel % case.width;
+            const y = pixel / case.width;
+            const smooth: u32 = @intCast(((x * 3 + y * 2 + (index % 3) * 40) << @intCast(case.depth - 8)) & max_sample);
+            sample.* = @intCast((smooth + (seed >> 26)) & max_sample);
+        }
+        const rgb = image.RgbImage{
+            .allocator = allocator,
+            .width = case.width,
+            .height = case.height,
+            .bit_depth = case.depth,
+            .samples = samples,
+        };
+        const bytes = try codestream.encodeLosslessWithOptions(allocator, rgb, .{
+            .levels = case.levels,
+            .mct = if (case.ict) .ict else .none,
+            .transform = .irreversible_9_7,
+            .quantization = .scalar_expounded,
+            .high_throughput = case.ht,
+            .block_width = case.bw,
+            .block_height = case.bh,
+        });
+        defer allocator.free(bytes);
+        // One thread transforms whole planes; several run the pipeline.
+        var reference = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{ .threads = 1 });
+        defer reference.deinit();
+        for ([_]u8{ 2, 3, 8 }) |threads| {
+            var rows = Rows{ .width = case.width, .height = case.height, .depth = case.depth };
+            defer rows.samples.deinit(allocator);
+            var raster = codestream.Rgb8Raster{ .rows16 = .{ .context = &rows, .write = Rows.write } };
+            defer allocator.free(raster.bytes);
+            var decoded = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{
+                .threads = threads,
+                .rgb8_raster = &raster,
+            });
+            defer decoded.deinit();
+            try std.testing.expect(raster.streamed);
+            try std.testing.expectEqual(@as(usize, 0), raster.bytes.len);
+            try std.testing.expectEqual(case.depth, decoded.bit_depth);
+            try std.testing.expectEqualSlices(u16, reference.samples, decoded.samples);
+            try std.testing.expectEqualSlices(u16, reference.samples, rows.samples.items);
+        }
+    }
+}
+
 test "inverse 9/7 streamed rows and row bands with ICT match the full-plane passes" {
     const allocator = std.testing.allocator;
     const dims = [_][2]usize{

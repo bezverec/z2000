@@ -323,12 +323,13 @@ therefore stream. A full-resolution three-component RGB conversion mostly does
 not: an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
 TIFF file buffer (the colour transform writes the interleaved samples between
 room for the header and the ICC trailer) and writes it once, and a 16-bit one
-serializes its whole raster on several threads. The exception is an 8-bit 9/7
-ICT conversion: its decode produces rows in bands anyway (top to bottom on one
-thread; on several, row-band jobs of which the first opens the file and hands
-the finished bands at the head of the image on in order while the others
+serializes its whole raster on several threads. The exception is 9/7: an
+8-bit ICT decode produces rows in bands anyway (top to bottom on one thread;
+on several, row-band jobs of which the first opens the file and hands the
+finished bands at the head of the image on in order while the others
 compute), so it hands them to `tiff.RgbBandWriter` through `Rgb8Raster.rows`
-and streams.
+and streams; on several threads any other depth or no MCT does the same with
+16-bit samples through `Rgb8Raster.rows16`.
 
 Codestream input is still read whole and a selected tile still runs a full
 inverse DWT into a full-tile plane, so those are the remaining memory
@@ -589,14 +590,15 @@ the 9/7 driver. A reversible 8-bit RGB decode
 finishes in row bands: the coarser inverse 5/3 levels of the planes the
 block pool left, then each band's finest level (`inverse53FinestRows`, which
 repeats the horizontal pass of its edge rows) and inverse RCT straight into
-the TIFF raster. An irreversible one, where the blocks tile every band in
-rows of blocks and nothing is pruned, runs as one pipeline
-(`StrictPipeline97`): the pool decodes the blocks in the order the image
-rows need them, dequantizing each in place, and takes a row band of the
-image once its blocks are handed out, running every 9/7 level and the
-inverse ICT for it (`Inverse97Stream.seek` starts each level four rows
-above the band); the band's streams wait for each row of blocks they
-read, decoding further blocks meanwhile. Elsewhere it streams the bands
+the TIFF raster. An irreversible RGB decode on several threads, where the
+blocks tile every band in rows of blocks and nothing is pruned, runs as one
+pipeline (`StrictPipeline97`; 8-bit ICT into the TIFF raster, any other
+depth or no MCT into 16-bit samples): the pool decodes the blocks in the
+order the image rows need them, dequantizing each in place, and takes a row
+band of the image once its blocks are handed out, running every 9/7 level
+and the colour transform for it (`Inverse97Stream.seek` starts each level
+four rows above the band); the band's streams wait for each row of blocks they
+read, decoding further blocks meanwhile. Elsewhere an 8-bit ICT one streams the bands
 after the block pool in the same way. `deinitInBackground`
 releases a decode's large intermediates (coefficient planes and the 9/7
 reconstruction, allocated from the thread-safe page-level allocator on

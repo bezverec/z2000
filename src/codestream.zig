@@ -479,11 +479,17 @@ pub const DecodeOptions = struct {
 /// sets `streamed`; the image is then complete only when the decode returns
 /// without an error. One thread leaves `bytes` empty; several fill it on
 /// the way (the caller frees it as usual).
+///
+/// With `rows16` set, a decode that returns 16-bit samples and produces
+/// them in row bands (9/7 on several threads, other than 8-bit with ICT)
+/// hands them to `rows16` the same way and sets `streamed`; the image still
+/// carries all its samples.
 pub const Rgb8Raster = struct {
     prefix_len: usize = 0,
     suffix_len: usize = 0,
     bytes: []u8 = &.{},
     rows: ?Rgb8RowSink = null,
+    rows16: ?Rgb16RowSink = null,
     streamed: bool = false,
 };
 
@@ -493,6 +499,15 @@ pub const Rgb8Raster = struct {
 pub const Rgb8RowSink = struct {
     context: *anyopaque,
     write: *const fn (context: *anyopaque, width: usize, height: usize, rows: []const u8) anyerror!void,
+};
+
+/// Receives an image's interleaved RGB samples (`bit_depth` bits each) in
+/// order, a band of whole rows per call, for `Rgb8Raster.rows16`. `width`,
+/// `height` and `bit_depth` are the whole image's and the same on every
+/// call.
+pub const Rgb16RowSink = struct {
+    context: *anyopaque,
+    write: *const fn (context: *anyopaque, width: usize, height: usize, bit_depth: u8, rows: []const u16) anyerror!void,
 };
 
 /// Rows per `Rgb8RowSink` band: about 1 MiB of pixels, which stays in the
@@ -13212,9 +13227,9 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             if (try decodeStrictRgb8Lazy97(allocator, header, catalog, options, timings, reconstruction, raster)) {
                 return rgb8ImageShell(allocator, header);
             }
-            if (try decodeStrictRgb8Pipelined97(allocator, header, catalog, options, timings, reconstruction, raster)) {
-                return rgb8ImageShell(allocator, header);
-            }
+        }
+        if (try decodeStrictPipelined97(allocator, header, catalog, options, timings, reconstruction, rgb8)) |decoded| {
+            return decoded;
         }
     }
     const payload_start = monotonicNs();
@@ -13657,42 +13672,70 @@ fn streamStrictRgb8In97(
     raster.streamed = raster.rows != null;
 }
 
-/// An 8-bit RGB 9/7 decode with ICT on several threads as one pipeline
-/// (`StrictPipeline97`) into `raster`: the blocks decode in the order the
-/// rows of the image need them, and row bands of the image run every
-/// inverse 9/7 level and the ICT (and go to `raster.rows`) as soon as their
-/// blocks are in, while later blocks still decode. False, with nothing done,
-/// where it does not apply (one thread, ROI, region pruning, reduced
-/// resolution, blocks not in whole rows per band); the caller then decodes
-/// whole planes.
-fn decodeStrictRgb8Pipelined97(
+/// An RGB 9/7 decode on several threads as one pipeline
+/// (`StrictPipeline97`): the blocks decode in the order the rows of the
+/// image need them, and row bands of the image run every inverse 9/7 level
+/// and the colour transform as soon as their blocks are in, while later
+/// blocks still decode. 8-bit samples with ICT go to `rgb8` (and its
+/// `rows`) where it is given, and the image returned is a shell; otherwise
+/// the image carries 16-bit samples (any depth, ICT or none), handed to
+/// `rgb8.rows16` too where that is set. Null, with
+/// nothing done, where it does not apply (one thread, ROI, region pruning,
+/// reduced resolution, blocks not in whole rows per band); the caller then
+/// decodes whole planes.
+fn decodeStrictPipelined97(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     catalog: StrictPacketBlockCatalog,
     options: DecodeOptions,
     timings: ?*DecodeTimings,
     reconstruction: *IrreversibleReconstruction,
-    raster: *Rgb8Raster,
-) !bool {
-    if (options.threads < 2 or options.resolution_reduction != 0) return false;
-    if (header.mct == .none or header.bit_depth != 8 or header.transform != .irreversible_9_7) return false;
-    if (catalog.component_count < 3) return false;
+    rgb8: ?*Rgb8Raster,
+) !?image.RgbImage {
+    if (options.threads < 2 or options.resolution_reduction != 0) return null;
+    if (header.transform != .irreversible_9_7) return null;
+    if (catalog.component_count != 3) return null;
+    const raster8: ?*Rgb8Raster = if (header.mct != .none and header.bit_depth == 8) rgb8 else null;
     var deltas: [3][]const f64 = undefined;
     for (&deltas, reconstruction.jobs, 0..) |*component_deltas, job, component| {
         // As the in-place dequantization during Tier-1 requires.
-        if (componentRoiShiftForHeader(header, component) != 0 or job.reduction != 0) return false;
-        const blocks = job.blocks orelse return false;
-        if (strictBlocksHaveRegionPruning(blocks)) return false;
+        if (componentRoiShiftForHeader(header, component) != 0 or job.reduction != 0) return null;
+        const blocks = job.blocks orelse return null;
+        if (strictBlocksHaveRegionPruning(blocks)) return null;
         component_deltas.* = job.deltas;
     }
     const start_ns = monotonicNs();
     var pipeline = StrictPipeline97{ .catalog = catalog, .options = options };
     defer pipeline.deinit(allocator);
-    if (!try pipeline.init(allocator, header, deltas)) return false;
+    if (!try pipeline.init(allocator, header, deltas)) return null;
     for (&reconstruction.jobs) |*job| job.shape = .{ .width = job.width, .height = job.height, .x0 = job.x0, .y0 = job.y0 };
     try reconstruction.checkShapes(header, 0);
     const first = reconstruction.jobs[0];
-    const blocks_ns = try pipeline.run(allocator, header, first.levels, first.x0, first.y0, options.threads, raster, start_ns);
+    var decoded: image.RgbImage = undefined;
+    var out: StrictPipeline97.Output = undefined;
+    if (raster8) |raster| {
+        decoded = rgb8ImageShell(allocator, header);
+        out = .{ .rgb8 = try allocateRgb8Raster(allocator, raster, header.width, header.height) };
+    } else {
+        const samples = try std.math.mul(usize, try std.math.mul(usize, header.width, header.height), 3);
+        decoded = .{
+            .allocator = allocator,
+            .width = header.width,
+            .height = header.height,
+            .bit_depth = header.bit_depth,
+            .samples = try allocator.alloc(u16, samples),
+        };
+        out = .{ .rgb16 = decoded.samples };
+    }
+    errdefer if (raster8) |raster| freeRgb8Raster(allocator, raster) else allocator.free(decoded.samples);
+    const sink: StrictPipeline97.Sink = if (raster8) |raster|
+        (if (raster.rows) |rows| .{ .rgb8 = rows } else .none)
+    else if (rgb8) |raster|
+        (if (raster.rows16) |rows| .{ .rgb16 = rows } else .none)
+    else
+        .none;
+    const blocks_ns = try pipeline.run(allocator, header, first.levels, first.x0, first.y0, options.threads, out, sink, start_ns);
+    if (rgb8) |raster| raster.streamed = sink != .none;
     if (timings) |t| {
         // Until the last block as the block stage, the rest as the colour
         // stage.
@@ -13700,10 +13743,10 @@ fn decodeStrictRgb8Pipelined97(
         t.block_payload_ns += @min(blocks_ns, total);
         t.color_transform_ns += total -| blocks_ns;
     }
-    return true;
+    return decoded;
 }
 
-/// The state of `decodeStrictRgb8Pipelined97`: the coefficient planes (each
+/// The state of `decodeStrictPipelined97`: the coefficient planes (each
 /// block dequantized in place as soon as it is decoded), the blocks in the
 /// order the image rows need them, and per band and row of blocks the count
 /// of blocks still to decode. A row band's streams (`Rows`) wait for the
@@ -13723,6 +13766,28 @@ const StrictPipeline97 = struct {
     blocks_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     start_ns: u64 = 0,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// Where the pixels go: 8-bit samples after the ICT, or 16-bit ones
+    /// (the header's depth) after the ICT or none.
+    const Output = union(enum) {
+        rgb8: []u8,
+        rgb16: []u16,
+
+        fn bytes(self: Output) []u8 {
+            return switch (self) {
+                .rgb8 => |samples| samples,
+                .rgb16 => |samples| std.mem.sliceAsBytes(samples),
+            };
+        }
+    };
+
+    /// Where the rows go in order as they are done, for an `Output` of the
+    /// same kind.
+    const Sink = union(enum) {
+        none,
+        rgb8: Rgb8RowSink,
+        rgb16: Rgb16RowSink,
+    };
 
     const Band = struct {
         rows: StrictBandBlockRows,
@@ -13857,8 +13922,9 @@ const StrictPipeline97 = struct {
         }
     }
 
-    /// Decodes into `raster` with up to `threads` jobs; returns when the
-    /// last block was done, from `start_ns`.
+    /// Decodes into `out` with up to `threads` jobs, handing the rows to
+    /// `sink` in order as they are done; returns when the last block was
+    /// done, from `start_ns`.
     fn run(
         self: *StrictPipeline97,
         allocator: std.mem.Allocator,
@@ -13867,9 +13933,15 @@ const StrictPipeline97 = struct {
         x0: u32,
         y0: u32,
         threads: usize,
-        raster: *Rgb8Raster,
+        out: Output,
+        sink: Sink,
         start_ns: u64,
     ) !u64 {
+        switch (sink) {
+            .none => {},
+            .rgb8 => if (out != .rgb8) return CodestreamError.InvalidCodestream,
+            .rgb16 => if (out != .rgb16) return CodestreamError.InvalidCodestream,
+        }
         const width = header.width;
         const height = header.height;
         self.start_ns = start_ns;
@@ -13878,8 +13950,6 @@ const StrictPipeline97 = struct {
             plane.* = try std.heap.smp_allocator.alloc(i32, pixels);
             target.plane = plane.*;
         }
-        const out = try allocateRgb8Raster(allocator, raster, width, height);
-        errdefer freeRgb8Raster(allocator, raster);
         const Stream = Inverse97PipelineStream;
         // A few bands per thread balance fast and slow cores; each band costs
         // four extra rows per level.
@@ -13911,7 +13981,7 @@ const StrictPipeline97 = struct {
             std.mem.sliceAsBytes(self.planes[0]),
             std.mem.sliceAsBytes(self.planes[1]),
             std.mem.sliceAsBytes(self.planes[2]),
-            out,
+            out.bytes(),
             std.mem.sliceAsBytes(scratch),
         });
         for (jobs, 0..) |*job, index| {
@@ -13927,8 +13997,10 @@ const StrictPipeline97 = struct {
                 .next_band = &next_band,
                 .done = done,
                 .out = out,
+                .bit_depth = header.bit_depth,
+                .ict = header.mct != .none,
                 .scratch = scratch[index * worker_scratch ..][0..worker_scratch],
-                .sink = if (index == 0) raster.rows else null,
+                .sink = if (index == 0) sink else .none,
             };
         }
         // Run in order without the pool, the first job does everything.
@@ -13940,7 +14012,6 @@ const StrictPipeline97 = struct {
             job.result catch |err| if (err != Aborted.StrictPipelineAborted) return err;
         }
         for (jobs) |job| try job.result;
-        raster.streamed = raster.rows != null;
         return self.blocks_ns.load(.acquire);
     }
 
@@ -13965,10 +14036,13 @@ const StrictPipeline97 = struct {
         band_need: []const usize,
         next_band: *std.atomic.Value(usize),
         done: []std.atomic.Value(bool),
-        out: []u8,
+        out: Output,
+        bit_depth: u8,
+        /// Inverse ICT, or the components as they are.
+        ict: bool,
         scratch: []f32,
         /// The first job's: the sink it writes the bands to, in order.
-        sink: ?Rgb8RowSink = null,
+        sink: Sink = .none,
         block_scratch: ebcot.DecodeBlockScratchFor(i32) = undefined,
         ht_decoder: ht.Decoder(i32) = undefined,
         result: anyerror!void = {},
@@ -13978,7 +14052,7 @@ const StrictPipeline97 = struct {
             defer self.block_scratch.deinit();
             self.ht_decoder = ht.Decoder(i32).init(std.heap.smp_allocator);
             defer self.ht_decoder.deinit();
-            self.result = if (self.sink) |sink| self.write(sink) else self.work();
+            self.result = if (self.sink != .none) self.write() else self.work();
             if (self.result) |_| {} else |_| self.pipeline.failed.store(true, .release);
         }
 
@@ -13988,11 +14062,10 @@ const StrictPipeline97 = struct {
 
         /// The bands to the sink in order, as many finished ones at a time
         /// as there are; while the next is not finished, other work.
-        fn write(self: *Worker, sink: Rgb8RowSink) !void {
-            const row_bytes = self.width * 3;
+        fn write(self: *Worker) !void {
             const band_count = self.done.len;
             // An empty band first: the sink opens its file meanwhile.
-            try sink.write(sink.context, self.width, self.height, self.out[0..0]);
+            try self.emit(0, 0);
             var next: usize = 0;
             var spins: usize = 0;
             while (next < band_count) {
@@ -14001,7 +14074,7 @@ const StrictPipeline97 = struct {
                 if (end > next) {
                     const first_row = next * self.band_rows;
                     const end_row = @min(self.height, end * self.band_rows);
-                    try sink.write(sink.context, self.width, self.height, self.out[first_row * row_bytes .. end_row * row_bytes]);
+                    try self.emit(first_row, end_row);
                     next = end;
                     continue;
                 }
@@ -14009,6 +14082,16 @@ const StrictPipeline97 = struct {
                 if (try self.step()) {
                     spins = 0;
                 } else pipelineWait(&spins);
+            }
+        }
+
+        /// Rows `first..end` of the output to the sink.
+        fn emit(self: *Worker, first: usize, end: usize) !void {
+            const row_samples = self.width * 3;
+            switch (self.sink) {
+                .none => {},
+                .rgb8 => |sink| try sink.write(sink.context, self.width, self.height, self.out.rgb8[first * row_samples .. end * row_samples]),
+                .rgb16 => |sink| try sink.write(sink.context, self.width, self.height, self.bit_depth, self.out.rgb16[first * row_samples .. end * row_samples]),
             }
         }
 
@@ -14064,7 +14147,20 @@ const StrictPipeline97 = struct {
                 component_stream.seek(first);
             }
             for (first..end) |row| {
-                try color.inverseIctBandInto8(try streams[0].next(row), try streams[1].next(row), try streams[2].next(row), self.out[row * row_bytes ..][0..row_bytes]);
+                const c0 = try streams[0].next(row);
+                const c1 = try streams[1].next(row);
+                const c2 = try streams[2].next(row);
+                switch (self.out) {
+                    .rgb8 => |out| try color.inverseIctBandInto8(c0, c1, c2, out[row * row_bytes ..][0..row_bytes]),
+                    .rgb16 => |out| {
+                        const pixels = out[row * row_bytes ..][0..row_bytes];
+                        if (self.ict) {
+                            try color.inverseIctBandInto(u16, c0, c1, c2, self.bit_depth, pixels);
+                        } else {
+                            try color.inverseNoTransformFloatBand(c0, c1, c2, self.bit_depth, pixels);
+                        }
+                    },
+                }
             }
             self.done[band].store(true, .release);
         }

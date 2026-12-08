@@ -353,6 +353,7 @@ Primary public types:
 - `DecodeOptions`
 - `Rgb8Raster`
 - `Rgb8RowSink`
+- `Rgb16RowSink`
 - `TileSinkInfo`
 - `TileSinkComponentLayout`
 - `TileSinkRegion`
@@ -656,7 +657,12 @@ Primary public functions:
   height) and sets `streamed`; the image is complete only if the decode
   returns without an error. One thread leaves `bytes` empty; several fill
   it on the way, and the caller frees it as usual. JP2-to-TIFF conversions
-  use it to write the file band by band.
+  use it to write the file band by band. With `Rgb8Raster.rows16` set to an
+  `Rgb16RowSink`, a decode that returns 16-bit samples and produces them in
+  row bands (9/7 on several threads, other than 8-bit with ICT: any depth,
+  ICT or no MCT) hands them to that sink the same way, with the image's
+  width, height, and bit depth, and sets `streamed`; the returned image
+  still carries all its samples.
   `DecodeOptions.quality_layer_limit` selects the first N quality layers on the
   shared strict packet catalog; zero keeps all layers. Values above COD/Layers
   fail closed. Every later packet header and payload span is still parsed and

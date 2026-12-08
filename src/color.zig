@@ -1291,18 +1291,41 @@ pub fn inverseIctThreadedInto8(planes: IctPlanes, out: []u8, requested_threads: 
 /// One band of `inverseIctThreadedInto8` on the calling thread: `y`, `cb` and
 /// `cr` hold the band's samples and `out` receives its pixels.
 pub fn inverseIctBandInto8(y: []const f32, cb: []const f32, cr: []const f32, out: []u8) ColorError!void {
+    return inverseIctBandInto(u8, y, cb, cr, 8, out);
+}
+
+/// One band of `inverseIctThreaded` (`Sample` u16) or
+/// `inverseIctThreadedInto8` (u8, `bit_depth` 8) on the calling thread.
+pub fn inverseIctBandInto(comptime Sample: type, y: []const f32, cb: []const f32, cr: []const f32, bit_depth: u8, out: []Sample) ColorError!void {
     if (cb.len != y.len or cr.len != y.len or out.len != y.len * 3) return ColorError.InvalidImage;
+    if (Sample == u8 and bit_depth > 8) return ColorError.InvalidImage;
     // The range kernel only reads the planes.
     var slices = [3][]f32{ @constCast(y), @constCast(cb), @constCast(cr) };
     const planes = IctPlanes{
         .allocator = undefined,
         .width = y.len,
         .height = 1,
-        .bit_depth = 8,
+        .bit_depth = bit_depth,
         .planes = &slices,
     };
-    const shift: f32 = @floatFromInt(try dcLevelShift(8));
-    inverseIctRange(out, planes, 0, y.len, shift, try maxSample(8));
+    const shift: f32 = @floatFromInt(try dcLevelShift(bit_depth));
+    inverseIctRange(out, planes, 0, y.len, shift, try maxSample(bit_depth));
+}
+
+/// One band of `inverseNoTransformFloatThreaded` on the calling thread:
+/// `r`, `g` and `b` hold the band's samples and `out` receives its pixels.
+pub fn inverseNoTransformFloatBand(r: []const f32, g: []const f32, b: []const f32, bit_depth: u8, out: []u16) ColorError!void {
+    if (g.len != r.len or b.len != r.len or out.len != r.len * 3) return ColorError.InvalidImage;
+    var slices = [3][]f32{ @constCast(r), @constCast(g), @constCast(b) };
+    const planes = IctPlanes{
+        .allocator = undefined,
+        .width = r.len,
+        .height = 1,
+        .bit_depth = bit_depth,
+        .planes = &slices,
+    };
+    const shift: f32 = @floatFromInt(try dcLevelShift(bit_depth));
+    inverseNoTransformFloatRange(out, planes, 0, r.len, shift, try maxSample(bit_depth));
 }
 
 pub fn inverseIctThreaded(

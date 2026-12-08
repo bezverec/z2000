@@ -337,7 +337,7 @@ fn jp2ToTiffParsed(
     const decode_start = clock.monotonicNs();
     var rgb8_raster = codestream.Rgb8Raster{};
     defer allocator.free(rgb8_raster.bytes);
-    var file_rows: ?Rgb8FileRows = null;
+    var file_rows: ?RgbFileRows = null;
     defer if (file_rows) |*rows| rows.deinit();
     var decoded: tiff.DecodedImage = if (info.has_palette) palette: {
         var indexed = if (collect_decode_timings)
@@ -436,12 +436,7 @@ fn jp2ToTiffParsed(
             // straight into the TIFF file buffer (header and ICC room around
             // them); where the decoder cannot, it returns samples as usual.
             var rgb_options = options;
-            if (!convert_to_srgb and info.bits_per_component == 8) {
-                const icc_len = if (info.has_icc_profile) info.icc_profile_bytes else 0;
-                rgb8_raster = .{
-                    .prefix_len = try tiff.rgbRasterOffset(info.width, info.height, 8, icc_len),
-                    .suffix_len = icc_len,
-                };
+            if (!convert_to_srgb) {
                 // A decode that produces rows in bands writes the file band
                 // by band as they come, from the first band on, once the
                 // tile-part audit has passed.
@@ -452,7 +447,13 @@ fn jp2ToTiffParsed(
                     .icc_profile = try jp2.extractParsedIccProfile(allocator, bytes, info),
                     .audit = audit,
                 };
-                rgb8_raster.rows = file_rows.?.sink();
+                if (info.bits_per_component == 8) {
+                    const icc_len = if (info.has_icc_profile) info.icc_profile_bytes else 0;
+                    rgb8_raster.prefix_len = try tiff.rgbRasterOffset(info.width, info.height, 8, icc_len);
+                    rgb8_raster.suffix_len = icc_len;
+                    rgb8_raster.rows = file_rows.?.sink();
+                }
+                rgb8_raster.rows16 = file_rows.?.sink16();
                 rgb_options.rgb8_raster = &rgb8_raster;
             }
             break :rgb .{ .rgb = if (collect_decode_timings)
@@ -540,9 +541,10 @@ fn jp2ToTiffParsed(
     };
 }
 
-/// `codestream.Rgb8RowSink` onto a `tiff.RgbBandWriter` created at the
-/// first band, with the image's size from the decoder.
-const Rgb8FileRows = struct {
+/// `codestream.Rgb8RowSink` and `codestream.Rgb16RowSink` onto a
+/// `tiff.RgbBandWriter` created at the first band, with the image's size
+/// and depth from the decoder.
+const RgbFileRows = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -551,29 +553,45 @@ const Rgb8FileRows = struct {
     audit: *TilePartAuditTask,
     writer: ?tiff.RgbBandWriter = null,
 
-    fn sink(self: *Rgb8FileRows) codestream.Rgb8RowSink {
+    fn sink(self: *RgbFileRows) codestream.Rgb8RowSink {
         return .{ .context = self, .write = write };
     }
 
+    fn sink16(self: *RgbFileRows) codestream.Rgb16RowSink {
+        return .{ .context = self, .write = write16 };
+    }
+
     fn write(context: *anyopaque, width: usize, height: usize, rows: []const u8) anyerror!void {
-        const self: *Rgb8FileRows = @ptrCast(@alignCast(context));
+        const self: *RgbFileRows = @ptrCast(@alignCast(context));
+        try (try self.open(width, height, 8)).writeRows8(rows);
+    }
+
+    fn write16(context: *anyopaque, width: usize, height: usize, bit_depth: u8, rows: []const u16) anyerror!void {
+        const self: *RgbFileRows = @ptrCast(@alignCast(context));
+        try (try self.open(width, height, bit_depth)).writeRows(rows);
+    }
+
+    /// The writer, created at the first call.
+    fn open(self: *RgbFileRows, width: usize, height: usize, bit_depth: u8) !*tiff.RgbBandWriter {
         if (self.writer == null) {
             try self.audit.finish();
-            self.writer = try tiff.RgbBandWriter.init(self.io, self.allocator, self.path, width, height, 8, self.icc_profile);
+            self.writer = try tiff.RgbBandWriter.init(self.io, self.allocator, self.path, width, height, bit_depth, self.icc_profile);
         }
         const writer = &self.writer.?;
-        if (writer.layout.width != width or writer.layout.height != height) return tiff.TiffError.InvalidTagValue;
-        try writer.writeRows8(rows);
+        if (writer.layout.width != width or writer.layout.height != height or writer.layout.bit_depth != bit_depth) {
+            return tiff.TiffError.InvalidTagValue;
+        }
+        return writer;
     }
 
     /// Appends the ICC profile and closes the file; fails unless every row
     /// was written.
-    fn finish(self: *Rgb8FileRows) !void {
+    fn finish(self: *RgbFileRows) !void {
         const writer = if (self.writer) |*writer| writer else return tiff.TiffError.InvalidTagValue;
         try writer.finish();
     }
 
-    fn deinit(self: *Rgb8FileRows) void {
+    fn deinit(self: *RgbFileRows) void {
         if (self.writer) |*writer| writer.deinit();
         if (self.icc_profile) |profile| self.allocator.free(profile);
         self.* = undefined;

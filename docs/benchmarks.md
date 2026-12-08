@@ -46,6 +46,38 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-08: Intel Core i5-14500, several-thread 9/7 RGB pipeline for every depth, streamed
+
+Base `7106c07`, `decode-temp-jp2` of 2048x2048 16-bit RGB 9/7 ICT images
+from Kakadu (Part 1 and `Cmodes=HT`, 6.2 MB each), 15 interleaved
+`--timings` rounds, a host with background load, medians. "Pipeline" is
+the 16-bit pipeline into the returned samples alone, "streamed" adds
+the TIFF write from the pipeline's bands (this change):
+
+| Stream | Threads | Base total | Pipeline | Streamed | Block stage base / streamed | TIFF write base / streamed |
+| --- | --- | --- | --- | --- | --- | --- |
+| HT 9/7 RGB 16-bit | 20 | 41.02 ms | 37.69 ms | 26.72 ms | 15.78 / 18.91 ms | 13.49 / 0.55 ms |
+| HT 9/7 RGB 16-bit | 8 | 49.82 ms | 48.80 ms | 36.59 ms | 26.73 / 30.54 ms | 14.56 / 0.27 ms |
+| Part 1 9/7 RGB 16-bit | 20 | 80.14 ms | 68.77 ms | 56.69 ms | 54.88 / 50.34 ms | 14.21 / 0.45 ms |
+| Part 1 9/7 RGB 16-bit | 8 | 128.00 ms | 106.45 ms | 91.80 ms | 104.00 / 85.94 ms | 13.38 / 0.27 ms |
+
+(The base also spent 2 to 5 ms in its inverse DWT tail and 1.4 to 1.6 ms
+in the ICT; the pipeline's block stage ends at its last block, and its
+remaining 0.9 to 2.1 ms is reported as the colour stage.)
+
+Process wall time, 15 interleaved rounds, medians, against Kakadu 8.4.1
+`kdu_expand -num_threads N` to TIFF:
+
+| Stream | Threads | Base | This change | Kakadu |
+| --- | --- | --- | --- | --- |
+| HT 9/7 RGB 16-bit | 20 | 62.1 ms | 45.0 ms | 59.3 ms |
+| HT 9/7 RGB 16-bit | 8 | 70.2 ms | 55.0 ms | 58.6 ms |
+| Part 1 9/7 RGB 16-bit | 20 | 85.3 ms | 73.4 ms | 88.9 ms |
+| Part 1 9/7 RGB 16-bit | 8 | 123.1 ms | 113.2 ms | 131.1 ms |
+
+Output byte-identical (16-bit and 8-bit RGB sweeps with ICT and without
+MCT on 1, 3, and 20 threads, 12-bit Kakadu streams on 2 to 20 threads).
+
 ## 2026-12-08: Intel Core i5-14500, several-thread planar 9/7 decode in row bands
 
 Base `ba7ac2a`, `decode-temp-jp2` of 2048x2048 grayscale 8-bit images
