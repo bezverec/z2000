@@ -59,8 +59,8 @@ pub fn Decoder(comptime Coefficient: type) type {
         allocator: std.mem.Allocator,
         /// `decode`'s output, `width * height` coefficients in raster order.
         coefficients: std.ArrayList(Coefficient) = .empty,
-        /// SigProp and MagRef state, one byte per sample, for blocks with
-        /// refinement passes.
+        /// SigProp and MagRef state, three nibble planes (`decodeRefinement`),
+        /// for blocks with refinement passes.
         flags: std.ArrayList(u8) = .empty,
         /// Significance and exponents E_n of the bottom lines of the previous
         /// and the current quad row, one zero guard column on either side.
@@ -114,44 +114,149 @@ pub fn Decoder(comptime Coefficient: type) type {
             else
                 try self.decodeCleanup(true, block, out, stride);
             if (block.passes == 1) return;
+            try self.decodeRefinement(block, out, stride);
+        }
 
-            // The refinement passes need cleanup significance apart from the
-            // samples they make significant, and leave the midpoint to last.
-            const area = block.width * block.height;
-            try self.flags.resize(self.allocator, area);
-            const flags = self.flags.items;
-            for (0..block.height) |y| {
-                for (out[y * stride ..][0..block.width], flags[y * block.width ..][0..block.width]) |value, *flag| {
-                    flag.* = @intFromBool(value != 0);
+        /// The SigProp pass (7.4) and, with three passes, the MagRef pass
+        /// (7.5) after the cleanup left `mu_n << p` and the sign, then the
+        /// midpoint of what stays unknown. The state is one nibble per
+        /// column of each four-line stripe (bit r for row r): cleanup
+        /// significance, significance from SigProp, and per sample either
+        /// the sign of a SigProp-significant one or the MagRef bit of a
+        /// cleanup-significant one.
+        fn decodeRefinement(self: *Self, block: Block, out: []Coefficient, stride: usize) Error!void {
+            const width = block.width;
+            const height = block.height;
+            const stripes = (height + 3) / 4;
+            // A zero guard column on either side.
+            const columns = width + 2;
+            const area = stripes * columns;
+            try self.flags.resize(self.allocator, 3 * area);
+            @memset(self.flags.items, 0);
+            const significant = self.flags.items[0..area];
+            const newly = self.flags.items[area..][0..area];
+            const extra = self.flags.items[2 * area ..][0..area];
+            for (0..height) |y| {
+                const bit: u8 = @as(u8, 1) << @intCast(y % 4);
+                const nibbles = significant[(y / 4) * columns + 1 ..][0..width];
+                for (out[y * stride ..][0..width], nibbles) |value, *nibble| {
+                    nibble.* |= if (value != 0) bit else 0;
                 }
             }
+
             try checkSegmentBytes(block.refinement, max_refinement_length);
             var sig_prop = ForwardReader{ .bytes = block.refinement, .synthesize_ff = false };
-            try decodeSigProp(flags, block.width, block, &sig_prop);
-            if (block.passes == 3) {
-                var mag_ref = MagRefReader.init(block.refinement);
-                decodeMagRef(flags, block.width, block, &mag_ref);
-            }
-            const p = block.cleanup_plane;
-            for (0..block.height) |y| {
-                for (out[y * stride ..][0..block.width], flags[y * block.width ..][0..block.width]) |*value, flag| {
-                    var magnitude: u64 = @abs(value.*);
-                    var negative = value.* < 0;
-                    var lowest: u8 = p;
-                    if (magnitude != 0) {
-                        if ((flag & flag_refined) != 0) {
-                            lowest = p - 1;
-                            if ((flag & flag_refinement_bit) != 0) magnitude |= @as(u64, 1) << @intCast(p - 1);
+            for (0..stripes) |stripe| {
+                const base = stripe * columns;
+                const rows: u3 = @intCast(@min(4, height - stripe * 4));
+                const row_mask: u8 = (@as(u8, 1) << rows) - 1;
+                const sig = significant[base..][0..columns];
+                const new = newly[base..][0..columns];
+                // The stripe above is done; the one below has only cleanup
+                // significance yet, and none with the vertically causal
+                // context.
+                const above: ?[2][]const u8 = if (stripe > 0)
+                    .{ significant[base - columns ..][0..columns], newly[base - columns ..][0..columns] }
+                else
+                    null;
+                const below: ?[]const u8 = if (stripe + 1 < stripes and !block.vertical_causal)
+                    significant[base + columns ..][0..columns]
+                else
+                    null;
+                var group: usize = 0;
+                while (group < width) : (group += 4) {
+                    const group_end = @min(group + 4, width);
+                    for (group + 1..group_end + 1) |c| {
+                        // Rows -1 to 4 of the columns beside, and the rows
+                        // above and below the stripe of this one too; later
+                        // columns carry no SigProp significance yet.
+                        var near: u8 = (sig[c - 1] | new[c - 1] | sig[c + 1]) << 1;
+                        if (above) |lines| near |= ((lines[0][c - 1] | lines[1][c - 1] | lines[0][c] | lines[1][c] | lines[0][c + 1] | lines[1][c + 1]) >> 3) & 1;
+                        if (below) |line| near |= ((line[c - 1] | line[c] | line[c + 1]) & 1) << 5;
+                        var own = sig[c];
+                        // A whole stripe with four bits at hand: the column
+                        // in one lookup.
+                        if (rows == 4 and sig_prop.count >= 4) {
+                            const entry = sig_prop_column[near | @as(usize, own) << 6 | @as(usize, @intCast(sig_prop.buffer & 15)) << 10];
+                            sig_prop.buffer >>= @intCast(entry >> 4);
+                            sig_prop.count -= @intCast(entry >> 4);
+                            new[c] = entry & 15;
+                            continue;
                         }
-                    } else if ((flag & flag_refinement_bit) != 0) {
-                        // Newly significant in the SigProp pass.
-                        lowest = p - 1;
-                        magnitude = @as(u64, 1) << @intCast(p - 1);
-                        negative = (flag & flag_negative) != 0;
+                        var candidates = ~own & row_mask;
+                        var made: u8 = 0;
+                        while (candidates != 0) {
+                            const r: u3 = @intCast(@ctz(candidates));
+                            candidates &= candidates - 1;
+                            const context = ((near >> r) & 7) | (((own << 1) >> r) & 5);
+                            if (context == 0) continue;
+                            if (try sig_prop.bit() == 1) {
+                                made |= @as(u8, 1) << r;
+                                own |= @as(u8, 1) << r;
+                            }
+                        }
+                        new[c] = made;
                     }
-                    if (magnitude != 0 and lowest > 0) magnitude |= @as(u64, 1) << @intCast(lowest - 1);
-                    const signed: Coefficient = @intCast(magnitude);
-                    value.* = if (negative) -signed else signed;
+                    for (group + 1..group_end + 1) |c| {
+                        const made = new[c];
+                        const signs = try sig_prop.bits(@popCount(made));
+                        extra[base + c] = nibble_deposit[@as(usize, made) << 4 | @as(usize, @intCast(signs))];
+                    }
+                }
+            }
+            const refined = block.passes == 3;
+            if (refined) {
+                var mag_ref = MagRefReader.init(block.refinement);
+                for (0..stripes) |stripe| {
+                    const base = stripe * columns;
+                    for (significant[base + 1 ..][0..width], extra[base + 1 ..][0..width]) |nibble, *bits| {
+                        const refinement = mag_ref.bits(@popCount(nibble));
+                        bits.* |= nibble_deposit[@as(usize, nibble) << 4 | refinement];
+                    }
+                }
+            }
+
+            // The lowest decoded plane is p - 1 for refined samples and
+            // those SigProp made significant, p for the others; the
+            // midpoint goes one plane below it.
+            const p = block.cleanup_plane;
+            const half_below: u64 = if (p >= 2) @as(u64, 1) << @intCast(p - 2) else 0;
+            const plane_bit: u64 = @as(u64, 1) << @intCast(p - 1);
+            const cleanup_add: Coefficient = @intCast(if (refined) half_below else plane_bit);
+            const refinement_add: Coefficient = @intCast(plane_bit);
+            const new_magnitude: Coefficient = @intCast(plane_bit | half_below);
+            const lanes = 8;
+            const Values = @Vector(lanes, Coefficient);
+            const Nibbles = @Vector(lanes, u8);
+            const zero: Values = @splat(0);
+            const refinement_adds: Values = @splat(if (refined) refinement_add else 0);
+            for (0..height) |y| {
+                const r: u3 = @intCast(y % 4);
+                const rows: @Vector(lanes, u3) = @splat(r);
+                const one: Nibbles = @splat(1);
+                const base = (y / 4) * columns + 1;
+                const row = out[y * stride ..][0..width];
+                var x: usize = 0;
+                while (x + lanes <= width) : (x += lanes) {
+                    const value: Values = row[x..][0..lanes].*;
+                    const sig = (@as(Nibbles, significant[base + x ..][0..lanes].*) >> rows) & one;
+                    const new = (@as(Nibbles, newly[base + x ..][0..lanes].*) >> rows) & one;
+                    const set = ((@as(Nibbles, extra[base + x ..][0..lanes].*) >> rows) & one) != @as(Nibbles, @splat(0));
+                    // Bits below p of a cleanup value are still zero.
+                    const add = @select(Coefficient, sig != @as(Nibbles, @splat(0)), @as(Values, @splat(cleanup_add)) + @select(Coefficient, set, refinement_adds, zero), zero);
+                    const adjusted = @select(Coefficient, value < zero, value - add, value + add);
+                    const made = @select(Coefficient, set, @as(Values, @splat(-new_magnitude)), @as(Values, @splat(new_magnitude)));
+                    row[x..][0..lanes].* = @select(Coefficient, new != @as(Nibbles, @splat(0)), made, adjusted);
+                }
+                for (row[x..], significant[base + x ..][0 .. width - x], newly[base + x ..][0 .. width - x], extra[base + x ..][0 .. width - x]) |*value, sig, new, bits| {
+                    const set = ((bits >> r) & 1) != 0;
+                    const add: Coefficient = if (((sig >> r) & 1) == 0)
+                        0
+                    else
+                        cleanup_add + if (refined and set) refinement_add else 0;
+                    const adjusted = if (value.* < 0) value.* - add else value.* + add;
+                    const made = if (set) -new_magnitude else new_magnitude;
+                    value.* = if (((new >> r) & 1) != 0) made else adjusted;
                 }
             }
         }
@@ -1497,9 +1602,7 @@ const cxt_vlc_encode_1 = buildEncodeTable(&cxt_vlc_table_1);
 
 const flag_significant: u8 = 0x01;
 const flag_negative: u8 = 0x02;
-/// z_n: the sample was visited by SigProp or MagRef.
-const flag_refined: u8 = 0x04;
-/// r_n: the refinement bit decoded for it.
+/// r_n: the refinement bit coded for the sample.
 const flag_refinement_bit: u8 = 0x08;
 
 const Quad = struct {
@@ -1994,63 +2097,87 @@ const MagRefReader = struct {
     bytes: []const u8,
     position: isize,
     last: u8 = 0xff,
-    current: u8 = 0,
-    remaining: u4 = 0,
+    buffer: u64 = 0,
+    count: u7 = 0,
 
     fn init(bytes: []const u8) MagRefReader {
         return .{ .bytes = bytes, .position = @as(isize, @intCast(bytes.len)) - 1 };
     }
 
-    fn bit(self: *MagRefReader) u1 {
-        if (self.remaining == 0) {
-            var value: u8 = 0;
-            if (self.position >= 0) {
-                value = self.bytes[@intCast(self.position)];
-                self.position -= 1;
+    /// The next `n <= 4` bits, the first one least significant.
+    inline fn bits(self: *MagRefReader, n: u4) u4 {
+        if (self.count < n) {
+            @branchHint(.unlikely);
+            // Whole bytes until the buffer holds 49 bits or more.
+            while (self.count <= 48) {
+                var value: u8 = 0;
+                if (self.position >= 0) {
+                    value = self.bytes[@intCast(self.position)];
+                    self.position -= 1;
+                }
+                const width: u4 = if (self.last > 0x8f and (value & 0x7f) == 0x7f) 7 else 8;
+                self.last = value;
+                self.buffer |= (@as(u64, value) & ((@as(u64, 1) << width) - 1)) << @intCast(self.count);
+                self.count += width;
             }
-            self.remaining = if (self.last > 0x8f and (value & 0x7f) == 0x7f) 7 else 8;
-            self.last = value;
-            self.current = value;
         }
-        const result: u1 = @intCast(self.current & 1);
-        self.current >>= 1;
-        self.remaining -= 1;
-        return result;
+        const value: u4 = @intCast(self.buffer & ((@as(u64, 1) << n) - 1));
+        self.buffer >>= n;
+        self.count -= n;
+        return value;
     }
 };
 
-/// The HT SigProp pass (7.4): four-line stripes, four-column groups, a
-/// magnitude step then a sign step over each group.
-fn decodeSigProp(flags: []u8, stride: usize, block: Block, reader: *ForwardReader) Error!void {
-    const width = block.width;
-    const height = block.height;
-    var stripe: usize = 0;
-    while (stripe < height) : (stripe += 4) {
-        const stripe_end = @min(stripe + 4, height);
-        // Vertically causal context leaves out the next stripe.
-        const below_limit = if (block.vertical_causal) stripe_end else height;
-        var group: usize = 0;
-        while (group < width) : (group += 4) {
-            const group_end = @min(group + 4, width);
-            for (group..group_end) |x| {
-                for (stripe..stripe_end) |y| {
-                    const location = y * stride + x;
-                    if ((flags[location] & flag_significant) != 0) continue;
-                    if (!sigPropNeighbourhood(flags, stride, width, below_limit, x, y)) continue;
-                    flags[location] |= flag_refined;
-                    if (try reader.bit() == 1) flags[location] |= flag_refinement_bit;
-                }
+/// `nibble_deposit[mask << 4 | bits]`: the low bits of `bits` placed at the
+/// set bits of the four-bit `mask`, lowest first.
+const nibble_deposit: [256]u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var table: [256]u8 = undefined;
+    for (0..16) |mask| {
+        for (0..16) |bits| {
+            var out: u8 = 0;
+            var used: u3 = 0;
+            for (0..4) |r| {
+                if ((mask >> r) & 1 == 0) continue;
+                if ((bits >> used) & 1 != 0) out |= 1 << r;
+                used += 1;
             }
-            for (group..group_end) |x| {
-                for (stripe..stripe_end) |y| {
-                    const location = y * stride + x;
-                    if ((flags[location] & flag_significant) != 0 or (flags[location] & flag_refinement_bit) == 0) continue;
-                    if (try reader.bit() == 1) flags[location] |= flag_negative;
-                }
-            }
+            table[mask << 4 | bits] = out;
         }
     }
-}
+    break :blk table;
+};
+
+/// `sig_prop_column[near | own << 6 | next << 10]`: the SigProp magnitude
+/// step over one column of a whole four-line stripe. `near` holds the
+/// significance about the column (bit 0 the row above the stripe, bits 1
+/// to 4 the rows of the stripe beside it, bit 5 the row below), `own` the
+/// column's cleanup significance, `next` the next four bits of the stream;
+/// the entry holds the rows made significant (low nibble) and the bits
+/// used (high nibble).
+const sig_prop_column: [1 << 14]u8 = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var table: [1 << 14]u8 = undefined;
+    for (0..1 << 14) |index| {
+        const near = index & 63;
+        const cleanup = (index >> 6) & 15;
+        const next = index >> 10;
+        var own = cleanup;
+        var made = 0;
+        var used = 0;
+        for (0..4) |r| {
+            if ((cleanup >> r) & 1 != 0) continue;
+            if ((((near >> r) & 7) | (((own << 1) >> r) & 5)) == 0) continue;
+            if ((next >> used) & 1 != 0) {
+                made |= 1 << r;
+                own |= 1 << r;
+            }
+            used += 1;
+        }
+        table[index] = made | used << 4;
+    }
+    break :blk table;
+};
 
 /// Whether a cleanup-significant sample neighbours (x, y), or a sample
 /// earlier in the stripe scan that SigProp made significant. During SigProp
@@ -2075,23 +2202,6 @@ fn sigPropNeighbourhood(
         }
     }
     return false;
-}
-
-/// The HT MagRef pass (7.5): one bit for each cleanup-significant sample,
-/// in stripe scan order.
-fn decodeMagRef(flags: []u8, stride: usize, block: Block, reader: *MagRefReader) void {
-    var stripe: usize = 0;
-    while (stripe < block.height) : (stripe += 4) {
-        const stripe_end = @min(stripe + 4, block.height);
-        for (0..block.width) |x| {
-            for (stripe..stripe_end) |y| {
-                const location = y * stride + x;
-                if ((flags[location] & flag_significant) == 0) continue;
-                flags[location] |= flag_refined;
-                if (reader.bit() == 1) flags[location] |= flag_refinement_bit;
-            }
-        }
-    }
 }
 
 test "CxtVLC lookups resolve every context and look-ahead" {

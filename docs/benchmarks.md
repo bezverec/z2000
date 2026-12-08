@@ -46,6 +46,27 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-08: Intel Core i5-14500, faster HT SigProp and MagRef decoding
+
+Base `9b5a02c`, `decode-temp-jp2` of the 2048x2048 HT 9/7 images of the
+two records below (grayscale 8-bit at `-rate 5`, 16-bit RGB; Kakadu
+`Cmodes=HT`, most blocks with SigProp and MagRef passes), 9 interleaved
+`--timings` rounds, a host with background load, medians:
+
+| Stream | Threads | Base total | This change | Block stage base -> this |
+| --- | --- | --- | --- | --- |
+| HT 9/7 gray | 1 | 84.00 ms | 55.52 ms | 56.60 -> 28.74 ms |
+| HT 9/7 gray | 20 | 17.34 ms | 14.93 ms | 6.42 -> 3.90 ms |
+| HT 9/7 RGB 16-bit | 1 | 175.38 ms | 130.76 ms | 128.53 -> 84.94 ms |
+| HT 9/7 RGB 16-bit | 20 | 28.55 ms | 28.02 ms | 20.40 -> 14.33 ms |
+
+Steps, the same rounds: per-stripe column nibbles alone (bit operations
+for the context, per-bit reads) left the gray block stage at 57 ms; the
+SigProp column table, the deposit tables for signs and MagRef bits, and
+the buffered MagRef reader brought it to 41.9 ms; reconstructing eight
+samples at a time to 28.7 ms. The 8-bit RGB HT image of the earlier
+records (cleanup passes only) is unchanged.
+
 ## 2026-12-08: Intel Core i5-14500, several-thread 9/7 RGB pipeline for every depth, streamed
 
 Base `7106c07`, `decode-temp-jp2` of 2048x2048 16-bit RGB 9/7 ICT images

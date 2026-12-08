@@ -5,6 +5,27 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Faster HT SigProp And MagRef Decoding (0.3.0 line)
+
+- The HT refinement passes decoded sample by sample on one byte of flags
+  each: SigProp scanned the eight neighbours of every insignificant
+  sample, MagRef and the signs read one bit per branch, and the final
+  reconstruction branched per sample. They now keep one nibble per column
+  of each four-line stripe (cleanup significance, SigProp significance,
+  and a sign or MagRef bit), find a sample's context with a few bit
+  operations, decode a whole column of a full stripe with one lookup in a
+  16 KiB table of the next four SigProp bits, place each column's sign
+  and MagRef bits with one lookup, read MagRef bits from a 64-bit buffer,
+  and reconstruct the block's samples eight at a time. Lossy HT images
+  with refinement passes (Kakadu `-rate` streams, z2000 `--rates`) gain;
+  cleanup-only blocks are unchanged. Output unchanged (653,112 decodes of
+  random blocks, coded, random, and truncated refinement segments, both
+  context modes, i32 and i64, identical to the previous decoder including
+  its errors; RGB and grayscale sweeps and 16 Kakadu HT streams on 1 to
+  20 threads byte-identical; 360 mutated files in ReleaseSafe without a
+  panic). Block stage of a 2048x2048 HT 9/7 image on one thread: gray
+  56.6 -> 28.7 ms, 16-bit RGB 128.5 -> 84.9 ms.
+
 ### Several-Thread 9/7 RGB Pipeline For Every Depth, Streamed (0.3.0 line)
 
 - The several-thread 9/7 pipeline (`StrictPipeline97`), which decodes the
