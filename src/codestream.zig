@@ -7080,7 +7080,11 @@ fn decodeLosslessPlanarBandsToSinkMeasured(
     for (bands.items, 0..) |band, band_index| {
         var band_options = options;
         band_options.tile_index = null;
-        band_options.reference_region = .{
+        // One band of the whole image is the plain decode: no window, so no
+        // copy of the decoded planes cut out of themselves.
+        const whole_image = options.reference_region == null and options.tile_index == null and
+            std.meta.eql(band, image_rect);
+        if (!whole_image) band_options.reference_region = .{
             .x0 = band.x0,
             .y0 = band.y0,
             .width = band.x1 - band.x0,
@@ -17390,6 +17394,11 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
     for (0..header.component_count) |component| {
         component_depths[component] = componentBitDepthForHeader(header, component);
     }
+    if (options.threads >= 2 and options.resolution_reduction == 0 and !apply_ict and
+        planarStreamable97(header, catalog))
+    {
+        return decodeIrreversiblePlanarStreamed97(allocator, header, catalog, options, component_depths, timings);
+    }
 
     var quantized = try color.RctPlanes.initWithComponentLayouts(
         allocator,
@@ -17452,45 +17461,10 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
     }
     while (initialized < header.component_count) {
         const component = initialized;
-        const width_u32 = std.math.cast(u32, catalog.component_widths[component]) orelse
-            return CodestreamError.InvalidCodestream;
-        const height_u32 = std.math.cast(u32, catalog.component_heights[component]) orelse
-            return CodestreamError.InvalidCodestream;
-        const x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch
-            return CodestreamError.InvalidCodestream;
-        const y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch
-            return CodestreamError.InvalidCodestream;
-        component_bands[component] = try subband.makeBandsForRegion(
-            allocator,
-            catalog.component_x0[component],
-            catalog.component_y0[component],
-            x1,
-            y1,
-            header.levels,
-        );
-        component_deltas[component] = allocator.alloc(f64, component_bands[component].len) catch |err| {
-            allocator.free(component_bands[component]);
-            component_bands[component] = &.{};
-            return err;
-        };
+        const steps = try irreversibleComponentBandDeltas(allocator, header, catalog, component, component_depths[component]);
+        component_bands[component] = steps.bands;
+        component_deltas[component] = steps.deltas;
         initialized += 1;
-        const component_qcd = &header.component_qcd[component];
-        for (component_bands[component], component_deltas[component]) |band, *delta| {
-            const step = signalledQcdBandStep(
-                component_qcd,
-                header.levels,
-                band.kind,
-                band.level,
-            ) orelse signalledHeaderBandStep(header, band.kind, band.level) orelse
-                try irreversibleBandStepSizeFor(
-                    .{ .style = header.quantization },
-                    component_depths[component],
-                    band.kind,
-                    band.level,
-                    header.levels,
-                );
-            delta.* = irreversibleBandDelta(component_depths[component], band.kind, step);
-        }
         jobs[component] = .{
             .quantized = quantized.planes[component],
             .plane = reconstructed.planes[component],
@@ -17588,6 +17562,230 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         }
     }
     if (timings) |t| t.color_transform_ns += elapsedNs(color_start);
+    return output;
+}
+
+/// The bands of `component`'s region and each band's dequantization step
+/// (`irreversibleBandDelta`); the caller owns both.
+fn irreversibleComponentBandDeltas(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    component: usize,
+    bit_depth: u8,
+) !struct { bands: []subband.Band, deltas: []f64 } {
+    const width_u32 = std.math.cast(u32, catalog.component_widths[component]) orelse
+        return CodestreamError.InvalidCodestream;
+    const height_u32 = std.math.cast(u32, catalog.component_heights[component]) orelse
+        return CodestreamError.InvalidCodestream;
+    const x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch
+        return CodestreamError.InvalidCodestream;
+    const y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch
+        return CodestreamError.InvalidCodestream;
+    const bands = try subband.makeBandsForRegion(
+        allocator,
+        catalog.component_x0[component],
+        catalog.component_y0[component],
+        x1,
+        y1,
+        header.levels,
+    );
+    errdefer allocator.free(bands);
+    const deltas = try allocator.alloc(f64, bands.len);
+    errdefer allocator.free(deltas);
+    const component_qcd = &header.component_qcd[component];
+    for (bands, deltas) |band, *delta| {
+        const step = signalledQcdBandStep(
+            component_qcd,
+            header.levels,
+            band.kind,
+            band.level,
+        ) orelse signalledHeaderBandStep(header, band.kind, band.level) orelse
+            try irreversibleBandStepSizeFor(
+                .{ .style = header.quantization },
+                bit_depth,
+                band.kind,
+                band.level,
+                header.levels,
+            );
+        delta.* = irreversibleBandDelta(bit_depth, band.kind, step);
+    }
+    return .{ .bands = bands, .deltas = deltas };
+}
+
+/// Whether `decodeIrreversiblePlanarStreamed97` can take every component: no
+/// ROI shift (its undo has to come before the dequantization) and no blocks
+/// left out for a region (the in-place dequantization needs all of them).
+fn planarStreamable97(header: TemporaryHeader, catalog: StrictPacketBlockCatalog) bool {
+    if (catalog.component_count != header.component_count) return false;
+    for (0..header.component_count) |component| {
+        if (componentRoiShiftForHeader(header, component) != 0) return false;
+        if (strictBlocksHaveRegionPruning(catalog.components[component])) return false;
+    }
+    return true;
+}
+
+/// Bands of rows per thread of `decodeIrreversiblePlanarStreamed97`, over all
+/// components.
+const planar_stream_bands_per_thread = 4;
+
+/// `decodeIrreversiblePlanarFromBlockCatalogMeasured` at full resolution on
+/// several threads, each component on its own: the pool dequantizes every
+/// block in place as soon as it is decoded, then the threads take row bands
+/// of the components and run every inverse 9/7 level for their band
+/// (`wavelet.Inverse97Stream`, `seek` four rows above it per level) straight
+/// into the output samples, so no plane is dequantized, transformed, or
+/// converted on one thread, and no float plane is allocated.
+fn decodeIrreversiblePlanarStreamed97(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    component_depths: []const u8,
+    timings: ?*DecodeTimings,
+) !color.SamplePlanes {
+    const count = header.component_count;
+    const widths = catalog.component_widths[0..count];
+    const heights = catalog.component_heights[0..count];
+    // From the page-level allocator, faulted in run by run on the pool and
+    // released in the background, as for the RGB planes.
+    const planes = try allocator.alloc([]i32, count);
+    defer allocator.free(planes);
+    var allocated: usize = 0;
+    defer for (planes[0..allocated]) |plane| worker_pool.deinitInBackground(SmpBuffer(i32){ .items = plane });
+    while (allocated < count) : (allocated += 1) {
+        planes[allocated] = try std.heap.smp_allocator.alloc(i32, try std.math.mul(usize, widths[allocated], heights[allocated]));
+    }
+    const regions = try allocator.alloc([]u8, count);
+    defer allocator.free(regions);
+    for (regions, planes) |*region, plane| region.* = std.mem.sliceAsBytes(plane);
+    worker_pool.touchPages(options.threads, regions);
+
+    const steps = try allocator.alloc([]f64, count);
+    defer allocator.free(steps);
+    var stepped: usize = 0;
+    defer for (steps[0..stepped]) |deltas| allocator.free(deltas);
+    while (stepped < count) : (stepped += 1) {
+        const component_steps = try irreversibleComponentBandDeltas(allocator, header, catalog, stepped, component_depths[stepped]);
+        allocator.free(component_steps.bands);
+        steps[stepped] = component_steps.deltas;
+    }
+    const fills = try allocator.alloc(StrictComponentFill(i32), count);
+    defer allocator.free(fills);
+    for (fills, 0..) |*fill, component| {
+        fill.* = .{
+            .component = component,
+            .width = widths[component],
+            .height = heights[component],
+            .roi_shift = 0,
+            .plane = planes[component],
+            .dequantize = steps[component],
+        };
+    }
+    const payload_start = monotonicNs();
+    try fillStrictComponentsCoefficientsFromBlockCatalog(
+        i32,
+        allocator,
+        header.levels,
+        catalog,
+        options,
+        fills,
+        if (timings) |t| &t.t1_pass_stats else null,
+        timings,
+        null,
+    );
+    if (timings) |t| t.block_payload_ns += elapsedNs(payload_start);
+
+    const wavelet_start = monotonicNs();
+    defer if (timings) |t| {
+        t.wavelet_ns += elapsedNs(wavelet_start);
+    };
+    var output = try color.SamplePlanes.initWithComponentLayouts(allocator, header.width, header.height, component_depths, widths, heights);
+    errdefer output.deinit();
+
+    const Stream = wavelet.Inverse97Stream;
+    // About `planar_stream_bands_per_thread` bands per thread over all
+    // components; each band costs four extra rows per level.
+    const wanted = std.math.divCeil(usize, options.threads * planar_stream_bands_per_thread, count) catch unreachable;
+    const band_rows = try allocator.alloc(usize, count);
+    defer allocator.free(band_rows);
+    const band_offsets = try allocator.alloc(usize, count + 1);
+    defer allocator.free(band_offsets);
+    band_offsets[0] = 0;
+    var max_width: usize = 0;
+    for (band_rows, heights, widths, 0..) |*rows, height, width, component| {
+        rows.* = std.math.divCeil(usize, height, @max(1, @min(height, wanted))) catch unreachable;
+        band_offsets[component + 1] = band_offsets[component] + (std.math.divCeil(usize, height, rows.*) catch unreachable);
+        max_width = @max(max_width, width);
+    }
+    const Worker = struct {
+        catalog: *const StrictPacketBlockCatalog,
+        planes: []const []i32,
+        outputs: [][]u16,
+        depths: []const u8,
+        levels: u8,
+        band_rows: []const usize,
+        band_offsets: []const usize,
+        next: *std.atomic.Value(usize),
+        scratch: []f32,
+        result: anyerror!void = {},
+
+        fn run(self: *@This()) void {
+            self.result = self.work();
+        }
+
+        fn work(self: *@This()) !void {
+            const items = self.band_offsets[self.band_offsets.len - 1];
+            while (true) {
+                const item = self.next.fetchAdd(1, .monotonic);
+                if (item >= items) return;
+                var component: usize = 0;
+                while (item >= self.band_offsets[component + 1]) component += 1;
+                const width = self.catalog.component_widths[component];
+                const height = self.catalog.component_heights[component];
+                const first = (item - self.band_offsets[component]) * self.band_rows[component];
+                const end = @min(height, first + self.band_rows[component]);
+                // The block pool left the dequantized samples in place.
+                const plane = @as([*]const f32, @ptrCast(self.planes[component].ptr))[0..self.planes[component].len];
+                var stream = try Stream.init(.{ .plane = plane, .stride = width }, width, height, self.levels, self.catalog.component_x0[component], self.catalog.component_y0[component], self.scratch);
+                stream.seek(first);
+                const out = self.outputs[component];
+                for (first..end) |row| {
+                    try color.floatRowToSamples(try stream.next(row), self.depths[component], out[row * width ..][0..width]);
+                }
+            }
+        }
+    };
+    var next = std.atomic.Value(usize).init(0);
+    const jobs = try allocator.alloc(Worker, @max(1, @min(options.threads, band_offsets[count])));
+    defer allocator.free(jobs);
+    // Every worker's stream scratch in one block, faulted in on the pool
+    // with the output.
+    const worker_scratch = Stream.scratchLen(max_width);
+    const scratch = try std.heap.smp_allocator.alloc(f32, try std.math.mul(usize, jobs.len, worker_scratch));
+    defer worker_pool.deinitInBackground(SmpBuffer(f32){ .items = scratch });
+    const touched = try allocator.alloc([]u8, count + 1);
+    defer allocator.free(touched);
+    for (touched[0..count], output.planes) |*region, plane| region.* = std.mem.sliceAsBytes(plane);
+    touched[count] = std.mem.sliceAsBytes(scratch);
+    worker_pool.touchPages(options.threads, touched);
+    for (jobs, 0..) |*job, index| {
+        job.* = .{
+            .catalog = &catalog,
+            .planes = planes,
+            .outputs = output.planes,
+            .depths = component_depths,
+            .levels = header.levels,
+            .band_rows = band_rows,
+            .band_offsets = band_offsets,
+            .next = &next,
+            .scratch = scratch[index * worker_scratch ..][0..worker_scratch],
+        };
+    }
+    if (jobs.len < 2 or !worker_pool.runJobs(Worker, jobs, Worker.run)) {
+        for (jobs) |*job| job.run();
+    }
+    for (jobs) |job| try job.result;
     return output;
 }
 

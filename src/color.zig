@@ -1447,6 +1447,21 @@ fn clampToSampleVector(value: IctVector, max_sample: i32) @Vector(ict_lanes, u16
     return @intFromFloat(truncated + @select(f32, up, @as(IctVector, @splat(1)), zero));
 }
 
+/// A row of one component's reconstructed samples to `bit_depth`-bit
+/// samples: the level shift added, then rounded half away from zero and
+/// clamped to the range, NaN to 0 (`clampToSample`, eight lanes at a time).
+pub fn floatRowToSamples(row: []const f32, bit_depth: u8, out: []u16) ColorError!void {
+    if (out.len != row.len) return ColorError.InvalidImage;
+    const max_sample = try maxSample(bit_depth);
+    const shift: f32 = @floatFromInt(try dcLevelShift(bit_depth));
+    var index: usize = 0;
+    while (index + ict_lanes <= row.len) : (index += ict_lanes) {
+        const value: IctVector = row[index..][0..ict_lanes].*;
+        out[index..][0..ict_lanes].* = clampToSampleVector(value + @as(IctVector, @splat(shift)), max_sample);
+    }
+    while (index < row.len) : (index += 1) out[index] = clampToSample(row[index] + shift, max_sample);
+}
+
 fn clampToSample(value: f32, max_sample: i32) u16 {
     if (std.math.isNan(value)) return 0;
     const max_f: f32 = @floatFromInt(max_sample);

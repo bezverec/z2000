@@ -14101,6 +14101,45 @@ test "9/7 RGB8 decode with lazy block rows or the pipeline matches the plane pat
     }
 }
 
+test "planar 9/7 decode streams the same samples on several threads as on one" {
+    const allocator = std.testing.allocator;
+    const Case = struct { width: u32, height: u32, components: usize, depth: u8, ht: bool, bw: u16, bh: u16, levels: u8 };
+    const cases = [_]Case{
+        .{ .width = 97, .height = 67, .components = 1, .depth = 8, .ht = true, .bw = 32, .bh = 32, .levels = 3 },
+        .{ .width = 150, .height = 131, .components = 1, .depth = 12, .ht = false, .bw = 64, .bh = 16, .levels = 5 },
+        .{ .width = 61, .height = 90, .components = 3, .depth = 8, .ht = true, .bw = 16, .bh = 64, .levels = 2 },
+        .{ .width = 33, .height = 9, .components = 2, .depth = 10, .ht = false, .bw = 8, .bh = 4, .levels = 1 },
+        .{ .width = 1, .height = 40, .components = 1, .depth = 16, .ht = true, .bw = 4, .bh = 8, .levels = 4 },
+    };
+    for (cases) |case| {
+        var planes = try makePlanarTestPlanes(allocator, case.width, case.height, case.depth, case.components);
+        defer planes.deinit();
+        const bytes = try codestream.encodeLosslessPlanarWithOptions(allocator, planes, .{
+            .levels = case.levels,
+            .mct = .none,
+            .transform = .irreversible_9_7,
+            .quantization = .scalar_expounded,
+            .high_throughput = case.ht,
+            .block_width = case.bw,
+            .block_height = case.bh,
+            .tile_part_divisions = null,
+        });
+        defer allocator.free(bytes);
+        // One thread dequantizes, transforms, and converts whole planes;
+        // several dequantize in the block pool and stream row bands.
+        var reference = try codestream.decodeLosslessPlanarWithOptions(allocator, bytes, .{ .threads = 1 });
+        defer reference.deinit();
+        for ([_]u8{ 2, 3, 8 }) |threads| {
+            var decoded = try codestream.decodeLosslessPlanarWithOptions(allocator, bytes, .{ .threads = threads });
+            defer decoded.deinit();
+            try std.testing.expectEqual(reference.planes.len, decoded.planes.len);
+            for (reference.planes, decoded.planes) |expected, actual| {
+                try std.testing.expectEqualSlices(u16, expected, actual);
+            }
+        }
+    }
+}
+
 test "inverse 9/7 streamed rows and row bands with ICT match the full-plane passes" {
     const allocator = std.testing.allocator;
     const dims = [_][2]usize{

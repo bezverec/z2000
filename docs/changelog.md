@@ -5,6 +5,25 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Several-Thread Planar 9/7 Decode In Row Bands (0.3.0 line)
+
+- A 9/7 decode to component planes (grayscale, and any output other than
+  8-bit RGB) on several threads ran each component's dequantization and
+  inverse 9/7 as one job and converted the samples on one thread, so a
+  grayscale image did all of that serially. At full resolution, without
+  ROI or blocks left out for a region, the block pool now dequantizes
+  each block in place as soon as it is decoded, and the threads take row
+  bands of all components and run every 9/7 level for their band
+  straight into the output samples (no float planes). The TIFF band sink
+  no longer decodes a whole untiled image through a window, which copied
+  the decoded planes once more. Output unchanged (330 grayscale 8- and
+  16-bit decodes and 165 RGB ones on 1, 3, and 20 threads, 16 Kakadu
+  streams on 1 to 20 threads byte-identical; 360 mutated grayscale files
+  on 8 and 20 threads in ReleaseSafe without a panic). A 2048x2048
+  grayscale 9/7 image on 20 threads: HT 35.4 -> 16.5 ms, Part 1 49.5 ->
+  27.3 ms; process wall HT 50.2 -> 34.4 ms (Kakadu 27.2), Part 1 52.5 ->
+  39.9 ms (Kakadu 36.2).
+
 ### 9/7 Pipeline Bands Wait For Done Blocks, Yielding (0.3.0 line)
 
 - A job of the several-thread 9/7 pipeline takes the next row band of the

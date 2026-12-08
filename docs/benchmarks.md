@@ -46,6 +46,49 @@ On Windows, the equivalent harness can include the irreversible profile:
   -OutDir .\zig-out\bench-compare -Runs 8 -Warmup 2 -Threads 16 -IncludeLossy
 ```
 
+## 2026-12-08: Intel Core i5-14500, several-thread planar 9/7 decode in row bands
+
+Base `ba7ac2a`, `decode-temp-jp2` of 2048x2048 grayscale 8-bit images
+from `kdu_compress -rate 5` (Part 1 and `Cmodes=HT`), interleaved
+`--timings` rounds, a host with background load, medians (the base ran
+the inverse 9/7 as one job per component and converted the samples on one
+thread, its MCT column; this change does both in row bands, its DWT
+column):
+
+| Stream | Threads | Rounds | Base total | This change | Block stage base -> this | DWT + MCT base -> this |
+| --- | --- | --- | --- | --- | --- | --- |
+| HT 9/7 gray | 20 | 11 | 35.42 ms | 16.50 ms | 7.20 -> 7.86 ms | 17.95 -> 1.26 ms |
+| HT 9/7 gray | 8 | 11 | 37.25 ms | 17.29 ms | 9.71 -> 9.03 ms | 17.93 -> 1.15 ms |
+| Part 1 9/7 gray | 20 | 11 | 49.50 ms | 27.26 ms | 20.35 -> 19.29 ms | 16.61 -> 1.31 ms |
+| Part 1 9/7 gray | 8 | 11 | 59.29 ms | 43.23 ms | 34.11 -> 35.71 ms | 15.22 -> 1.30 ms |
+| HT 9/7 gray | 1 | 5 | 83.92 ms | 81.11 ms | (one thread keeps the old path) | |
+
+Process wall time, 11 interleaved rounds, medians, against Kakadu 8.4.1
+`kdu_expand -num_threads N` to TIFF:
+
+| Stream | Threads | Base | This change | Kakadu |
+| --- | --- | --- | --- | --- |
+| HT 9/7 gray | 20 | 50.2 ms | 34.4 ms | 27.2 ms |
+| HT 9/7 gray | 8 | 51.5 ms | 35.7 ms | 24.7 ms |
+| Part 1 9/7 gray | 20 | 52.5 ms | 39.9 ms | 36.2 ms |
+| Part 1 9/7 gray | 8 | 61.9 ms | 48.1 ms | 49.8 ms |
+
+Both executables start in about 12.5 ms here (`--version` against
+`kdu_expand -v`). Output byte-identical (330 grayscale 8- and 16-bit
+decodes, 165 RGB ones, 16 Kakadu streams).
+
+Measured and dropped on the RGB 9/7 pipeline the same day (HT t20): a
+read-only mapping of the input instead of reading it (JP2 read 2.2 ->
+0.1 ms, but the packet scan and the blocks then fault the mapped pages:
+-0.7 ms on 20 threads, +2 ms on one, and soft faults of a mapped file do
+not scale over threads, so touching them on the pool first costs what
+the read did); finding the drive type with `GetVolumePathNameW` costs 2
+to 3 ms (the device characteristics of the open handle cost nothing);
+faulting in the coefficient planes on helper threads while the file is
+read or the catalog built (within noise: fresh-page faults top out at
+about 2 ms for 62 MB from 8 threads on, so they slow whatever overlaps
+them); faulting in only the planes and not the raster (+0.9 ms).
+
 ## 2026-12-07: Intel Core i5-14500, 9/7 pipeline bands wait for done blocks, yielding
 
 Base `3292949`, interleaved `--timings` rounds of `decode-temp-jp2`,

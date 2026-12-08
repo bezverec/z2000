@@ -494,7 +494,15 @@ surface covers no-MCT output; the conformance surface also exposes pre-ICT
 codestream components for bounded three-component ICT streams, preserving
 component-specific QCC state. Bounded component jobs share the existing worker
 runner, while nearest-integer output matches the established interleaved
-no-MCT reconstruction exactly. A genuine Kakadu ICT/9/7 stream pins distinct
+no-MCT reconstruction exactly. On several threads at full resolution, with
+no ROI and no blocks left out for a region
+(`decodeIrreversiblePlanarStreamed97`), the block pool dequantizes every
+block in place instead, and the threads then take row bands of all
+components and run every inverse 9/7 level for their band
+(`Inverse97Stream.seek`) straight into the output samples, so a grayscale
+image no longer transforms and converts its one plane on one thread. The
+band sink decodes a single band covering the whole image without a window,
+so the decoded planes are not copied out of themselves. A genuine Kakadu ICT/9/7 stream pins distinct
 QCC mantissas for components 1 and 2 at full and reduced resolution, while a
 reserved `Sqcc` mutation fails before T1 allocation. Multi-tile sampled no-MCT
 9/7 invokes that same
