@@ -1224,17 +1224,19 @@ dequantization, and colour transform still run over the whole reduced
 tile, and the synthesis margin keeps 147 blocks for a 128-square output.
 Fixed for RGB decodes on 2026-12-23: the region's part of a tile decodes
 as a tile of its own (`StrictWindowView`, `changelog.md`), in a tiled
-image for each tile the region meets.
+image for each tile the region meets, and a region keeps exactly the
+blocks its synthesis reads (`StrictRegionLevelWindow`).
 
 State after the three, four threads, z2000 against Grok 22.1.1, the
-512-square window at reduction 2: single 9/7 tile 16 against 12 ms (one
-thread 40 against 33), single lossless tile 18 against 12 ms, Grok's
+512-square window at reduction 2: single 9/7 tile 15 against 12 ms (one
+thread 35 against 33), single lossless tile 16 against 12 ms, Grok's
 1024-sample 9/7 tiles 12.5 against 4.5 ms, Kakadu's twelve-layer
-1024-sample tiles 15 against 6 ms, lossless 4096-sample tiles 24 against
-10 ms. The same window at full resolution: single 9/7 tile 28 against 17
-ms (one thread 78 against 47), single lossless tile 47 against 34 ms,
-Grok's 1024-sample 9/7 tiles 21 against 14 ms, Kakadu's 23 against 12
-ms, lossless 4096-sample tiles 55 against 25 ms.
+1024-sample tiles 15 against 6 ms, lossless 4096-sample tiles 23 against
+10 ms. The same window at full resolution: single 9/7 tile 22 against 17
+ms (one thread 63 against 47), single lossless tile 39 against 34 ms,
+Grok's 1024-sample 9/7 tiles 17 against 14 ms, Kakadu's 24 against 12
+ms, lossless 4096-sample tiles 46 against 25 ms. Seven to fourteen
+milliseconds of each is the catalog.
 Four concurrent whole-image decodes at reduction 3 take 43 ms and 55 MiB
 on the single 9/7 tile (139 ms and 1,275 MiB before).
 
@@ -1254,10 +1256,10 @@ What is left, in the order of expected gain:
   decoders, which also still use whole-tile planes for a reduction, have
   no view.
 - With a view the block stage is most of what is left beside the catalog.
-  The region's block windows keep a margin of eight samples a level where
-  the 9/7 reaches four and the 5/3 two (147 blocks for a 128-square
-  output), and the tile's coverage is still checked on a bitmap of the
-  whole tile for every window.
+  The region's block windows are exact now, so what remains there is the
+  block decoder itself, 64-sample blocks decoded whole for the few rows
+  or columns a window's edge needs of them, and the tile's coverage,
+  still checked on a bitmap of the whole tile for every window.
 - `decode-temp-jp2` has no `--reduce`, so the CLI cannot show these
   requests; the timings above come from an in-process harness.
 

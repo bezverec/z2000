@@ -246,8 +246,9 @@ nonzero origins and subsampling retain their absolute phase.
 Single-tile streams share that validation and the same component intersection
 arithmetic. Inside every decoded tile, the catalog derives per-resolution
 coefficient windows by following the subband recursion from the component-local
-intersection and expanding each step by a conservative inverse-DWT synthesis
-margin. Code blocks outside those windows keep their geometry, lengths, and
+intersection and keeping at each step exactly the low-pass and high-pass
+coefficients the inverse DWT of that component reads. Code blocks outside
+those windows keep their geometry, lengths, and
 segmentation — the coverage audit still requires a complete partition — but are
 never entropy-decoded, and their zero coefficients are exact because the inverse
 DWT is linear with finite support. Packet assembly derives the same windows

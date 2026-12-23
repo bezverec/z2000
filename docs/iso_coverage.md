@@ -61,8 +61,8 @@ phase while the complete tile/T2 grid remains validated. Single-tile streams
 accept the same selector on the RGB, component-local planar, and reversible
 native paths. Inside every decoded tile, code blocks that cannot influence the
 window are validated and covered but skipped before T1, using per-resolution
-windows derived from the subband recursion with a conservative synthesis
-margin; an offset sweep over reversible 5/3 and irreversible ICT/9-7 streams
+windows derived from the subband recursion with the exact synthesis reach
+of the 5/3 or 9/7; an offset sweep over reversible 5/3 and irreversible ICT/9-7 streams
 pins each result against the matching full-decode crop. Packet assembly shares
 those windows, so pruned payload is never materialized either. Reference-grid
 upsampling accepts the same selectors and resolution reduction, and the bounded

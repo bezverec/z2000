@@ -27609,7 +27609,7 @@ test "reference-region block pruning matches the full decode at every offset" {
 
     // A pruned block must never influence the requested window, whatever the
     // parity of its origin. Sweeping every offset inside one code-block
-    // period at both resolutions pins the conservative synthesis margin.
+    // period at both resolutions pins the region's block windows.
     for ([_]u8{ 0, 1 }) |reduction| {
         var full = try codestream.decodeLosslessTemporaryWithOptions(
             allocator,
@@ -27723,6 +27723,75 @@ test "reference-region block pruning matches the full decode at every offset" {
         });
         defer expected.deinit();
         try std.testing.expectEqualSlices(u16, expected.samples, selected.samples);
+    }
+}
+
+test "a region keeps every block its synthesis reads at each end of each band" {
+    const allocator = std.testing.allocator;
+    // A region keeps exactly the code-blocks whose coefficients its samples
+    // depend on (`StrictRegionLevelWindow.of`): one or two coefficients
+    // beyond the region's ends in each band for the 5/3, two or three for the
+    // 9/7, by the parity of the end. Four-sample blocks of a noisy image put a
+    // block edge under every such coefficient at some offset, so a window one
+    // coefficient too narrow at either end of either band changes a sample
+    // below, on one axis or the other.
+    const width = 64;
+    const height = 56;
+    const samples = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(samples);
+    var prng = std.Random.DefaultPrng.init(0x6d617267696e);
+    const random = prng.random();
+    for (samples) |*sample| sample.* = random.uintLessThan(u16, 256);
+    const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
+
+    const cases = [_]codestream.LosslessOptions{
+        .{ .levels = 4, .block_width = 4, .block_height = 4, .mct = .none },
+        .{ .levels = 4, .block_width = 4, .block_height = 4, .transform = .irreversible_9_7, .mct = .none, .quantization = .scalar_expounded },
+    };
+    for (cases) |options| {
+        const stream = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(stream);
+        for ([_]u8{ 0, 1, 2 }) |reduction| {
+            var whole = try codestream.decodeLosslessTemporaryWithOptions(allocator, stream, .{ .resolution_reduction = reduction });
+            defer whole.deinit();
+            const shift: u5 = @intCast(reduction);
+            const step = @as(u32, 1) << shift;
+            // Every start within two block periods of the coarsest band a
+            // sample of the retained resolution reads directly, with every
+            // short length, along one axis at a time.
+            for ([_]bool{ false, true }) |vertical| {
+                var start: u32 = 0;
+                while (start < 20 * step) : (start += step) {
+                    var length: u32 = step;
+                    while (length <= 10 * step) : (length += step) {
+                        const region: codestream.DecodeRegion = if (vertical)
+                            .{ .x0 = 21, .y0 = start, .width = 3 * step, .height = length }
+                        else
+                            .{ .x0 = start, .y0 = 17, .width = length, .height = 3 * step };
+                        if (region.x0 + region.width > width or region.y0 + region.height > height) continue;
+                        var window = try codestream.decodeLosslessTemporaryWithOptions(
+                            allocator,
+                            stream,
+                            .{ .resolution_reduction = reduction, .reference_region = region },
+                        );
+                        defer window.deinit();
+                        const x0 = (region.x0 + step - 1) >> shift;
+                        const y0 = (region.y0 + step - 1) >> shift;
+                        const x1 = (region.x0 + region.width + step - 1) >> shift;
+                        const y1 = (region.y0 + region.height + step - 1) >> shift;
+                        try std.testing.expectEqual(@as(usize, x1 - x0), window.width);
+                        try std.testing.expectEqual(@as(usize, y1 - y0), window.height);
+                        for (0..window.height) |row| {
+                            try std.testing.expectEqualSlices(
+                                u16,
+                                whole.samples[((y0 + row) * whole.width + x0) * 3 ..][0 .. window.width * 3],
+                                window.samples[row * window.width * 3 ..][0 .. window.width * 3],
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

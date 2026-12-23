@@ -493,7 +493,7 @@ landed. Cross-tile reference-region output now retains only intersecting tile
 bodies and allocates only the requested reduced crop, and single-tile streams
 accept the same absolute selector through a shared component-local crop. Inside
 every decoded tile, code blocks outside the window's synthesis support skip both
-T1 and payload materialization, under a conservative margin pinned by an offset
+T1 and payload materialization, under exact windows pinned by an offset
 sweep over 5/3 and ICT/9-7 streams. Reference-grid upsampling accepts the same
 selectors and resolution reduction, and the bounded sampled sYCC display
 conversion accepts them through a chroma-aligned decode window; both widen their

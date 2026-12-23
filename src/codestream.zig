@@ -6725,6 +6725,7 @@ fn decodeStrictSingleTileNative(
     if (requested_region) |requested| {
         try restrictStrictPacketBlockCatalogToRegion(
             &catalog,
+            header,
             header.levels,
             componentCodingSliceForHeader(header),
             options.resolution_reduction,
@@ -7703,6 +7704,7 @@ fn decodeStrictSingleTilePlanarMeasured(
     if (requested_region) |requested| {
         try restrictStrictPacketBlockCatalogToRegion(
             &catalog,
+            header,
             header.levels,
             componentCodingSliceForHeader(header),
             options.resolution_reduction,
@@ -8232,6 +8234,7 @@ fn decodeStrictSingleTileImageMeasured(
     if (requested_region) |requested| {
         try restrictStrictPacketBlockCatalogToRegion(
             &strict_catalog,
+            header,
             header.levels,
             null,
             options.resolution_reduction,
@@ -12302,6 +12305,7 @@ fn initializeStrictAssemblyGeometryRange(
             rect,
             header.component_xrsiz[component],
             header.component_yrsiz[component],
+            componentTransformForHeader(header, component),
         );
     } else StrictRegionBandWindows.inactive;
     for (assembly.blocks[begin..end], source_blocks[begin..end]) |*block, source| {
@@ -16120,6 +16124,7 @@ fn decodeStrictMultiTilePlanarToSink(
         if (window.pruningRect()) |requested| {
             try restrictStrictPacketBlockCatalogToRegion(
                 &block_catalog,
+                tile_header,
                 tile_header.levels,
                 componentCodingSliceForHeader(tile_header),
                 options.resolution_reduction,
@@ -16515,6 +16520,7 @@ fn decodeStrictMultiTileNativeToSink(
         if (window.pruningRect()) |requested| {
             try restrictStrictPacketBlockCatalogToRegion(
                 &block_catalog,
+                tile_header,
                 tile_header.levels,
                 componentCodingSliceForHeader(tile_header),
                 options.resolution_reduction,
@@ -16850,6 +16856,7 @@ fn decodeStrictMultiTileImageToSink(
         if (window.pruningRect()) |requested| {
             try restrictStrictPacketBlockCatalogToRegion(
                 &block_catalog,
+                tile_header,
                 tile_header.levels,
                 null,
                 options.resolution_reduction,
@@ -19159,18 +19166,8 @@ fn strictBlocksHaveRegionPruning(blocks: []const StrictPacketBlock) bool {
     return false;
 }
 
-/// Conservative inverse-DWT synthesis margin, expressed in the coordinates of
-/// the resolution being reconstructed. One 5/3 synthesis stage reaches one
-/// neighbouring subband coefficient on each side and 9/7 reaches two, so this
-/// value retains at least twice the 9/7 reach at every level. Overestimating
-/// only keeps more blocks; underestimating would silently change samples, so
-/// the offset sweep in `tests.zig` pins both transforms against full decodes.
-const strict_region_synthesis_margin: u32 = 8;
-
-/// Half-open coefficient interval that a selected region needs at one
-/// resolution. `parent` maps it to the next coarser resolution the same way
-/// `subband.makeBandsForRegion` maps the band grid, after adding the synthesis
-/// margin, so the result covers both the low- and high-pass halves.
+/// Half-open coefficient interval on one axis, in absolute band or resolution
+/// coordinates.
 const StrictRegionSpan = struct {
     lo: u32,
     hi: u32,
@@ -19178,14 +19175,54 @@ const StrictRegionSpan = struct {
     fn intersects(self: StrictRegionSpan, lo: u32, hi: u32) bool {
         return self.lo < hi and lo < self.hi;
     }
+};
 
-    fn parent(self: StrictRegionSpan) StrictRegionSpan {
-        const expanded_lo = self.lo -| strict_region_synthesis_margin;
-        const expanded_hi = self.hi +| strict_region_synthesis_margin;
-        return .{
-            .lo = expanded_lo / 2,
-            .hi = (expanded_hi / 2) + @intFromBool((expanded_hi & 1) != 0),
+/// What the synthesis of a span of one resolution reads, on one axis, of the
+/// two bands it is made from: `low` of the low-pass band (and so of the next
+/// coarser resolution), `high` of the high-pass band. Low-pass coefficient
+/// `n` is sample `2n` of the resolution and high-pass coefficient `n` sample
+/// `2n + 1`, in absolute coordinates.
+const StrictRegionLevelWindow = struct {
+    low: StrictRegionSpan,
+    high: StrictRegionSpan,
+
+    /// The windows of exactly the coefficients that samples `span` of the
+    /// finer resolution depend on. Underestimating would silently change
+    /// samples; the offset sweeps in `tests.zig` pin both transforms, and
+    /// fail for a window one coefficient narrower at either end.
+    ///
+    /// 5/3: an even sample is its low-pass coefficient less a share of the
+    /// two high-pass coefficients beside it, an odd sample its high-pass
+    /// coefficient plus a share of the two even samples beside it. Samples
+    /// `2n` and `2n + 1` both reach down to low `n` and high `n - 1`; sample
+    /// `2n` reaches up to low `n` and high `n`, sample `2n + 1` to low
+    /// `n + 1` and high `n + 1`.
+    ///
+    /// 9/7: four lifting steps, each one sample to either side, so an even
+    /// sample reaches two samples of its own parity and three of the other,
+    /// an odd sample four of its own and three of the other: one coefficient
+    /// more at each end of both bands than the 5/3.
+    ///
+    /// Mirrored extension at a band's edge reads coefficients on the same
+    /// side of the sample and no farther from it, so the windows hold there.
+    fn of(span: StrictRegionSpan, transform: WaveletTransform) StrictRegionLevelWindow {
+        // A span that the reduction left empty keeps the coefficients of the
+        // sample at its position; the decode fails on the empty output later.
+        const lo = span.lo / 2;
+        const hi = @max(span.hi, span.lo +| 1) / 2;
+        const more: u32 = switch (transform) {
+            .reversible_5_3 => 0,
+            .irreversible_9_7 => 1,
         };
+        return .{
+            .low = .{ .lo = lo -| more, .hi = hi +| (1 + more) },
+            .high = .{ .lo = lo -| (1 + more), .hi = hi +| (1 + more) },
+        };
+    }
+
+    /// The span that holds both windows.
+    fn outer(self: StrictRegionLevelWindow) StrictRegionSpan {
+        return .{ .lo = @min(self.low.lo, self.high.lo), .hi = @max(self.low.hi, self.high.hi) };
     }
 };
 
@@ -19196,8 +19233,11 @@ const StrictRegionSpan = struct {
 /// either no region was requested, or its sampled grid does not meet the
 /// rectangle, and guessing an empty window there would not be conservative.
 const StrictRegionBandWindows = struct {
-    horizontal: [34]StrictRegionSpan = undefined,
-    vertical: [34]StrictRegionSpan = undefined,
+    /// Entry `level` is what the region reads of the bands of that
+    /// decomposition level; entry `reduction` holds the region itself, in
+    /// the coordinates of the retained resolution, as both windows.
+    horizontal: [34]StrictRegionLevelWindow = undefined,
+    vertical: [34]StrictRegionLevelWindow = undefined,
     reduction: u8 = 0,
     max_level: u8 = 0,
     active: bool = false,
@@ -19214,6 +19254,7 @@ const StrictRegionBandWindows = struct {
         region: tile_grid.Rect,
         xrsiz: u8,
         yrsiz: u8,
+        transform: WaveletTransform,
     ) !StrictRegionBandWindows {
         if (bands.len == 0 or component_x1 <= component_x0 or component_y1 <= component_y0) {
             return CodestreamError.InvalidCodestream;
@@ -19233,31 +19274,35 @@ const StrictRegionBandWindows = struct {
             .active = true,
         };
         if (@as(usize, max_level) >= windows.horizontal.len) return CodestreamError.InvalidCodestream;
-        windows.horizontal[reduction] = .{
+        const region_x = StrictRegionSpan{
             .lo = reducedGridCoordinate(region_x0, reduction),
             .hi = reducedGridCoordinate(region_x1, reduction),
         };
-        windows.vertical[reduction] = .{
+        const region_y = StrictRegionSpan{
             .lo = reducedGridCoordinate(region_y0, reduction),
             .hi = reducedGridCoordinate(region_y1, reduction),
         };
+        windows.horizontal[reduction] = .{ .low = region_x, .high = region_x };
+        windows.vertical[reduction] = .{ .low = region_y, .high = region_y };
+        // Each level's low-pass band is the next coarser resolution, which
+        // the level below it synthesizes in turn.
         var level: u8 = reduction + 1;
         while (level <= max_level) : (level += 1) {
-            windows.horizontal[level] = windows.horizontal[level - 1].parent();
-            windows.vertical[level] = windows.vertical[level - 1].parent();
+            windows.horizontal[level] = .of(windows.horizontal[level - 1].low, transform);
+            windows.vertical[level] = .of(windows.vertical[level - 1].low, transform);
         }
         return windows;
     }
 
     /// The smallest span of the tile-component, in its own coordinates,
-    /// whose band at every retained level contains that level's window: of
+    /// whose bands at every retained level contain that level's windows: of
     /// `component_lo..component_hi`, the part a `StrictWindowView` keeps on
     /// one axis. Bands derive from a span by ceiling divisions, which nest,
     /// so a span that starts at `lo << k` in the retained resolution's
     /// coordinates starts at or before `lo` in a band `k` levels below.
     fn viewSpan(
         self: StrictRegionBandWindows,
-        spans: *const [34]StrictRegionSpan,
+        spans: *const [34]StrictRegionLevelWindow,
         component_lo: u32,
         component_hi: u32,
     ) ?StrictRegionSpan {
@@ -19269,8 +19314,9 @@ const StrictRegionBandWindows = struct {
         var level = self.reduction;
         while (level <= self.max_level) : (level += 1) {
             const shift: u6 = @intCast(level - self.reduction);
-            lo = @min(lo, @as(u64, spans[level].lo) << shift);
-            hi = @max(hi, @as(u64, spans[level].hi) << shift);
+            const span = spans[level].outer();
+            lo = @min(lo, @as(u64, span.lo) << shift);
+            hi = @max(hi, @as(u64, span.hi) << shift);
         }
         lo = @max(lo, reduced_lo);
         hi = @min(hi, reduced_hi);
@@ -19311,8 +19357,12 @@ const StrictRegionBandWindows = struct {
             return CodestreamError.InvalidCodestream;
         const y1 = std.math.add(u32, y0, block_height) catch
             return CodestreamError.InvalidCodestream;
-        return self.horizontal[band.level].intersects(x0, x1) and
-            self.vertical[band.level].intersects(y0, y1);
+        // HL is high-pass horizontally, LH vertically, HH on both axes.
+        const horizontal = self.horizontal[band.level];
+        const vertical = self.vertical[band.level];
+        const span_x = if (band.kind == .hl or band.kind == .hh) horizontal.high else horizontal.low;
+        const span_y = if (band.kind == .lh or band.kind == .hh) vertical.high else vertical.low;
+        return span_x.intersects(x0, x1) and span_y.intersects(y0, y1);
     }
 };
 
@@ -19324,6 +19374,8 @@ const StrictRegionBandWindows = struct {
 /// pruned block's payload is normally never materialized either.
 fn restrictStrictPacketBlockCatalogToRegion(
     catalog: *StrictPacketBlockCatalog,
+    /// Supplies each component's wavelet transform.
+    header: TemporaryHeader,
     levels: u8,
     component_coding: ?[]const StrictComponentCoding,
     reduction: u8,
@@ -19379,6 +19431,7 @@ fn restrictStrictPacketBlockCatalogToRegion(
             region,
             component_xrsiz[component],
             component_yrsiz[component],
+            componentTransformForHeader(header, component),
         );
         if (!windows.active) continue;
 
@@ -19455,7 +19508,7 @@ const StrictWindowView = struct {
 
         const bands = try subband.makeBandsForRegion(allocator, x0, y0, x1, y1, header.levels);
         defer allocator.free(bands);
-        const windows = try StrictRegionBandWindows.init(bands, x0, y0, x1, y1, reduction, region, 1, 1);
+        const windows = try StrictRegionBandWindows.init(bands, x0, y0, x1, y1, reduction, region, 1, 1, componentTransformForHeader(header, 0));
         const span_x = windows.viewSpan(&windows.horizontal, x0, x1) orelse return null;
         const span_y = windows.viewSpan(&windows.vertical, y0, y1) orelse return null;
         const view_width = span_x.hi - span_x.lo;

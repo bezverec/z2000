@@ -5,6 +5,41 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Region Keeps Only The Blocks Its Synthesis Reads (0.3.0 line)
+
+- A `reference_region` kept, at every level, the code-blocks within
+  eight samples of what the level above needed, one window for all of a
+  level's bands: twice the reach of the 9/7 and four times that of the
+  5/3. The windows are now exact (`StrictRegionLevelWindow.of`), by the
+  transform and separately for the low-pass and the high-pass band on
+  each axis: the 5/3 reads the low-pass coefficients under the region
+  and the one after a last odd sample, and one more high-pass
+  coefficient before them; the 9/7 one more of each at both ends. Only
+  the low-pass window, not the wider of the two, carries on
+  to the next level. A window view shrinks with them. Blocks decoded for
+  a 512-square window of a 3539x5120 image: lossless 471 -> 384 at full
+  resolution and 120 -> 78 at reduction 2, single 9/7 tile 276 -> 239
+  and 110 -> 93. Output unchanged: 6,410 windows at reductions 0 to 6 on
+  1, 2, 4, and 20 threads are identical to the previous build's, 4,000
+  of them on 16 new Kakadu 8.4.1 streams of a noisy image in 4x4, 4x8,
+  and 8x8 blocks (5/3, 9/7, HT, one to six levels, image origins of
+  either parity, tiles, precincts), the rest on the single-tile and
+  tiled sets of the two entries below; the general sweep's 6,675 cases
+  match the release baseline. Each of eight builds with one end of one
+  window a coefficient narrower differs on 84 to 191 of 960 of those
+  windows and fails the new offset test. A damaged block that a region
+  no longer reads no longer fails the decode, as with any block outside
+  a region before: of 5,220 mutants with small windows in ReleaseSafe, 3
+  decode where the previous build failed and the rest decode or fail
+  identically. In process, median, previous build -> now, 512-square
+  window at full resolution on one thread and four: single 9/7 tile
+  78 -> 63 ms and 28 -> 22 ms, single lossless tile 154 -> 128 ms and
+  54 -> 39 ms; on four threads lossless 4096-sample tiles 54 -> 46 ms,
+  Grok's 1024-sample 9/7 tiles 25 -> 17 ms, Kakadu's 30 -> 24 ms. At
+  reduction 2 the block stage of the lossless window takes 8.4 -> 5.9 ms
+  on four threads and 35 -> 24 ms on one (46 -> 38 ms in all); the 9/7
+  windows there change by less than the host's noise.
+
 ### Windows Of Tiled Images Decode Each Tile's Part Only (0.3.0 line)
 
 - A `reference_region` in a tiled RGB image decoded every tile it meets
