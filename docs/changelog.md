@@ -5,6 +5,35 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Tile Packet Catalogs Leave The Packets In The Codestream (0.3.0 line)
+
+- Every multi-tile decode copied each tile's packets twice before reading
+  a single packet header: out of the codestream into a buffer per
+  tile-part, and from there into one per tile. A window or single-tile
+  request did that for every tile of the image, the unselected ones
+  included, whose packets are only audited and then dropped; on a
+  3539x5120 file in 1024-sample tiles the copies were a quarter of the
+  whole request. The interleaved RGB, planar, and native tile decoders
+  now ask for a catalog that borrows: its entries hold codestream offsets
+  (a packet with an EPH as separate header and body spans, as the
+  single-tile reader already did), and nothing is copied. A tile whose
+  packet headers are packed (PPM, PPT) is still copied, and so are the
+  owned catalogs of the diagnostic readers. A tile's packet sequence is
+  also built once instead of once per tile-part. Output unchanged (2,000
+  decodes of five 3539x5120 files and of the committed and T.803/WG1
+  streams, whole and windowed, at every reduction on 1, 3, 4, and 20
+  threads, and the errors of 4,675 rejected combinations, identical to
+  v0.3.0-rc.1's decoder; 10,700 mutants of small tiled streams in
+  fourteen packet-marker layouts and of the committed streams decode or
+  fail identically in ReleaseSafe). Packet-catalog stage of a 512-square
+  window at reduction 2, in process, median on one thread and on four:
+  Kakadu 9/7 in 1024-sample tiles with twelve layers 18.0 -> 14.5 ms and
+  20.1 -> 17.6 ms, Grok 9/7 in 1024-sample tiles 11.8 -> 9.8 ms and
+  14.1 -> 8.4 ms, Kakadu lossless in 4096-sample tiles 24.1 -> 12.6 ms
+  and 24.2 -> 10.7 ms (the whole request on four threads 42.5 -> 26.9
+  ms). The multi-tile RGB decoder now also reports the catalog stage's
+  scan, header, and finalize times.
+
 ### A Failed Block No Longer Reaches The In-Pool Transform (0.3.0 line)
 
 - On several threads the worker that completes the last code-block of a

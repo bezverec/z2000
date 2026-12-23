@@ -14649,6 +14649,13 @@ fn readStrictMultiTileTilePartPacketCatalog(
     external_packed_headers: ?[]const u8,
     plt_carry: *std.ArrayList(usize),
     packed_carry: *std.ArrayList(u8),
+    /// Leave the packets in `bytes` (entries then hold codestream offsets and
+    /// the result does not own its packet bytes) unless this part's headers
+    /// are packed, which still returns an owning catalog.
+    borrow_packet_bytes: bool,
+    /// The tile's whole packet sequence, built by the first part that gets
+    /// that far and owned by the caller: it is the same for every part.
+    tile_sequence: *?[]packet_plan.Packet,
 ) !StrictPacketCatalog {
     var entries: std.ArrayList(StrictPacketEntry) = .empty;
     errdefer entries.deinit(allocator);
@@ -14659,7 +14666,6 @@ fn readStrictMultiTileTilePartPacketCatalog(
     try entries.ensureTotalCapacity(allocator, packet_capacity);
     var packet_bytes: std.ArrayList(u8) = .empty;
     errdefer packet_bytes.deinit(allocator);
-    try packet_bytes.ensureTotalCapacity(allocator, span.packet_payload_bytes);
 
     var packet_lengths: std.ArrayList(usize) = .empty;
     defer packet_lengths.deinit(allocator);
@@ -14749,13 +14755,15 @@ fn readStrictMultiTileTilePartPacketCatalog(
     else
         packed_headers.items;
     const has_packed_headers = has_external_packed_headers or active_packed_headers.len != 0;
+    const borrowing = borrow_packet_bytes and !has_packed_headers;
+    if (!borrowing) try packet_bytes.ensureTotalCapacity(allocator, span.packet_payload_bytes);
     if (span.missing_plt) {
         if (has_packet_lengths) return CodestreamError.InvalidCodestream;
     } else if (packet_lengths.items.len != packet_capacity) return CodestreamError.InvalidCodestream;
 
     const component_local = headerHasComponentSubsampling(tile_header) or
         headerHasComponentCodingDivergence(tile_header);
-    const full_sequence = if (component_local)
+    const full_sequence = tile_sequence.* orelse if (component_local)
         try buildSampledStrictPacketSequence(
             allocator,
             tile_plan,
@@ -14775,7 +14783,7 @@ fn readStrictMultiTileTilePartPacketCatalog(
         }
     else
         try buildStreamPacketSequence(allocator, progression, tile_plan, tile_header.component_count, layers);
-    defer allocator.free(full_sequence);
+    tile_sequence.* = full_sequence;
     const sequence_end = if (span.packet_count_known)
         try std.math.add(usize, span.first_packet, span.packet_count)
     else
@@ -14857,16 +14865,23 @@ fn readStrictMultiTileTilePartPacketCatalog(
                 const packet_end = try std.math.add(usize, body_start, packet_span.payload_length);
                 if (packet_end > span.end) return CodestreamError.TruncatedData;
 
-                const byte_offset = packet_bytes.items.len;
-                try packet_bytes.appendSlice(allocator, bytes[packet_start..header_end]);
-                try packet_bytes.appendSlice(allocator, bytes[body_start..packet_end]);
+                const byte_offset = if (borrowing) packet_start else packet_bytes.items.len;
+                if (!borrowing) {
+                    try packet_bytes.appendSlice(allocator, bytes[packet_start..header_end]);
+                    try packet_bytes.appendSlice(allocator, bytes[body_start..packet_end]);
+                }
                 const byte_length = std.math.cast(u32, packet_span.header_length + packet_span.payload_length) orelse return CodestreamError.InvalidCodestream;
+                const split = borrowing and marker_policy.eph;
                 try entries.append(allocator, .{
                     .packet = packet,
                     .tile_index = span.tile_index,
                     .tile_part_index = span.tile_part_index,
                     .byte_offset = byte_offset,
                     .byte_length = byte_length,
+                    .split_header_body = split,
+                    .header_length = if (split) @intCast(packet_span.header_length) else 0,
+                    .body_offset = if (split) body_start else 0,
+                    .body_length = if (split) @intCast(packet_span.payload_length) else 0,
                 });
                 cursor = packet_end;
             }
@@ -14877,8 +14892,9 @@ fn readStrictMultiTileTilePartPacketCatalog(
     } else {
         var packed_header_cursor: usize = 0;
         for (packet_lengths.items, sequence) |packet_length, packet| {
-            const byte_offset = packet_bytes.items.len;
+            var byte_offset = packet_bytes.items.len;
             var eph_header_length: ?u32 = null;
+            var borrowed_span: ?StrictSodPacketPayloadSpan = null;
             const byte_length = if (active_packed_headers.len != 0) blk: {
                 const groups = try stateful.groupsFor(packet);
                 break :blk (try appendStrictPackedPacketPayload(
@@ -14906,9 +14922,14 @@ fn readStrictMultiTileTilePartPacketCatalog(
                     packet_length,
                     marker_policy,
                     &packet_sequence,
-                    true,
+                    !borrowing,
                 );
-                if (payload_span.split_header_body) eph_header_length = payload_span.header_length;
+                if (borrowing) {
+                    borrowed_span = payload_span;
+                    byte_offset = payload_span.packet_offset;
+                } else if (payload_span.split_header_body) {
+                    eph_header_length = payload_span.header_length;
+                }
                 break :blk payload_span.byte_length;
             };
             try entries.append(allocator, .{
@@ -14917,7 +14938,11 @@ fn readStrictMultiTileTilePartPacketCatalog(
                 .tile_part_index = span.tile_part_index,
                 .byte_offset = byte_offset,
                 .byte_length = byte_length,
+                .split_header_body = if (borrowed_span) |payload_span| payload_span.split_header_body else false,
                 .eph_header_length = eph_header_length,
+                .header_length = if (borrowed_span) |payload_span| payload_span.header_length else 0,
+                .body_offset = if (borrowed_span) |payload_span| payload_span.body_offset else 0,
+                .body_length = if (borrowed_span) |payload_span| payload_span.body_length else 0,
             });
         }
         if (carry_packed_headers) {
@@ -14935,6 +14960,15 @@ fn readStrictMultiTileTilePartPacketCatalog(
     errdefer allocator.free(owned_entries);
     if (!component_local and (progression != .rpcl or poc_records != null) and span.tile_part_count == 1) {
         try reorderStrictEntriesToRpcl(allocator, owned_entries, tile_plan, tile_header.component_count, layers);
+    }
+    if (borrowing) {
+        if (packet_bytes.items.len != 0) return CodestreamError.InvalidCodestream;
+        return .{
+            .allocator = allocator,
+            .entries = owned_entries,
+            .packet_bytes = @constCast(bytes),
+            .owns_packet_bytes = false,
+        };
     }
     const owned_packet_bytes = try packet_bytes.toOwnedSlice(allocator);
     return .{
@@ -14957,7 +14991,62 @@ fn readStrictMultiTilePacketCatalogForTile(
     marker_policy: MainHeaderPacketMarkers,
     plm_lengths: ?plm.PacketLengths,
     ppm_headers: ?ppm.PackedHeaders,
+    /// Whether the caller reads the catalog while `bytes` is alive and so
+    /// accepts one that leaves the packets there. A tile with packed packet
+    /// headers (PPM, PPT) is copied either way.
+    borrow_packet_bytes: bool,
 ) !StrictPacketCatalog {
+    if (borrow_packet_bytes and ppm_headers == null) {
+        if (try readStrictMultiTilePacketCatalogForTileAs(
+            allocator,
+            bytes,
+            spans,
+            tile_index,
+            tile_header,
+            tile_plan,
+            layers,
+            progression,
+            poc_records,
+            marker_policy,
+            plm_lengths,
+            ppm_headers,
+            true,
+        )) |catalog| return catalog;
+    }
+    return (try readStrictMultiTilePacketCatalogForTileAs(
+        allocator,
+        bytes,
+        spans,
+        tile_index,
+        tile_header,
+        tile_plan,
+        layers,
+        progression,
+        poc_records,
+        marker_policy,
+        plm_lengths,
+        ppm_headers,
+        false,
+    )) orelse CodestreamError.InvalidCodestream;
+}
+
+/// One tile's catalog with its packets copied, or, with `borrow`, left in
+/// `bytes`; null when a part of the tile cannot be borrowed.
+fn readStrictMultiTilePacketCatalogForTileAs(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    spans: []const StrictMultiTileTilePartSpan,
+    tile_index: u16,
+    tile_header: TemporaryHeader,
+    tile_plan: packet_plan.Plan,
+    layers: u16,
+    progression: ProgressionOrder,
+    poc_records: ?[]const poc.Record,
+    marker_policy: MainHeaderPacketMarkers,
+    plm_lengths: ?plm.PacketLengths,
+    ppm_headers: ?ppm.PackedHeaders,
+    borrow: bool,
+) !?StrictPacketCatalog {
     var entries: std.ArrayList(StrictPacketEntry) = .empty;
     errdefer entries.deinit(allocator);
     var packet_bytes: std.ArrayList(u8) = .empty;
@@ -14974,6 +15063,8 @@ fn readStrictMultiTilePacketCatalogForTile(
     defer packed_carry.deinit(allocator);
     var stateful = try StrictStatefulPrecinctGroups.init(allocator, tile_header);
     defer stateful.deinit();
+    var tile_sequence: ?[]packet_plan.Packet = null;
+    defer if (tile_sequence) |sequence| allocator.free(sequence);
     for (spans) |span| {
         if (span.tile_index != tile_index) continue;
         if (span.packet_count_known and span.first_packet != expected_first_packet) {
@@ -15005,11 +15096,19 @@ fn readStrictMultiTilePacketCatalogForTile(
             external_headers,
             &plt_carry,
             &packed_carry,
+            borrow,
+            &tile_sequence,
         );
         defer part.deinit();
+        if (borrow and part.owns_packet_bytes) {
+            entries.deinit(allocator);
+            return null;
+        }
 
+        // Borrowed entries already hold codestream offsets.
         const byte_base = packet_bytes.items.len;
-        try packet_bytes.appendSlice(allocator, part.packet_bytes);
+        if (!borrow) try packet_bytes.appendSlice(allocator, part.packet_bytes);
+        try entries.ensureUnusedCapacity(allocator, part.entries.len);
         for (part.entries) |entry| {
             var joined = entry;
             joined.byte_offset = try std.math.add(usize, byte_base, entry.byte_offset);
@@ -15035,6 +15134,14 @@ fn readStrictMultiTilePacketCatalogForTile(
         (progression != .rpcl or poc_records != null) and part_count > 1)
     {
         try reorderStrictEntriesToRpcl(allocator, owned_entries, tile_plan, tile_header.component_count, layers);
+    }
+    if (borrow) {
+        return .{
+            .allocator = allocator,
+            .entries = owned_entries,
+            .packet_bytes = @constCast(bytes),
+            .owns_packet_bytes = false,
+        };
     }
     const owned_packet_bytes = try packet_bytes.toOwnedSlice(allocator);
     return .{
@@ -15086,6 +15193,7 @@ fn readStrictMultiTilePacketCatalog(
                 context.main_header.packet_markers,
                 context.main_header.plm_lengths,
                 context.main_header.ppm_headers,
+                false,
             );
             defer tile_catalog.deinit();
 
@@ -15942,6 +16050,7 @@ fn decodeStrictMultiTilePlanarToSink(
             context.main_header.packet_markers,
             context.main_header.plm_lengths,
             context.main_header.ppm_headers,
+            true,
         );
         defer catalog.deinit();
 
@@ -16342,6 +16451,7 @@ fn decodeStrictMultiTileNativeToSink(
             context.main_header.packet_markers,
             context.main_header.plm_lengths,
             context.main_header.ppm_headers,
+            true,
         );
         defer catalog.deinit();
         if (!window.includes(tile_index, tile.rect)) {
@@ -16665,8 +16775,11 @@ fn decodeStrictMultiTileImageToSink(
             context.main_header.packet_markers,
             if (context.main_header.plm_lengths) |lengths| lengths else null,
             if (context.main_header.ppm_headers) |headers| headers else null,
+            true,
         );
         defer catalog.deinit();
+        const header_start = monotonicNs();
+        if (timings) |t| t.packet_catalog_scan_ns += header_start - catalog_start;
 
         if (!window.includes(tile_index, tile.rect)) {
             const audit = try auditStrictPacketCatalogHeadersDiscardingPayload(
@@ -16678,6 +16791,7 @@ fn decodeStrictMultiTileImageToSink(
             );
             if (timings) |value| {
                 value.packet_catalog_payload_bytes_discarded += audit.payload_bytes;
+                value.packet_catalog_header_ns += elapsedNs(header_start);
                 value.packet_catalog_ns += elapsedNs(catalog_start);
             }
             continue;
@@ -16695,6 +16809,8 @@ fn decodeStrictMultiTileImageToSink(
             &audit,
         );
         defer assemblies.deinit();
+        const finalize_start = monotonicNs();
+        if (timings) |t| t.packet_catalog_header_ns += finalize_start - header_start;
         const build = try strictPacketBlockCatalogFromAssembliesChecked(
             allocator,
             assemblies.assemblies[0..assemblies.initialized],
@@ -16723,7 +16839,10 @@ fn decodeStrictMultiTileImageToSink(
             options.resolution_reduction,
             timings,
         );
-        if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
+        if (timings) |t| {
+            t.packet_catalog_finalize_ns += elapsedNs(finalize_start);
+            t.packet_catalog_ns += elapsedNs(catalog_start);
+        }
 
         var tile_image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, tile_header, block_catalog, options, timings, null);
         defer tile_image.deinit();
@@ -16819,6 +16938,7 @@ fn auditStrictMultiTilePacketHeaders(
             context.main_header.packet_markers,
             if (context.main_header.plm_lengths) |lengths| lengths else null,
             if (context.main_header.ppm_headers) |headers| headers else null,
+            false,
         );
         defer catalog.deinit();
         if (sod_packets) |out| out.* += @intCast(catalog.entries.len);
