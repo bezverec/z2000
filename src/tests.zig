@@ -15632,6 +15632,26 @@ test "threaded reduced decode checks coverage only where rows are required" {
     }
 }
 
+test "a failed block keeps the block pool from transforming its plane" {
+    const allocator = std.testing.allocator;
+    // On several threads the worker that completes a plane's last block runs
+    // the inverse transform on it inside the block pool. A block that failed
+    // counted as done too, so the 5/3 synthesis ran over a plane part of which
+    // was never written: wasted work in a decode that fails anyway, and an
+    // integer-overflow panic in safety-checked builds. Two byte pairs of a
+    // Kakadu 8.4.1 HT lossless twelve-tile stream are swapped here, found by
+    // mutating it; one thread always reported InvalidCodestream.
+    const stream = @embedFile("testdata/fuzz-ht-53-failed-block.j2c");
+    for ([_]u8{ 1, 3, 8 }) |threads| {
+        for (0..4) |_| {
+            try std.testing.expectError(
+                codestream.CodestreamError.InvalidCodestream,
+                codestream.decodeLosslessTemporaryWithOptions(allocator, stream, .{ .threads = threads }),
+            );
+        }
+    }
+}
+
 test "reduced RGB decode keeps coefficient planes of the reduced size" {
     const allocator = std.testing.allocator;
     // A reduced decode used to allocate, clear, and fault in the coefficient

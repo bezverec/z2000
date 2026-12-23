@@ -17951,7 +17951,9 @@ fn StrictBlockDecodeJobFor(comptime Coefficient: type) type {
 }
 
 /// Counts one block of `target` done; the worker that completes a plane runs
-/// the pool's finisher on it.
+/// the pool's finisher on it. A block that failed is never counted: it leaves
+/// its part of the plane undefined, so its plane must not complete (the
+/// decode fails whatever the transform would make of it).
 fn completeStrictDecodeBlock(job: anytype, target: u32) void {
     if (job.remaining.len == 0) return;
     if (job.remaining[target].fetchSub(1, .acq_rel) != 1) return;
@@ -17991,14 +17993,14 @@ fn strictBlockDecodeWorker(job: anytype) void {
         const block = target.blocks[block_index];
         if (!strictBlockDequantizable(target, block)) {
             job.result = CodestreamError.InvalidCodestream;
-            completeStrictDecodeBlock(job, ref.target);
             return;
         }
         // Before the block counts as done: the finisher may take the plane.
-        defer {
+        // Every failure below sets this worker's result and returns.
+        defer if (job.result) |_| {
             dequantizeDecodedStrictBlock(target, block);
             completeStrictDecodeBlock(job, ref.target);
-        }
+        } else |_| {};
         if (block.rect.width == 0 or block.rect.height == 0) {
             job.result = CodestreamError.InvalidCodestream;
             return;

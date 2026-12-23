@@ -5,6 +5,23 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Failed Block No Longer Reaches The In-Pool Transform (0.3.0 line)
+
+- On several threads the worker that completes the last code-block of a
+  component plane runs the plane's inverse transform inside the block
+  pool. A block whose Tier-1 decode failed was counted as done as well, so
+  the transform ran over a plane part of which had never been written: a
+  wasted transform in a decode that fails anyway, and, for 5/3, an
+  integer-overflow panic in safety-checked builds (the unchecked build
+  wrapped and went on to report the block's error). A failed block is no
+  longer counted, so its plane never completes in the pool. Found by
+  mutating small tiled Kakadu 8.4.1 and Grok 22.1.1 streams and decoding
+  each mutant with the previous and the new build in ReleaseSafe: of
+  8,000 mutants six panicked before (all HT lossless on three threads)
+  and none does now, and every other result, image or error, is the
+  same. One of them is the regression fixture
+  `fuzz-ht-53-failed-block.j2c`.
+
 ### Reduced RGB Decodes Keep Planes Of The Reduced Size (0.3.0 line)
 
 - A resolution-reduced decode of interleaved RGB (`resolution_reduction`
