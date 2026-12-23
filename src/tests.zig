@@ -15745,14 +15745,15 @@ test "a failed block keeps the block pool from transforming its plane" {
     }
 }
 
-test "a window of a single-tile RGB decode works in planes of the window's size" {
+test "a window of an RGB decode works in planes of the window's size" {
     const allocator = std.testing.allocator;
     // A window of a single tile used to decode into the coefficient planes of
     // the whole tile, and to dequantize, transform, and colour-convert all of
     // them, for a raster cropped afterwards. The region's part of the tile is
-    // now decoded as a tile of its own (`StrictWindowView`): every window
-    // below must equal the crop of the whole decode, sample for sample, and
-    // a small one must do so without a plane of the tile's size.
+    // now decoded as a tile of its own (`StrictWindowView`), in a tiled image
+    // the part of each tile it meets: every window below must equal the crop
+    // of the whole decode, sample for sample, and a small one must do so
+    // without a plane of the tile's size.
     const width = 640;
     const height = 480;
     const samples = try allocator.alloc(u16, width * height * 3);
@@ -15768,7 +15769,6 @@ test "a window of a single-tile RGB decode works in planes of the window's size"
         sample.* = @intCast((x / 3 + y / 2 + (index % 3) * 17 + edge + random.uintLessThan(usize, 24)) & 0xff);
     }
     const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
-    const full_plane_bytes = width * height * @sizeOf(i32);
 
     const cases = [_]codestream.LosslessOptions{
         .{ .levels = 2 },
@@ -15779,8 +15779,12 @@ test "a window of a single-tile RGB decode works in planes of the window's size"
         .{ .levels = 3, .transform = .irreversible_9_7, .mct = .none, .quantization = .scalar_derived, .block_width = 16, .block_height = 64 },
         .{ .levels = 2, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded, .high_throughput = true },
         .{ .levels = 5, .block_width = 16, .block_height = 16 },
+        .{ .levels = 2, .tile_width = 400, .tile_height = 300 },
+        .{ .levels = 2, .tile_width = 448, .tile_height = 480, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded },
+        .{ .levels = 3, .tile_width = 200, .tile_height = 160, .block_width = 16, .block_height = 16, .high_throughput = true },
     };
     for (cases) |options| {
+        const tile_plane_bytes = @as(usize, @min(width, options.tile_width)) * @min(height, options.tile_height) * @sizeOf(i32);
         const stream = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
         defer allocator.free(stream);
         for ([_]u8{ 0, 1, 2 }) |reduction| {
@@ -15838,10 +15842,10 @@ test "a window of a single-tile RGB decode works in planes of the window's size"
                     );
                 }
                 // The tile's three integer planes alone are three times
-                // `full_plane_bytes`; most of what a view still allocates
+                // `tile_plane_bytes`; most of what a view still allocates
                 // here is the tile's block catalog.
                 if (index == 0 and reduction == 0 and options.levels == 2 and options.block_width >= 32) {
-                    try std.testing.expect(tracker.peak < full_plane_bytes * 3 / 2);
+                    try std.testing.expect(tracker.peak < tile_plane_bytes * 3 / 2);
                 }
             }
         }

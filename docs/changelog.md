@@ -5,6 +5,30 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Windows Of Tiled Images Decode Each Tile's Part Only (0.3.0 line)
+
+- A `reference_region` in a tiled RGB image decoded every tile it meets
+  whole and copied the overlap out. Each such tile now goes through the
+  window view of the entry below with the region as its window, and the
+  overlap is copied from the view's raster. It pays for tiles much larger
+  than the window; a tile the window covers by more than half still
+  decodes whole. Output unchanged: 1,960 windows of 13 tiled Kakadu 8.4.1
+  and Grok 22.1.1 streams (256 to 540-sample tiles, 5/3 and 9/7, HT,
+  BYPASS, RESTART, CAUSAL, layers, precincts, tile-parts, image and tile
+  origins) and of the three tiled 3539x5120 files, at reductions 0 to 6
+  on 1, 2, 4, and 20 threads, 520 of them in ReleaseSafe, are identical to
+  the previous build's, and 2,600 mutants of the 13 streams decode or
+  fail identically for small windows in ReleaseSafe. 512-square window at
+  full resolution, in process, median, one thread and four: lossless
+  4096-sample tiles 284 -> 166 ms and 93 -> 55 ms (Grok 22.1.1: 93 and
+  25 ms), Grok's 1024-sample 9/7 tiles 65 -> 52 ms and 31 -> 21 ms (Grok:
+  30 and 14 ms), Kakadu's twelve-layer 1024-sample tiles 71 -> 55 ms and
+  35 -> 23 ms (Grok: 32 and 12 ms). Peak working set of the window in
+  the 4096-sample tiles 284 -> 53 MiB; four such windows at once
+  160 -> 69 ms. At reduction 2 the 4096-sample tiles take 30 -> 24 ms on
+  four threads (Grok: 10 ms) and the 1024-sample tiles are unchanged.
+  Whole-image decodes are unchanged.
+
 ### A Window Of A Single Tile Decodes As A Tile Of Its Own (0.3.0 line)
 
 - A `reference_region` inside a single-tile RGB image decoded only the

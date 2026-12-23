@@ -16869,8 +16869,18 @@ fn decodeStrictMultiTileImageToSink(
             t.packet_catalog_ns += elapsedNs(catalog_start);
         }
 
-        var tile_image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, tile_header, block_catalog, options, timings, null);
-        defer tile_image.deinit();
+        // With a region, the tile's part of it alone where that pays
+        // (`StrictWindowView`); `tile_rect` is what the raster covers.
+        var tile_decoded: StrictRegionImage = if (window.pruningRect()) |requested|
+            try decodeStrictRpclImageRegionFromBlockCatalog(allocator, tile_header, block_catalog, options, timings, requested)
+        else
+            .{
+                .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, tile_header, block_catalog, options, timings, null),
+                .rect = tile.rect,
+            };
+        defer tile_decoded.image.deinit();
+        const tile_image = tile_decoded.image;
+        const tile_rect = tile_decoded.rect;
         if (tile.rect.x0 < header.reference_x0 or tile.rect.y0 < header.reference_y0) {
             return CodestreamError.InvalidCodestream;
         }
@@ -16878,16 +16888,17 @@ fn decodeStrictMultiTileImageToSink(
             return CodestreamError.InvalidCodestream;
         const reduced_output_x0 = reducedGridCoordinate(window.reference_rect.x0, options.resolution_reduction);
         const reduced_output_y0 = reducedGridCoordinate(window.reference_rect.y0, options.resolution_reduction);
-        const reduced_tile_x0 = reducedGridCoordinate(tile.rect.x0, options.resolution_reduction);
-        const reduced_tile_y0 = reducedGridCoordinate(tile.rect.y0, options.resolution_reduction);
-        const reduced_tile_x1 = reducedGridCoordinate(tile.rect.x1, options.resolution_reduction);
-        const reduced_tile_y1 = reducedGridCoordinate(tile.rect.y1, options.resolution_reduction);
+        const reduced_tile_x0 = reducedGridCoordinate(tile_rect.x0, options.resolution_reduction);
+        const reduced_tile_y0 = reducedGridCoordinate(tile_rect.y0, options.resolution_reduction);
+        const reduced_tile_x1 = reducedGridCoordinate(tile_rect.x1, options.resolution_reduction);
+        const reduced_tile_y1 = reducedGridCoordinate(tile_rect.y1, options.resolution_reduction);
         const reduced_overlap_x0 = reducedGridCoordinate(overlap.x0, options.resolution_reduction);
         const reduced_overlap_y0 = reducedGridCoordinate(overlap.y0, options.resolution_reduction);
         const reduced_overlap_x1 = reducedGridCoordinate(overlap.x1, options.resolution_reduction);
         const reduced_overlap_y1 = reducedGridCoordinate(overlap.y1, options.resolution_reduction);
         if (reduced_overlap_x0 < reduced_tile_x0 or reduced_overlap_y0 < reduced_tile_y0 or
-            reduced_overlap_x0 < reduced_output_x0 or reduced_overlap_y0 < reduced_output_y0)
+            reduced_overlap_x0 < reduced_output_x0 or reduced_overlap_y0 < reduced_output_y0 or
+            reduced_tile_x1 < reduced_tile_x0 or reduced_tile_y1 < reduced_tile_y0)
         {
             return CodestreamError.InvalidCodestream;
         }
