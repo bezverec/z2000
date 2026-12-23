@@ -1215,19 +1215,46 @@ three fixed costs. (1) Reduced RGB decodes worked in coefficient planes of
 the whole tile: over half the time of a single-tile window was clearing
 and faulting in 217 MB, and the memory followed. Fixed the same day: the
 planes have the reduced size (`changelog.md`). (2) On tiled files the
-packet catalog dominates (15 to 23 ms of 20 to 28 ms on four threads):
-every unselected tile's packets are copied and all its packet headers
-audited, one tile after another. (3) Inside a decoded tile the inverse
-transform, dequantization, and colour transform still run over the whole
-reduced tile, and the synthesis margin keeps 147 blocks for a 128-square
-output. After (1) z2000 takes 57 ms on one thread and 29 ms on four for
-the single-tile 9/7 window against Grok 22.1.1's 33 and 12 ms, and 20 to
-28 ms on four threads for the tiled files against Grok's 4 to 6 ms. Next,
-in this order: audit unselected tiles without copying their packets and
-on all threads; window-sized planes and synthesis inside a tile; then the
-planar and native reduced decodes, which still use whole-tile planes.
-Whether a caller may skip the audit of unselected tiles altogether is a
-policy decision (today every decode validates the whole codestream).
+packet catalog dominated (15 to 23 ms of 20 to 28 ms on four threads):
+every tile's packets were copied twice and each code-block's packet
+header result, close to a kilobyte, cleared and copied twice. Fixed too:
+tile catalogs borrow the codestream and block headers are read into
+reused slots. (3) Inside a decoded tile the inverse transform,
+dequantization, and colour transform still run over the whole reduced
+tile, and the synthesis margin keeps 147 blocks for a 128-square output.
+
+State after (1) and (2), four threads, z2000 against Grok 22.1.1: single
+9/7 tile 24 against 12 ms (one thread 58 against 33), single lossless
+tile 26 against 12 ms, Grok's 1024-sample 9/7 tiles 12.5 against 4.5 ms,
+Kakadu's twelve-layer 1024-sample tiles 15 against 6 ms, lossless
+4096-sample tiles 31 against 13 ms. Four concurrent whole-image decodes
+at reduction 3 take 43 ms and 55 MiB on the single 9/7 tile (139 ms and
+1,275 MiB before).
+
+What is left, in the order of expected gain:
+
+- The packet headers of every tile are still read on every request: 7 to
+  12 ms of the tiled windows above is the catalog, almost all of it
+  unselected tiles, one after another on one thread, and 8 ms of a
+  single-tile window is the walk over the whole codestream's packet
+  headers. Auditing unselected tiles on all threads is a plain speed-up
+  for one request, but four concurrent requests share one pool. Not
+  reading them at all, or reading them once for many requests (an opened
+  codestream that keeps its validated index), is a decision about the
+  API and about the rule that every decode validates the whole
+  codestream.
+- Window-sized planes and synthesis inside a tile (item 3 above).
+- The planar and native reduced decodes still use whole-tile planes.
+- `decode-temp-jp2` has no `--reduce`, so the CLI cannot show these
+  requests; the timings above come from an in-process harness.
+
+Found on the way and still open: `kdu_makeppm -ppt` output of a
+multi-layer RPCL stream with PLT, SOP, and EPH in resolution tile-parts,
+and of a single-part HT stream with `-eph`, is rejected with
+InvalidCodestream, while Kakadu 8.4.1 decodes both to its decode of the
+source (`kdu_compress Stiles={64,64} ORGgen_plt=yes Cuse_sop=yes
+Cuse_eph=yes Clayers=3 ORGtparts=R Corder=RPCL`, then `kdu_makeppm in
+out -ppt`). The PPT stream made from a PLT-less source decodes.
 
 ## Gate For Every Slice
 

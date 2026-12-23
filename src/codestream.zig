@@ -4270,7 +4270,7 @@ const StrictRpclBlockAssembly = struct {
     /// HT only: the block's first HT cleanup pass, once included.
     ht_cleanup_pass: ?u16 = null,
 
-    fn appendSegmentLengths(self: *StrictRpclBlockAssembly, decoded: t2.DecodedPacketBlock, allocator: std.mem.Allocator) !void {
+    fn appendSegmentLengths(self: *StrictRpclBlockAssembly, decoded: *const t2.DecodedPacketBlock, allocator: std.mem.Allocator) !void {
         // ISO B.10.7: a packet signals one length per terminated codeword
         // segment ending inside its contribution, plus one more when the
         // contribution stops short of a termination point. With BYPASS and no
@@ -4315,7 +4315,7 @@ const StrictRpclBlockAssembly = struct {
         return ebcot.bypassSegmentEndsAfterPass(pass);
     }
 
-    fn appendSpanningSegmentLengths(self: *StrictRpclBlockAssembly, decoded: t2.DecodedPacketBlock, allocator: std.mem.Allocator) !void {
+    fn appendSpanningSegmentLengths(self: *StrictRpclBlockAssembly, decoded: *const t2.DecodedPacketBlock, allocator: std.mem.Allocator) !void {
         if (decoded.pass_count == 0) {
             if (decoded.segment_count != 0) return CodestreamError.InvalidCodestream;
             return;
@@ -12052,7 +12052,7 @@ fn readStrictPacketHeaderForAudit(
     var cursor: usize = if (view.split_header_body) 0 else header_length;
     for (groups) |group| {
         if (group.source_indexes.len != group.decoded.len) return CodestreamError.InvalidCodestream;
-        for (group.source_indexes, group.decoded) |block_index, decoded| {
+        for (group.source_indexes, group.decoded) |block_index, *decoded| {
             if (!decoded.included) continue;
             const byte_length = std.math.cast(usize, decoded.byte_length) orelse return CodestreamError.InvalidCodestream;
             const end = try std.math.add(usize, cursor, byte_length);
@@ -12080,7 +12080,7 @@ fn appendStrictPacketAuditBlock(
     assembly: *StrictComponentAssembly,
     source_blocks: []const subband.CodeBlock,
     block_index: usize,
-    decoded: t2.DecodedPacketBlock,
+    decoded: *const t2.DecodedPacketBlock,
     payload: []const u8,
     payload_target: StrictPayloadTarget,
 ) !void {
@@ -12941,7 +12941,7 @@ fn readRpclPacketForBandGroups(
     var payload_length: usize = 0;
     var included_blocks: usize = 0;
     for (groups) |*group| {
-        for (group.decoded, group.payloads) |decoded, *payload| {
+        for (group.decoded, group.payloads) |*decoded, *payload| {
             payload.* = null;
             if (!decoded.included) continue;
             const byte_length = std.math.cast(usize, decoded.byte_length) orelse return CodestreamError.InvalidCodestream;
@@ -12975,7 +12975,7 @@ fn collectStrictRpclPacketBlocks(
         }
         for (group.source_indexes, 0..) |block_index, index| {
             if (block_index >= assembly.blocks.len) return CodestreamError.InvalidCodestream;
-            const decoded = group.decoded[index];
+            const decoded = &group.decoded[index];
             if (!decoded.included) {
                 if (group.payloads[index] != null) return CodestreamError.InvalidCodestream;
                 continue;
@@ -20175,7 +20175,7 @@ fn readStrictPacketHeaderSpan(
     var payload_length: usize = 0;
     if (packet_included) {
         for (groups) |group| {
-            for (group.decoded) |decoded| {
+            for (group.decoded) |*decoded| {
                 if (!decoded.included) continue;
                 const byte_length = std.math.cast(usize, decoded.byte_length) orelse return CodestreamError.InvalidCodestream;
                 payload_length = try std.math.add(usize, payload_length, byte_length);

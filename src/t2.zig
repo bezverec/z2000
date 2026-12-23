@@ -681,6 +681,9 @@ pub const DecodedPacketBlock = struct {
     byte_length: u64,
     /// Per-segment byte lengths when the code-block uses BYPASS-style
     /// terminated segments; segment_count == 0 means one continuous segment.
+    /// Only the first `segment_count` lengths mean anything: a block read
+    /// into a reused slot (`readCodeBlockPacketHeaderInto`) keeps whatever
+    /// the rest held.
     segment_count: u8 = 0,
     segment_lengths: [max_block_segments]u64 = @splat(0),
     /// HT only: the block's first HT cleanup pass, if it has been included.
@@ -1666,20 +1669,67 @@ pub fn readCodeBlockPacketHeader(
     terminate_all: bool,
     first_pass: u16,
 ) !DecodedPacketBlock {
+    var block = DecodedPacketBlock{
+        .included = false,
+        .first_inclusion = false,
+        .zero_bitplanes = 0,
+        .pass_count = 0,
+        .byte_length = 0,
+    };
+    try readCodeBlockPacketHeaderInto(
+        reader,
+        inclusion,
+        zero_bitplanes,
+        length_state,
+        layer,
+        leaf_x,
+        leaf_y,
+        previously_included,
+        max_zero_bitplanes,
+        bypass,
+        terminate_all,
+        first_pass,
+        &block,
+    );
+    return block;
+}
+
+/// `readCodeBlockPacketHeader` into a slot the caller reuses from packet to
+/// packet. A `DecodedPacketBlock` is close to a kilobyte of segment lengths,
+/// and clearing and copying one for every code-block of every packet was a
+/// quarter of the packet-header time of a many-layer stream; this sets the
+/// scalar fields and the segment lengths the contribution has, and leaves
+/// the rest of `block.segment_lengths` as it was. On an error `block` is
+/// unspecified.
+pub fn readCodeBlockPacketHeaderInto(
+    reader: *PacketHeaderReader,
+    inclusion: *TagTreeDecoder,
+    zero_bitplanes: *TagTreeDecoder,
+    length_state: *SegmentLengthState,
+    layer: u32,
+    leaf_x: usize,
+    leaf_y: usize,
+    previously_included: bool,
+    max_zero_bitplanes: u8,
+    bypass: bool,
+    terminate_all: bool,
+    first_pass: u16,
+    block: *DecodedPacketBlock,
+) !void {
     const included = if (previously_included)
         try reader.readBit()
     else
         try inclusion.decode(leaf_x, leaf_y, layer + 1, reader);
 
-    if (!included) {
-        return .{
-            .included = false,
-            .first_inclusion = false,
-            .zero_bitplanes = 0,
-            .pass_count = 0,
-            .byte_length = 0,
-        };
-    }
+    block.included = included;
+    block.first_inclusion = false;
+    block.zero_bitplanes = 0;
+    block.pass_count = 0;
+    block.byte_length = 0;
+    block.segment_count = 0;
+    block.ht_cleanup_pass = null;
+    block.part1_in_mixed = false;
+    if (!included) return;
 
     const first_inclusion = !previously_included;
     const zeros = if (first_inclusion)
@@ -1687,17 +1737,12 @@ pub fn readCodeBlockPacketHeader(
     else
         0;
     const pass_count = try readCodingPassCount(reader);
+    block.first_inclusion = first_inclusion;
+    block.zero_bitplanes = zeros;
+    block.pass_count = pass_count;
 
     if (length_state.high_throughput) {
-        var block = DecodedPacketBlock{
-            .included = true,
-            .first_inclusion = first_inclusion,
-            .zero_bitplanes = zeros,
-            .pass_count = pass_count,
-            .byte_length = 0,
-        };
-        try readHighThroughputLengths(reader, length_state, first_pass, &block);
-        return block;
+        return readHighThroughputLengths(reader, length_state, first_pass, block);
     }
 
     if (bypass or terminate_all) {
@@ -1708,31 +1753,16 @@ pub fn readCodeBlockPacketHeader(
             for (0..pass_count) |i| span_passes[i] = 1;
             break :blk @as(u8, @intCast(pass_count));
         } else try bypassSegmentPassCounts(first_pass, pass_count, &span_passes);
-        var block = DecodedPacketBlock{
-            .included = true,
-            .first_inclusion = first_inclusion,
-            .zero_bitplanes = zeros,
-            .pass_count = pass_count,
-            .byte_length = 0,
-            .segment_count = segment_count,
-        };
+        block.segment_count = segment_count;
         block.byte_length = try length_state.readSegments(
             reader,
             span_passes[0..segment_count],
             block.segment_lengths[0..segment_count],
         );
-        return block;
+        return;
     }
 
-    const byte_length = try length_state.read(reader, pass_count);
-
-    return .{
-        .included = true,
-        .first_inclusion = first_inclusion,
-        .zero_bitplanes = zeros,
-        .pass_count = pass_count,
-        .byte_length = byte_length,
-    };
+    block.byte_length = try length_state.read(reader, pass_count);
 }
 
 /// Whether an HT code-block's codeword segment ends after `pass`, given its
@@ -1800,6 +1830,7 @@ pub fn readHighThroughputLengths(
                     if (!length_state.mixed) return PacketHeaderError.InvalidPacketHeader;
                     return part1InMixed(length_state, block, rest);
                 }
+                block.segment_lengths[0] = 0;
                 block.segment_count = 1;
             }
         } else {
@@ -1808,6 +1839,7 @@ pub fn readHighThroughputLengths(
                 if (!length_state.mixed) return PacketHeaderError.InvalidPacketHeader;
                 return part1InMixed(length_state, block, length);
             }
+            block.segment_lengths[0] = 0;
             block.segment_count = 1;
         }
     } else {
@@ -1905,7 +1937,7 @@ pub fn readPrecinctPacketHeaderBody(
     }
 
     for (locations, 0..) |location, index| {
-        decoded[index] = try readCodeBlockPacketHeader(
+        try readCodeBlockPacketHeaderInto(
             reader,
             inclusion,
             zero_bitplanes,
@@ -1918,6 +1950,7 @@ pub fn readPrecinctPacketHeaderBody(
             bypass,
             terminate_all,
             states[index].cumulative_passes,
+            &decoded[index],
         );
         if (decoded[index].included) {
             if (!states[index].included) {

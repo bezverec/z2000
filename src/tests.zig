@@ -4570,6 +4570,99 @@ test "T2 block packet header roundtrips first inclusion metadata" {
     try std.testing.expectEqual(write_lengths.lblock, read_lengths.lblock);
 }
 
+test "T2 block packet header read into a reused slot ignores what the slot held" {
+    const allocator = std.testing.allocator;
+    // `readPrecinctPacketHeaderBody` reads every code-block of every packet
+    // into a slot it keeps from packet to packet, and only the scalar fields
+    // and the contribution's own segment lengths are written. Whatever bits
+    // follow, the result must not depend on what the slot held before: the
+    // HT placeholder contribution, for one, used to rely on a cleared array
+    // for its single zero length.
+    var prng = std.Random.DefaultPrng.init(0x7432_5f73);
+    const random = prng.random();
+    var bytes: [48]u8 = undefined;
+    var successes: usize = 0;
+    var with_segments: usize = 0;
+    for (0..20000) |_| {
+        random.bytes(&bytes);
+        // Fewer stuffed 0xFF bytes and more early-terminating codes.
+        for (&bytes) |*byte| {
+            if (random.uintLessThan(u8, 4) == 0) byte.* &= random.int(u8);
+        }
+        const mode = random.uintLessThan(u8, 5);
+        const state = t2.SegmentLengthState{
+            .lblock = 3 + random.uintLessThan(u8, 6),
+            .high_throughput = mode >= 3,
+            .mixed = mode == 4 and random.boolean(),
+            .ht_cleanup_pass = if (mode >= 3 and random.boolean()) random.uintLessThan(u16, 9) else null,
+        };
+        const previously_included = random.boolean();
+        const first_pass: u16 = if (previously_included)
+            (if (state.ht_cleanup_pass) |pass| pass + 1 + random.uintLessThan(u16, 6) else 1 + random.uintLessThan(u16, 12))
+        else
+            0;
+        const bypass = mode == 1;
+        const terminate_all = mode == 2;
+
+        var results: [2]anyerror!t2.DecodedPacketBlock = undefined;
+        var states: [2]t2.SegmentLengthState = .{ state, state };
+        var consumed: [2]usize = undefined;
+        for (0..2) |variant| {
+            var reader = t2.PacketHeaderReader.init(&bytes);
+            var inclusion = try t2.TagTreeDecoder.init(allocator, 1, 1);
+            defer inclusion.deinit();
+            var zero_bitplanes = try t2.TagTreeDecoder.init(allocator, 1, 1);
+            defer zero_bitplanes.deinit();
+            if (variant == 0) {
+                results[0] = t2.readCodeBlockPacketHeader(&reader, &inclusion, &zero_bitplanes, &states[0], 0, 0, 0, previously_included, 12, bypass, terminate_all, first_pass);
+            } else {
+                var slot = t2.DecodedPacketBlock{
+                    .included = true,
+                    .first_inclusion = true,
+                    .zero_bitplanes = 0xa5,
+                    .pass_count = 0x5a5a,
+                    .byte_length = 0xa5a5_a5a5_a5a5,
+                    .segment_count = 77,
+                    .segment_lengths = @splat(0xa5a5_a5a5_a5a5_a5a5),
+                    .ht_cleanup_pass = 0x1234,
+                    .part1_in_mixed = true,
+                };
+                if (t2.readCodeBlockPacketHeaderInto(&reader, &inclusion, &zero_bitplanes, &states[1], 0, 0, 0, previously_included, 12, bypass, terminate_all, first_pass, &slot)) |_| {
+                    results[1] = slot;
+                } else |err| {
+                    results[1] = err;
+                }
+            }
+            consumed[variant] = reader.bytesConsumed();
+        }
+        const expected = results[0] catch |err| {
+            try std.testing.expectError(err, results[1]);
+            continue;
+        };
+        const actual = try results[1];
+        successes += 1;
+        try std.testing.expectEqual(consumed[0], consumed[1]);
+        try std.testing.expectEqual(states[0], states[1]);
+        try std.testing.expectEqual(expected.included, actual.included);
+        try std.testing.expectEqual(expected.first_inclusion, actual.first_inclusion);
+        try std.testing.expectEqual(expected.zero_bitplanes, actual.zero_bitplanes);
+        try std.testing.expectEqual(expected.pass_count, actual.pass_count);
+        try std.testing.expectEqual(expected.byte_length, actual.byte_length);
+        try std.testing.expectEqual(expected.segment_count, actual.segment_count);
+        try std.testing.expectEqual(expected.ht_cleanup_pass, actual.ht_cleanup_pass);
+        try std.testing.expectEqual(expected.part1_in_mixed, actual.part1_in_mixed);
+        try std.testing.expectEqualSlices(
+            u64,
+            expected.segment_lengths[0..expected.segment_count],
+            actual.segment_lengths[0..actual.segment_count],
+        );
+        if (expected.segment_count != 0) with_segments += 1;
+    }
+    // The random headers must reach the paths that matter.
+    try std.testing.expect(successes > 5000);
+    try std.testing.expect(with_segments > 1000);
+}
+
 test "T2 block packet header roundtrips continued block metadata" {
     const allocator = std.testing.allocator;
     const values = [_]u32{0};

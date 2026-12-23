@@ -12,8 +12,8 @@ to find when a new sweep hits the same wall. The
 lookup table.
 
 Versions measured: **Kakadu 8.4.1**, **OpenJPEG 2.5.4**, **Grok 20.3.6**, and
-where stated **Grok 20.4.12**, **Grok 20.4.19**, or **Grok 21.1.0**
-(re-measured on the same files).
+where stated **Grok 20.4.12**, **Grok 20.4.19**, **Grok 21.1.0**, or
+**Grok 22.1.1** (re-measured on the same files).
 
 ## Running The References For Measurement
 
@@ -36,6 +36,13 @@ where stated **Grok 20.4.12**, **Grok 20.4.19**, or **Grok 21.1.0**
   (2026-12-07, the ten lossless, 9/7, `--qstep`, and `--rates` variants of
   the 0.3.0-rc.1 check: lossless ones exact, the others within one LSB of
   z2000's decode).
+- **Grok 22.1.1** (released 2026-12-21) is the reference of the window and
+  reduction timings of 2026-12-23. `grk_decompress -d x0,y0,x1,y1 -r N -H
+  threads -e repetitions` repeats the decode in one process, which takes
+  the process launch and the file read out of a per-request time.
+- **`kdu_makeppm in out [-ppt] [-sop] [-eph]`** needs a source with SOP and
+  EPH markers and removes its PLT segments. In a POSIX shell quote the
+  braces of `Stiles={64,64}`, or the shell expands them.
 
 ## What The Producers Cannot Emit
 

@@ -5,6 +5,36 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Block Packet Headers Read Into Reused Slots (0.3.0 line)
+
+- A packet header's result for one code-block (`t2.DecodedPacketBlock`)
+  carries room for 109 codeword-segment lengths, close to a kilobyte.
+  `readPrecinctPacketHeaderBody` built one for every code-block of every
+  packet, cleared, and copied it into the precinct's slot, and the
+  catalog walk copied each one again to look at it: with twelve quality
+  layers that was a quarter of the time of walking a file's packet
+  headers. `readCodeBlockPacketHeaderInto` now writes the scalar fields
+  and the lengths the contribution has straight into the slot (the HT
+  placeholder contribution sets its one zero length itself instead of
+  relying on a cleared array), and the walks look at the slots through
+  pointers. Only the first `segment_count` lengths of a slot mean
+  anything, as before for every reader. Output unchanged: with this and
+  the two entries below, 2,000 decodes and the errors of 4,675 rejected
+  combinations are identical to the decoder before them, and 10,700
+  mutants of sixteen small tiled Kakadu and Grok streams (PLT or none,
+  SOP, EPH, PPM, PPT, tile-parts, four progressions, HT, BYPASS) and of
+  the committed streams decode or fail identically in ReleaseSafe, apart
+  from the six that used to panic. Packet-catalog stage, same files and
+  window as below, on one thread and on four: Kakadu 9/7 with twelve layers
+  14.5 -> 9.6 ms and 17.6 -> 10.5 ms (the request 31.8 -> 26.1 ms and
+  23.8 -> 17.3 ms); its whole-image decode on eight threads 250 -> 234
+  ms, catalog 28.4 -> 20.5 ms. With the three entries below, the
+  512-square window at reduction 2 on four threads went from 30.9 to
+  14.9 ms on that file, from 24.4 to 12.5 ms on Grok's 1024-sample
+  tiles, from 66.6 to 30.5 ms on lossless 4096-sample tiles, and from
+  66.5 to 23.9 ms on a single 9/7 tile; Grok 22.1.1 takes 5.8, 4.5,
+  13.0, and 11.7 ms.
+
 ### Tile Packet Catalogs Leave The Packets In The Codestream (0.3.0 line)
 
 - Every multi-tile decode copied each tile's packets twice before reading
@@ -19,13 +49,11 @@ entries are grouped by development milestone rather than semantic version.
   single-tile reader already did), and nothing is copied. A tile whose
   packet headers are packed (PPM, PPT) is still copied, and so are the
   owned catalogs of the diagnostic readers. A tile's packet sequence is
-  also built once instead of once per tile-part. Output unchanged (2,000
+  also built once instead of once per tile-part. Output unchanged (1,994
   decodes of five 3539x5120 files and of the committed and T.803/WG1
   streams, whole and windowed, at every reduction on 1, 3, 4, and 20
-  threads, and the errors of 4,675 rejected combinations, identical to
-  v0.3.0-rc.1's decoder; 10,700 mutants of small tiled streams in
-  fourteen packet-marker layouts and of the committed streams decode or
-  fail identically in ReleaseSafe). Packet-catalog stage of a 512-square
+  threads, and the errors of 4,681 rejected combinations, identical to
+  the previous build). Packet-catalog stage of a 512-square
   window at reduction 2, in process, median on one thread and on four:
   Kakadu 9/7 in 1024-sample tiles with twelve layers 18.0 -> 14.5 ms and
   20.1 -> 17.6 ms, Grok 9/7 in 1024-sample tiles 11.8 -> 9.8 ms and
