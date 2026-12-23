@@ -1222,14 +1222,18 @@ tile catalogs borrow the codestream and block headers are read into
 reused slots. (3) Inside a decoded tile the inverse transform,
 dequantization, and colour transform still run over the whole reduced
 tile, and the synthesis margin keeps 147 blocks for a 128-square output.
+Fixed for single-tile RGB decodes on 2026-12-23: the region's part of the
+tile decodes as a tile of its own (`StrictWindowView`, `changelog.md`).
 
-State after (1) and (2), four threads, z2000 against Grok 22.1.1: single
-9/7 tile 24 against 12 ms (one thread 58 against 33), single lossless
-tile 26 against 12 ms, Grok's 1024-sample 9/7 tiles 12.5 against 4.5 ms,
-Kakadu's twelve-layer 1024-sample tiles 15 against 6 ms, lossless
-4096-sample tiles 31 against 13 ms. Four concurrent whole-image decodes
-at reduction 3 take 43 ms and 55 MiB on the single 9/7 tile (139 ms and
-1,275 MiB before).
+State after the three, four threads, z2000 against Grok 22.1.1, the
+512-square window at reduction 2: single 9/7 tile 16 against 12 ms (one
+thread 40 against 33), single lossless tile 18 against 12 ms, Grok's
+1024-sample 9/7 tiles 12.5 against 4.5 ms, Kakadu's twelve-layer
+1024-sample tiles 15 against 6 ms, lossless 4096-sample tiles 31 against
+13 ms. The same window at full resolution: single 9/7 tile 28 against 17
+ms (one thread 78 against 47), single lossless tile 47 against 34 ms.
+Four concurrent whole-image decodes at reduction 3 take 43 ms and 55 MiB
+on the single 9/7 tile (139 ms and 1,275 MiB before).
 
 What is left, in the order of expected gain:
 
@@ -1243,8 +1247,16 @@ What is left, in the order of expected gain:
   codestream that keeps its validated index), is a decision about the
   API and about the rule that every decode validates the whole
   codestream.
-- Window-sized planes and synthesis inside a tile (item 3 above).
-- The planar and native reduced decodes still use whole-tile planes.
+- The window view is used for a single-tile RGB decode only. Windows of
+  tiled images decode each selected tile whole (it pays for large tiles:
+  the lossless 4096-sample tiles above), and the planar and native
+  decoders, which also still use whole-tile planes for a reduction, have
+  no view.
+- With a view the block stage is most of what is left beside the catalog.
+  The region's block windows keep a margin of eight samples a level where
+  the 9/7 reaches four and the 5/3 two (147 blocks for a 128-square
+  output), and the tile's coverage is still checked on a bitmap of the
+  whole tile for every window.
 - `decode-temp-jp2` has no `--reduce`, so the CLI cannot show these
   requests; the timings above come from an in-process harness.
 

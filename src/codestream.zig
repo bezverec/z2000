@@ -3941,6 +3941,27 @@ pub const StrictPacketBlock = struct {
     /// HT code-blocks: the first HT cleanup pass, after `3 P0` placeholder
     /// passes; null while only placeholder passes were included.
     ht_cleanup_pass: ?u16 = null,
+    /// Set for a code-block of a window view (`StrictWindowView`) that
+    /// reaches outside the view's band: `rect` is then the part inside, which
+    /// starts at (`clip_x`, `clip_y`) of the block's own `coded_width` by
+    /// `coded_height` samples. Zero: `rect` is the whole block.
+    coded_width: u16 = 0,
+    coded_height: u16 = 0,
+    clip_x: u16 = 0,
+    clip_y: u16 = 0,
+
+    fn clipped(self: StrictPacketBlock) bool {
+        return self.coded_width != 0;
+    }
+
+    /// The size Tier-1 decodes, which a clipped block's `rect` does not give.
+    fn codedWidth(self: StrictPacketBlock) usize {
+        return if (self.coded_width != 0) self.coded_width else self.rect.width;
+    }
+
+    fn codedHeight(self: StrictPacketBlock) usize {
+        return if (self.coded_width != 0) self.coded_height else self.rect.height;
+    }
 };
 
 pub const StrictPacketBlockCatalog = struct {
@@ -3957,6 +3978,10 @@ pub const StrictPacketBlockCatalog = struct {
     /// The payloads are the decode input's packet bytes, not owned (see
     /// `assembleStrictCatalogEntriesInChunks`); block offsets index them.
     payloads_borrowed: bool = false,
+    /// A `StrictWindowView`'s catalog: its blocks may be clipped
+    /// (`StrictPacketBlock.coded_width`), which only the plane fill
+    /// (`fillStrictComponentsCoefficientsFromBlockCatalog`) decodes.
+    window_view: bool = false,
 
     fn init(allocator: std.mem.Allocator, component_count: u16) !StrictPacketBlockCatalog {
         if (component_count == 0) return CodestreamError.UnsupportedPayload;
@@ -8218,26 +8243,26 @@ fn decodeStrictSingleTileImageMeasured(
     try compactStrictPacketBlockCatalogForReduction(&strict_catalog, header.levels, options.resolution_reduction, timings);
     if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
 
-    var decoded = try decodeStrictRpclImageFromBlockCatalogMeasured(
+    if (requested_region) |requested| {
+        var decoded = try decodeStrictRpclImageRegionFromBlockCatalog(allocator, header, strict_catalog, options, timings, requested);
+        defer decoded.image.deinit();
+        recordStrictSingleTileDecodeWindow(timings);
+        return cropStrictRgbImageToReferenceRect(
+            allocator,
+            decoded.image,
+            decoded.rect,
+            requested,
+            options.resolution_reduction,
+        );
+    }
+    return decodeStrictRpclImageFromBlockCatalogMeasured(
         allocator,
         header,
         strict_catalog,
         options,
         timings,
-        if (requested_region == null) options.rgb8_raster else null,
+        options.rgb8_raster,
     );
-    if (requested_region) |requested| {
-        defer decoded.deinit();
-        recordStrictSingleTileDecodeWindow(timings);
-        return cropStrictRgbImageToReferenceRect(
-            allocator,
-            decoded,
-            try strictImageReferenceRect(header),
-            requested,
-            options.resolution_reduction,
-        );
-    }
-    return decoded;
 }
 
 fn decodeTemporaryPayloadWithOptions(
@@ -13687,7 +13712,7 @@ fn decodeStrictPipelined97(
 ) !?image.RgbImage {
     if (options.threads < 2 or options.resolution_reduction != 0) return null;
     if (header.transform != .irreversible_9_7) return null;
-    if (catalog.component_count != 3) return null;
+    if (catalog.component_count != 3 or catalog.window_view) return null;
     const raster8: ?*Rgb8Raster = if (header.mct != .none and header.bit_depth == 8) rgb8 else null;
     var deltas: [3][]const f64 = undefined;
     for (&deltas, reconstruction.jobs, 0..) |*component_deltas, job, component| {
@@ -18188,15 +18213,15 @@ fn strictBlockDecodeWorker(job: anytype) void {
                 block.cumulative_passes,
                 payload,
                 block.segment_lengths,
-                block.rect.width,
-                block.rect.height,
+                block.codedWidth(),
+                block.codedHeight(),
                 block.code_block_style,
                 if (job.collect_t1_stats) &job.t1_stats else null,
             ) catch |err| {
                 job.result = err;
                 return;
             };
-            scatterStrictDecodedBlockUnchecked(target.plane, target.width, target.height, block.rect, decoded) catch |err| {
+            scatterStrictBlockSamples(target.plane, target.width, target.height, block, decoded) catch |err| {
                 job.result = err;
                 return;
             };
@@ -18213,15 +18238,15 @@ fn strictBlockDecodeWorker(job: anytype) void {
                 block.cumulative_passes,
                 payload,
                 block.segment_lengths,
-                block.rect.width,
-                block.rect.height,
+                block.codedWidth(),
+                block.codedHeight(),
                 block.code_block_style,
                 if (job.collect_t1_stats) &job.t1_stats else null,
             ) catch |err| {
                 job.result = err;
                 return;
             };
-            scatterStrictDecodedBlockUnchecked(target.plane, target.width, target.height, block.rect, decoded) catch |err| {
+            scatterStrictBlockSamples(target.plane, target.width, target.height, block, decoded) catch |err| {
                 job.result = err;
                 return;
             };
@@ -18239,14 +18264,14 @@ fn strictBlockDecodeWorker(job: anytype) void {
                     block.encoded_bitplanes,
                     block.cumulative_passes,
                     payload,
-                    block.rect.width,
-                    block.rect.height,
+                    block.codedWidth(),
+                    block.codedHeight(),
                     block.code_block_style,
                 ) catch |err| {
                     job.result = err;
                     return;
                 };
-                scatterStrictDecodedBlockUnchecked(target.plane, target.width, target.height, block.rect, decoded) catch |err| {
+                scatterStrictBlockSamples(target.plane, target.width, target.height, block, decoded) catch |err| {
                     std.heap.smp_allocator.free(decoded);
                     job.result = err;
                     return;
@@ -18259,15 +18284,15 @@ fn strictBlockDecodeWorker(job: anytype) void {
                     block.encoded_bitplanes,
                     block.cumulative_passes,
                     payload,
-                    block.rect.width,
-                    block.rect.height,
+                    block.codedWidth(),
+                    block.codedHeight(),
                     block.code_block_style,
                     if (job.collect_t1_stats) &job.t1_stats else null,
                 ) catch |err| {
                     job.result = err;
                     return;
                 };
-                scatterStrictDecodedBlockUnchecked(target.plane, target.width, target.height, block.rect, decoded) catch |err| {
+                scatterStrictBlockSamples(target.plane, target.width, target.height, block, decoded) catch |err| {
                     job.result = err;
                     return;
                 };
@@ -18744,12 +18769,12 @@ fn decodeStrictBlockSerial(
             block.cumulative_passes,
             payload,
             block.segment_lengths,
-            block.rect.width,
-            block.rect.height,
+            block.codedWidth(),
+            block.codedHeight(),
             block.code_block_style,
             t1_stats,
         );
-        try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+        try scatterStrictBlockSamples(plane, width, height, block, decoded);
         return;
     }
     if (block.code_block_style.terminate_all) {
@@ -18762,12 +18787,12 @@ fn decodeStrictBlockSerial(
             block.cumulative_passes,
             payload,
             block.segment_lengths,
-            block.rect.width,
-            block.rect.height,
+            block.codedWidth(),
+            block.codedHeight(),
             block.code_block_style,
             t1_stats,
         );
-        try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+        try scatterStrictBlockSamples(plane, width, height, block, decoded);
         return;
     }
 
@@ -18779,12 +18804,12 @@ fn decodeStrictBlockSerial(
                 block.encoded_bitplanes,
                 block.cumulative_passes,
                 payload,
-                block.rect.width,
-                block.rect.height,
+                block.codedWidth(),
+                block.codedHeight(),
                 block.code_block_style,
             );
             errdefer allocator.free(decoded);
-            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+            try scatterStrictBlockSamples(plane, width, height, block, decoded);
             allocator.free(decoded);
         },
         .iso_mq => {
@@ -18793,12 +18818,12 @@ fn decodeStrictBlockSerial(
                 block.encoded_bitplanes,
                 block.cumulative_passes,
                 payload,
-                block.rect.width,
-                block.rect.height,
+                block.codedWidth(),
+                block.codedHeight(),
                 block.code_block_style,
                 t1_stats,
             );
-            try scatterStrictDecodedBlockUnchecked(plane, width, height, block.rect, decoded);
+            try scatterStrictBlockSamples(plane, width, height, block, decoded);
         },
     }
 }
@@ -18817,8 +18842,8 @@ fn decodeStrictHighThroughputBlock(
 ) !void {
     if (block.nominal_bitplanes > ht.Decoder(Coefficient).max_bitplanes) return CodestreamError.UnsupportedPayload;
     var request = ht.Block{
-        .width = block.rect.width,
-        .height = block.rect.height,
+        .width = block.codedWidth(),
+        .height = block.codedHeight(),
         .cleanup = &.{},
         .passes = 0,
         .cleanup_plane = 0,
@@ -18855,11 +18880,38 @@ fn decodeStrictHighThroughputBlock(
     if (end_x > plane_width or end_y > plane_height or plane.len < plane_width * plane_height) {
         return CodestreamError.InvalidCodestream;
     }
+    if (block.clipped()) {
+        return decodeStrictClippedHighThroughputBlock(Coefficient, decoder, request, block, plane, plane_width, plane_height);
+    }
     const origin = block.rect.y * plane_width + block.rect.x;
     decoder.decodeInto(request, plane[origin..], plane_width) catch |err| switch (err) {
         error.InvalidBlock => return CodestreamError.InvalidCodestream,
         error.OutOfMemory => return error.OutOfMemory,
     };
+}
+
+/// The largest code-block (ISO/IEC 15444-1 Table A.18: xcb + ycb <= 12).
+const strict_max_code_block_samples = 4096;
+
+/// `decodeStrictHighThroughputBlock` for a clipped block: decoded whole
+/// beside the plane, which then receives the block's rectangle.
+noinline fn decodeStrictClippedHighThroughputBlock(
+    comptime Coefficient: type,
+    decoder: *ht.Decoder(Coefficient),
+    request: ht.Block,
+    block: StrictPacketBlock,
+    plane: []Coefficient,
+    plane_width: usize,
+    plane_height: usize,
+) !void {
+    var samples: [strict_max_code_block_samples]Coefficient = undefined;
+    const coded = try std.math.mul(usize, request.width, request.height);
+    if (coded > samples.len) return CodestreamError.InvalidCodestream;
+    decoder.decodeInto(request, samples[0..coded], request.width) catch |err| switch (err) {
+        error.InvalidBlock => return CodestreamError.InvalidCodestream,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return scatterStrictBlockSamples(plane, plane_width, plane_height, block, samples[0..coded]);
 }
 
 /// ISO/IEC 15444-1 E.3.3 Maxshift reconstruction. Coefficients whose
@@ -19186,6 +19238,41 @@ const StrictRegionBandWindows = struct {
         return windows;
     }
 
+    /// The smallest span of the tile-component, in its own coordinates,
+    /// whose band at every retained level contains that level's window: of
+    /// `component_lo..component_hi`, the part a `StrictWindowView` keeps on
+    /// one axis. Bands derive from a span by ceiling divisions, which nest,
+    /// so a span that starts at `lo << k` in the retained resolution's
+    /// coordinates starts at or before `lo` in a band `k` levels below.
+    fn viewSpan(
+        self: StrictRegionBandWindows,
+        spans: *const [34]StrictRegionSpan,
+        component_lo: u32,
+        component_hi: u32,
+    ) ?StrictRegionSpan {
+        if (!self.active or self.reduction > 31) return null;
+        const reduced_lo: u64 = reducedGridCoordinate(component_lo, self.reduction);
+        const reduced_hi: u64 = reducedGridCoordinate(component_hi, self.reduction);
+        var lo = reduced_hi;
+        var hi = reduced_lo;
+        var level = self.reduction;
+        while (level <= self.max_level) : (level += 1) {
+            const shift: u6 = @intCast(level - self.reduction);
+            lo = @min(lo, @as(u64, spans[level].lo) << shift);
+            hi = @max(hi, @as(u64, spans[level].hi) << shift);
+        }
+        lo = @max(lo, reduced_lo);
+        hi = @min(hi, reduced_hi);
+        if (hi <= lo) return null;
+        // Strictly inside the reduced span, a coordinate scaled back up lies
+        // strictly inside the component's.
+        const reduction: u6 = @intCast(self.reduction);
+        return .{
+            .lo = if (lo == reduced_lo) component_lo else @intCast(lo << reduction),
+            .hi = if (hi == reduced_hi) component_hi else @intCast(hi << reduction),
+        };
+    }
+
     fn retainsBlock(
         self: StrictRegionBandWindows,
         band: subband.Band,
@@ -19291,6 +19378,294 @@ fn restrictStrictPacketBlockCatalogToRegion(
             }
         }
     }
+}
+
+/// A selected region of one tile as a tile of its own. Its area is the part
+/// of the tile whose bands hold every coefficient the region's synthesis can
+/// reach (`StrictRegionBandWindows.viewSpan`); its header and catalog give
+/// that area as the whole tile, so the decode of the view allocates,
+/// dequantizes, and transforms planes of the view's size. The view's bands are
+/// the tile's bands cut to the area, in the same absolute coordinates, so
+/// every lifting step inside is the tile's own; the two differ only where a
+/// step reaches past the view's edge, which the region's windows exclude.
+/// Blocks keep their band, payload, and segment lengths; one that crosses the
+/// edge of a view band is clipped (`StrictPacketBlock.coded_width`).
+const StrictWindowView = struct {
+    /// `header` with the view's area. Its component tables are the tile
+    /// header's own.
+    header: TemporaryHeader,
+    /// The blocks that meet the view, in the view's band layout. Payloads
+    /// and segment lengths stay the source catalog's, which must outlive it.
+    catalog: StrictPacketBlockCatalog,
+    /// The view's area on the reference grid.
+    rect: tile_grid.Rect,
+
+    fn deinit(self: *StrictWindowView) void {
+        self.catalog.deinit();
+    }
+
+    /// Null when a view does not apply (components that differ in geometry
+    /// or are subsampled, no retained decomposition level) or would not pay
+    /// (it keeps more than half of the tile).
+    fn init(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        reduction: u8,
+        region: tile_grid.Rect,
+    ) !?StrictWindowView {
+        const component_count = 3;
+        if (header.component_count != component_count or catalog.component_count != component_count) return null;
+        if (catalog.components.len != component_count or catalog.payloads.len != component_count or
+            catalog.component_x0.len != component_count or catalog.component_y0.len != component_count or
+            catalog.component_widths.len != component_count or catalog.component_heights.len != component_count or
+            header.component_xrsiz.len < component_count or header.component_yrsiz.len < component_count)
+        {
+            return null;
+        }
+        if (catalog.window_view or reduction >= header.levels or header.packet_plan_count == 0) return null;
+        const full_index: usize = header.packet_plan_count - 1;
+        const x0 = header.reference_x0;
+        const y0 = header.reference_y0;
+        if (header.packet_plan[full_index].x0 != x0 or header.packet_plan[full_index].y0 != y0) return null;
+        for (0..component_count) |component| {
+            if (header.component_xrsiz[component] != 1 or header.component_yrsiz[component] != 1 or
+                catalog.component_x0[component] != x0 or catalog.component_y0[component] != y0 or
+                catalog.component_widths[component] != header.width or
+                catalog.component_heights[component] != header.height)
+            {
+                return null;
+            }
+        }
+        const width = std.math.cast(u32, header.width) orelse return null;
+        const height = std.math.cast(u32, header.height) orelse return null;
+        const x1 = std.math.add(u32, x0, width) catch return null;
+        const y1 = std.math.add(u32, y0, height) catch return null;
+
+        const bands = try subband.makeBandsForRegion(allocator, x0, y0, x1, y1, header.levels);
+        defer allocator.free(bands);
+        const windows = try StrictRegionBandWindows.init(bands, x0, y0, x1, y1, reduction, region, 1, 1);
+        const span_x = windows.viewSpan(&windows.horizontal, x0, x1) orelse return null;
+        const span_y = windows.viewSpan(&windows.vertical, y0, y1) orelse return null;
+        const view_width = span_x.hi - span_x.lo;
+        const view_height = span_y.hi - span_y.lo;
+        const view_area = @as(u64, view_width) * view_height;
+        if (view_area > (@as(u64, width) * height) / 2) return null;
+
+        const view_bands = subband.makeBandsForRegion(allocator, span_x.lo, span_y.lo, span_x.hi, span_y.hi, header.levels) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer allocator.free(view_bands);
+        if (view_bands.len != bands.len) return null;
+
+        var view_catalog = try StrictPacketBlockCatalog.init(allocator, component_count);
+        errdefer view_catalog.deinit();
+        view_catalog.payloads_borrowed = true;
+        view_catalog.window_view = true;
+        for (0..component_count) |component| {
+            view_catalog.payloads[component] = catalog.payloads[component];
+            view_catalog.component_x0[component] = span_x.lo;
+            view_catalog.component_y0[component] = span_y.lo;
+            view_catalog.component_widths[component] = view_width;
+            view_catalog.component_heights[component] = view_height;
+            var kept: usize = 0;
+            for (catalog.components[component]) |block| {
+                if (try placeBlock(bands, view_bands, reduction, block)) |_| {
+                    kept += 1;
+                } else if (block.region_required and block.band_index < bands.len and
+                    strictBandRequiredForReduction(bands[block.band_index], reduction))
+                {
+                    // A block the region needs lies in the view; if one does
+                    // not, the whole tile is decoded instead.
+                    view_catalog.deinit();
+                    return null;
+                }
+            }
+            if (kept == 0) {
+                view_catalog.deinit();
+                return null;
+            }
+            const blocks = try allocator.alloc(StrictPacketBlock, kept);
+            view_catalog.components[component] = blocks;
+            var next: usize = 0;
+            for (catalog.components[component]) |block| {
+                const placed = (try placeBlock(bands, view_bands, reduction, block)) orelse continue;
+                blocks[next] = placed;
+                next += 1;
+            }
+            std.debug.assert(next == kept);
+        }
+
+        var view_header = header;
+        view_header.width = view_width;
+        view_header.height = view_height;
+        view_header.reference_x0 = span_x.lo;
+        view_header.reference_y0 = span_y.lo;
+        const full = &view_header.packet_plan[full_index];
+        full.x0 = span_x.lo;
+        full.y0 = span_y.lo;
+        full.width = view_width;
+        full.height = view_height;
+        return .{
+            .header = view_header,
+            .catalog = view_catalog,
+            .rect = .{ .x0 = span_x.lo, .y0 = span_y.lo, .x1 = span_x.hi, .y1 = span_y.hi },
+        };
+    }
+
+    /// `block` of the tile as a block of the view: null when its resolution
+    /// is discarded or it lies outside its view band.
+    fn placeBlock(
+        bands: []const subband.Band,
+        view_bands: []const subband.Band,
+        reduction: u8,
+        block: StrictPacketBlock,
+    ) !?StrictPacketBlock {
+        if (block.band_index >= bands.len or block.clipped()) return CodestreamError.InvalidCodestream;
+        const band = bands[block.band_index];
+        if (!strictBandRequiredForReduction(band, reduction)) return null;
+        const view_band = view_bands[block.band_index];
+        if (block.rect.x < band.rect.x or block.rect.y < band.rect.y) return CodestreamError.InvalidCodestream;
+        // The block and the view band in the band's absolute coordinates.
+        const block_x0 = @as(u64, band.origin_x) + (block.rect.x - band.rect.x);
+        const block_y0 = @as(u64, band.origin_y) + (block.rect.y - band.rect.y);
+        const block_x1 = block_x0 + block.rect.width;
+        const block_y1 = block_y0 + block.rect.height;
+        const view_x0: u64 = view_band.origin_x;
+        const view_y0: u64 = view_band.origin_y;
+        const left = @max(block_x0, view_x0);
+        const top = @max(block_y0, view_y0);
+        const right = @min(block_x1, view_x0 + view_band.rect.width);
+        const bottom = @min(block_y1, view_y0 + view_band.rect.height);
+        if (right <= left or bottom <= top) return null;
+
+        var placed = block;
+        placed.rect = .{
+            .x = view_band.rect.x + @as(usize, @intCast(left - view_x0)),
+            .y = view_band.rect.y + @as(usize, @intCast(top - view_y0)),
+            .width = @intCast(right - left),
+            .height = @intCast(bottom - top),
+        };
+        if (placed.rect.width != block.rect.width or placed.rect.height != block.rect.height) {
+            placed.coded_width = std.math.cast(u16, block.rect.width) orelse return CodestreamError.InvalidCodestream;
+            placed.coded_height = std.math.cast(u16, block.rect.height) orelse return CodestreamError.InvalidCodestream;
+            placed.clip_x = @intCast(left - block_x0);
+            placed.clip_y = @intCast(top - block_y0);
+        }
+        return placed;
+    }
+};
+
+/// What a decode of the whole tile checks of its block catalog before and
+/// while it fills the planes (`fillStrictComponentsCoefficientsFromBlockCatalog`):
+/// that the retained blocks cover the retained resolution exactly, and every
+/// block's own fields, decoded or not. A window view decodes only the blocks
+/// that meet it, so the tile's catalog is checked here first, and a malformed
+/// tile fails the same way with a view as without.
+fn validateStrictBlockCatalogForWindowView(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+) !void {
+    const component_count: usize = catalog.component_count;
+    const planes = try allocator.alloc(StrictCoveragePlane, component_count);
+    defer allocator.free(planes);
+    var prepared: usize = 0;
+    defer for (planes[0..prepared]) |plane| allocator.free(plane.bands);
+    for (planes, 0..) |*plane, component| {
+        const width_u32 = std.math.cast(u32, header.width) orelse return CodestreamError.InvalidCodestream;
+        const height_u32 = std.math.cast(u32, header.height) orelse return CodestreamError.InvalidCodestream;
+        const component_x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch
+            return CodestreamError.InvalidCodestream;
+        const component_y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch
+            return CodestreamError.InvalidCodestream;
+        plane.* = .{
+            .width = header.width,
+            .height = header.height,
+            .required_width = try reducedGridLength(catalog.component_x0[component], header.width, options.resolution_reduction),
+            .required_height = try reducedGridLength(catalog.component_y0[component], header.height, options.resolution_reduction),
+            .blocks = catalog.components[component],
+            .bands = try subband.makeBandsForRegion(
+                allocator,
+                catalog.component_x0[component],
+                catalog.component_y0[component],
+                component_x1,
+                component_y1,
+                header.levels,
+            ),
+            .reduction = options.resolution_reduction,
+        };
+        prepared += 1;
+    }
+    if (options.threads >= 2) {
+        const coverage = try allocator.alloc(anyerror!void, component_count);
+        defer allocator.free(coverage);
+        try validateStrictCoverageInBands(allocator, planes, coverage, options.threads);
+        for (coverage) |result| try result;
+    } else {
+        for (planes) |plane| {
+            try validateStrictBlockCatalogCoverageBits(
+                std.heap.smp_allocator,
+                plane.width,
+                plane.height,
+                plane.required_width,
+                plane.required_height,
+                plane.blocks,
+                plane.bands,
+                plane.reduction,
+            );
+        }
+    }
+    for (planes) |plane| {
+        for (plane.blocks) |block| {
+            if (block.rect.width == 0 or block.rect.height == 0) return CodestreamError.InvalidCodestream;
+            if (block.band_index >= plane.bands.len) return CodestreamError.InvalidCodestream;
+            if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) continue;
+            if (!block.metadata_ready or block.encoded_bitplanes > block.nominal_bitplanes or
+                block.payload_length != block.cumulative_bytes)
+            {
+                return CodestreamError.InvalidCodestream;
+            }
+        }
+    }
+}
+
+/// A decoded raster and the area of the reference grid it covers.
+const StrictRegionImage = struct {
+    image: image.RgbImage,
+    rect: tile_grid.Rect,
+};
+
+/// Decodes the tile of `header` and `catalog` where `requested` needs it: a
+/// window view of the region when one applies (`StrictWindowView`), else the
+/// whole tile. `catalog` already has the region's blocks marked
+/// (`restrictStrictPacketBlockCatalogToRegion`). The raster holds the
+/// region's samples as the whole tile's decode does.
+fn decodeStrictRpclImageRegionFromBlockCatalog(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    timings: ?*DecodeTimings,
+    requested: tile_grid.Rect,
+) !StrictRegionImage {
+    if (!headerHasMixedComponentTransforms(header)) {
+        if (try StrictWindowView.init(allocator, header, catalog, options.resolution_reduction, requested)) |found| {
+            var view = found;
+            defer view.deinit();
+            try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
+            return .{
+                .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, view.header, view.catalog, options, timings, null),
+                .rect = view.rect,
+            };
+        }
+    }
+    return .{
+        .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null),
+        .rect = try strictImageReferenceRect(header),
+    };
 }
 
 fn strictDecodeBlockThreadCount(options: DecodeOptions, block_count: usize) usize {
@@ -19773,6 +20148,37 @@ fn zeroStrictBlockRect(plane: anytype, plane_width: usize, plane_height: usize, 
     for (rect.y..end_y) |y| {
         const row_start = try std.math.add(usize, try std.math.mul(usize, y, plane_width), rect.x);
         @memset(plane[row_start..][0..rect.width], 0);
+    }
+}
+
+/// `decoded`, a code-block's samples row by row, into the block's rectangle
+/// of `plane`: all of them, or of a clipped block
+/// (`StrictPacketBlock.coded_width`) the part its rectangle stands for.
+fn scatterStrictBlockSamples(
+    plane: anytype,
+    plane_width: usize,
+    plane_height: usize,
+    block: StrictPacketBlock,
+    decoded: []const std.meta.Elem(@TypeOf(plane)),
+) !void {
+    if (!block.clipped()) return scatterStrictDecodedBlockUnchecked(plane, plane_width, plane_height, block.rect, decoded);
+    const rect = block.rect;
+    const coded_width = block.codedWidth();
+    const coded_height = block.codedHeight();
+    if (decoded.len != coded_width * coded_height) return CodestreamError.InvalidCodestream;
+    if (block.clip_x + rect.width > coded_width or block.clip_y + rect.height > coded_height) {
+        return CodestreamError.InvalidCodestream;
+    }
+    const end_x = try std.math.add(usize, rect.x, rect.width);
+    const end_y = try std.math.add(usize, rect.y, rect.height);
+    if (end_x > plane_width or end_y > plane_height or
+        plane.len < try std.math.mul(usize, plane_width, plane_height))
+    {
+        return CodestreamError.InvalidCodestream;
+    }
+    for (0..rect.height) |row| {
+        const source = decoded[(block.clip_y + row) * coded_width + block.clip_x ..][0..rect.width];
+        @memcpy(plane[(rect.y + row) * plane_width + rect.x ..][0..rect.width], source);
     }
 }
 

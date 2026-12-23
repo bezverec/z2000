@@ -15745,6 +15745,109 @@ test "a failed block keeps the block pool from transforming its plane" {
     }
 }
 
+test "a window of a single-tile RGB decode works in planes of the window's size" {
+    const allocator = std.testing.allocator;
+    // A window of a single tile used to decode into the coefficient planes of
+    // the whole tile, and to dequantize, transform, and colour-convert all of
+    // them, for a raster cropped afterwards. The region's part of the tile is
+    // now decoded as a tile of its own (`StrictWindowView`): every window
+    // below must equal the crop of the whole decode, sample for sample, and
+    // a small one must do so without a plane of the tile's size.
+    const width = 640;
+    const height = 480;
+    const samples = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(samples);
+    var prng = std.Random.DefaultPrng.init(0x77696e646f77);
+    const random = prng.random();
+    for (samples, 0..) |*sample, index| {
+        const pixel = index / 3;
+        const x = pixel % width;
+        const y = pixel / width;
+        // Gradients, edges, and noise: every band carries coefficients.
+        const edge: usize = if ((x / 37 + y / 23) % 2 == 0) 60 else 0;
+        sample.* = @intCast((x / 3 + y / 2 + (index % 3) * 17 + edge + random.uintLessThan(usize, 24)) & 0xff);
+    }
+    const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
+    const full_plane_bytes = width * height * @sizeOf(i32);
+
+    const cases = [_]codestream.LosslessOptions{
+        .{ .levels = 2 },
+        .{ .levels = 2, .mct = .none, .block_width = 16, .block_height = 16 },
+        .{ .levels = 3, .block_width = 32, .block_height = 8, .bypass = true, .terminate_all = true },
+        .{ .levels = 2, .high_throughput = true, .block_width = 32, .block_height = 32 },
+        .{ .levels = 2, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded },
+        .{ .levels = 3, .transform = .irreversible_9_7, .mct = .none, .quantization = .scalar_derived, .block_width = 16, .block_height = 64 },
+        .{ .levels = 2, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded, .high_throughput = true },
+        .{ .levels = 5, .block_width = 16, .block_height = 16 },
+    };
+    for (cases) |options| {
+        const stream = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(stream);
+        for ([_]u8{ 0, 1, 2 }) |reduction| {
+            var whole = try codestream.decodeLosslessTemporaryWithOptions(
+                allocator,
+                stream,
+                .{ .threads = 3, .resolution_reduction = reduction },
+            );
+            defer whole.deinit();
+            const shift: u6 = @intCast(reduction);
+            const step = @as(usize, 1) << shift;
+            for (0..14) |index| {
+                // The first window is small and inside; the others have any
+                // size up to a third of the image and often touch an edge.
+                var region = codestream.DecodeRegion{ .x0 = 300, .y0 = 220, .width = 40, .height = 36 };
+                if (index != 0) {
+                    region.width = 1 + random.uintLessThan(u32, width / 3);
+                    region.height = 1 + random.uintLessThan(u32, height / 3);
+                    region.x0 = random.uintLessThan(u32, width - region.width + 1);
+                    region.y0 = random.uintLessThan(u32, height - region.height + 1);
+                    switch (random.uintLessThan(u8, 6)) {
+                        0 => region.x0 = 0,
+                        1 => region.y0 = 0,
+                        2 => region.x0 = width - region.width,
+                        3 => region.y0 = height - region.height,
+                        else => {},
+                    }
+                }
+                const x0 = (region.x0 + step - 1) >> shift;
+                const y0 = (region.y0 + step - 1) >> shift;
+                const x1 = (region.x0 + region.width + step - 1) >> shift;
+                const y1 = (region.y0 + region.height + step - 1) >> shift;
+                const threads: u8 = if (index == 0) 1 else ([_]u8{ 1, 2, 5 })[index % 3];
+                // The tracker's counters are not safe for the decoder's
+                // worker threads: it measures the one-thread window only.
+                var tracker = PeakAllocator{ .parent = allocator };
+                var window = codestream.decodeLosslessTemporaryWithOptions(
+                    if (threads == 1) tracker.allocator() else allocator,
+                    stream,
+                    .{ .threads = threads, .resolution_reduction = reduction, .reference_region = region },
+                ) catch |err| {
+                    // A window that the reduction leaves without a sample.
+                    try std.testing.expect(x1 == x0 or y1 == y0);
+                    try std.testing.expectEqual(error.InvalidCodestream, err);
+                    continue;
+                };
+                defer window.deinit();
+                try std.testing.expectEqual(x1 - x0, window.width);
+                try std.testing.expectEqual(y1 - y0, window.height);
+                for (0..window.height) |row| {
+                    try std.testing.expectEqualSlices(
+                        u16,
+                        whole.samples[((y0 + row) * whole.width + x0) * 3 ..][0 .. window.width * 3],
+                        window.samples[row * window.width * 3 ..][0 .. window.width * 3],
+                    );
+                }
+                // The tile's three integer planes alone are three times
+                // `full_plane_bytes`; most of what a view still allocates
+                // here is the tile's block catalog.
+                if (index == 0 and reduction == 0 and options.levels == 2 and options.block_width >= 32) {
+                    try std.testing.expect(tracker.peak < full_plane_bytes * 3 / 2);
+                }
+            }
+        }
+    }
+}
+
 test "reduced RGB decode keeps coefficient planes of the reduced size" {
     const allocator = std.testing.allocator;
     // A reduced decode used to allocate, clear, and fault in the coefficient

@@ -5,6 +5,44 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Window Of A Single Tile Decodes As A Tile Of Its Own (0.3.0 line)
+
+- A `reference_region` inside a single-tile RGB image decoded only the
+  code-blocks its synthesis can reach, but into coefficient planes of the
+  whole tile, which were then cleared, dequantized, transformed, and
+  colour-converted whole for a raster cropped afterwards: a 512-square
+  window of a 3539x5120 image at full resolution spent two thirds of its
+  time on 217 MB of planes. The region's part of the tile is now decoded
+  as a tile of its own (`StrictWindowView`): the smallest area whose band
+  at every level contains what the region reaches there, with the same
+  levels, quantization, and reduction. Its bands are the tile's bands cut
+  to the area in the same absolute coordinates, so each lifting step
+  inside is the tile's own, and a step differs only where it reaches past
+  the area's edge, which the region's block windows already exclude. A
+  code-block that crosses the edge of a view band is decoded whole beside
+  the plane and its part copied in. The tile's block catalog is still
+  checked whole first (coverage of the retained resolution, every block's
+  fields), so a malformed tile fails as before. A view is not used when it
+  would keep more than half of the tile, for subsampled or differing
+  components, and for the planar and native decoders; windows of tiled
+  images still decode each selected tile whole. Output unchanged: 2,465
+  windows of 27 single-tile Kakadu 8.4.1 and Grok 22.1.1 streams (5/3 and
+  9/7, HT, BYPASS, RESTART, RESET, CAUSAL, SEGMARK, one to seven levels,
+  4x64 to 64x64 blocks, precincts, layers, image origins, ROI, 12 and 16
+  bits, no MCT) and of the two 3539x5120 files, at reductions 0 to 6 on 1,
+  2, 4, and 20 threads, 725 of them in ReleaseSafe, are identical to
+  the previous build's, as are the 6,675 cases of the general sweep, and
+  4,050 mutants of the 27 streams decode or fail identically for small
+  windows in ReleaseSafe.
+  512-square window of the 3539x5120 scan, in process, median, one thread
+  and four: 9/7 at full resolution 323 -> 78 ms and 118 -> 28 ms (Grok
+  22.1.1: 47 and 17 ms), 5/3 at full resolution 341 -> 159 ms and
+  118 -> 47 ms (Grok: 102 and 34 ms), 9/7 at reduction 2 50 -> 40 ms and
+  26 -> 16 ms (Grok: 33 and 12 ms), 5/3 at reduction 2 63 -> 52 ms and
+  25 -> 18 ms (Grok: 46 and 12 ms). Peak working set of the 9/7 window at
+  full resolution 327 -> 34 MiB; four such windows at once 271 -> 45 ms.
+  Whole-image decodes and windows too large for a view are unchanged.
+
 ### Block Packet Headers Read Into Reused Slots (0.3.0 line)
 
 - A packet header's result for one code-block (`t2.DecodedPacketBlock`)
