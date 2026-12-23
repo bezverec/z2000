@@ -3446,7 +3446,7 @@ fn removeUnearnedMidpointOffsets(job: *IrreversibleInversePlaneJob, blocks: []co
         if (rule == .all) continue;
         if (block.band_index >= job.bands.len) return CodestreamError.InvalidCodestream;
         const band = job.bands[block.band_index];
-        if (!strictBandRequiredForReduction(band, job.reduction)) continue;
+        if (!strictBandRequiredForReduction(band, job.reduction + job.discarded_levels)) continue;
         const half_step: f32 = @floatCast(job.deltas[block.band_index] * 0.5);
         const end_x = try std.math.add(usize, block.rect.x, block.rect.width);
         const end_y = try std.math.add(usize, block.rect.y, block.rect.height);
@@ -13120,7 +13120,13 @@ fn decodeStrictRpclImageFromBlockCatalog(
     return decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, null, null);
 }
 
-fn inverseAndCompactStrictCommonPlanes53(
+/// The inverse 5/3 of a reduced decode's compact planes
+/// (`reconstructStrictComponentCoefficientPlanesFinishing`): the retained
+/// resolution is a tile-component of its own with `reduction` fewer levels,
+/// whose origin and every coarser level's are the tile-component's
+/// (ceiling divisions nest), so each level's lifting is the one a reduced
+/// transform of the whole plane runs.
+fn inverseStrictCommonCompactPlanes53(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     catalog: StrictPacketBlockCatalog,
@@ -13135,45 +13141,32 @@ fn inverseAndCompactStrictCommonPlanes53(
     }
     const decoded_width = try reducedGridLength(header.reference_x0, header.width, reduction);
     const decoded_height = try reducedGridLength(header.reference_y0, header.height, reduction);
-    var max_component_dimension: usize = 0;
-    for (0..header.component_count) |component| {
-        max_component_dimension = @max(max_component_dimension, catalog.component_widths[component]);
-        max_component_dimension = @max(max_component_dimension, catalog.component_heights[component]);
-    }
-    var workspace = try wavelet_int.Workspace.init(allocator, max_component_dimension);
+    if (planes.width != decoded_width or planes.height != decoded_height) return CodestreamError.InvalidCodestream;
+    var workspace = try wavelet_int.Workspace.init(allocator, @max(decoded_width, decoded_height));
     defer workspace.deinit();
 
     for (0..header.component_count) |component| {
-        const source_width = catalog.component_widths[component];
-        const source_height = catalog.component_heights[component];
+        if (try reducedGridLength(catalog.component_x0[component], catalog.component_widths[component], reduction) != decoded_width or
+            try reducedGridLength(catalog.component_y0[component], catalog.component_heights[component], reduction) != decoded_height)
+        {
+            return CodestreamError.InvalidCodestream;
+        }
         const reduced = try wavelet_int.inverse53ReducedWithWorkspaceOrigin(
             &workspace,
             planes.planes[component],
-            source_width,
-            source_height,
-            header.levels,
-            reduction,
-            catalog.component_x0[component],
-            catalog.component_y0[component],
+            decoded_width,
+            decoded_height,
+            header.levels - reduction,
+            0,
+            reducedGridCoordinate(catalog.component_x0[component], reduction),
+            reducedGridCoordinate(catalog.component_y0[component], reduction),
         );
         if (reduced.width != decoded_width or reduced.height != decoded_height) {
             return CodestreamError.InvalidCodestream;
         }
-        const compact = try compactTopLeftCoefficientPlane(
-            planes.allocator,
-            planes.planes[component],
-            source_width,
-            source_height,
-            reduced.width,
-            reduced.height,
-        );
-        planes.allocator.free(planes.planes[component]);
-        planes.planes[component] = compact;
-        planes.component_widths[component] = reduced.width;
-        planes.component_heights[component] = reduced.height;
+        planes.component_widths[component] = decoded_width;
+        planes.component_heights[component] = decoded_height;
     }
-    planes.width = decoded_width;
-    planes.height = decoded_height;
 }
 
 fn decodeStrictRpclImageFromBlockCatalogMeasured(
@@ -13321,7 +13314,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             options,
         );
     } else {
-        try inverseAndCompactStrictCommonPlanes53(
+        try inverseStrictCommonCompactPlanes53(
             allocator,
             header,
             catalog,
@@ -16890,6 +16883,11 @@ const IrreversibleInversePlaneJob = struct {
     bands: []const subband.Band,
     deltas: []const f64,
     reduction: u8,
+    /// Finest levels a compact plane leaves out altogether: `width`,
+    /// `height`, `levels`, and the origin are then the retained
+    /// resolution's, while `bands` and the block rectangles stay the whole
+    /// tile-component's (the retained ones lie in the plane).
+    discarded_levels: u8 = 0,
     /// The component's code blocks, when known, let dequantization apply the
     /// ISO midpoint offset only to coefficients whose last decoded bitplane is
     /// zero (see `strictIrreversibleMidpointRule`). Without them every
@@ -16915,7 +16913,7 @@ fn irreversibleDequantizePlane(job: *IrreversibleInversePlaneJob) !void {
     if (job.in_place) return dequantizeBlocksInPlace(job, 0, (job.blocks orelse return CodestreamError.InvalidCodestream).len);
     @memset(job.plane, 0);
     for (job.bands, job.deltas) |band, delta| {
-        if (!strictBandRequiredForReduction(band, job.reduction)) continue;
+        if (!strictBandRequiredForReduction(band, job.reduction + job.discarded_levels)) continue;
         dequantizeBandRegion(job.quantized, job.plane, job.width, band.rect, delta);
     }
     if (job.blocks) |blocks| {
@@ -16938,7 +16936,7 @@ const DequantizeRowsJob = struct {
         const job = self.job;
         @memset(job.plane[self.first_row * job.width .. self.end_row * job.width], 0);
         for (job.bands, job.deltas) |band, delta| {
-            if (!strictBandRequiredForReduction(band, job.reduction)) continue;
+            if (!strictBandRequiredForReduction(band, job.reduction + job.discarded_levels)) continue;
             const top = @max(band.rect.y, self.first_row);
             const bottom = @min(band.rect.y + band.rect.height, self.end_row);
             if (top >= bottom) continue;
@@ -17192,15 +17190,17 @@ fn decodeIrreversibleImageFromQuantizedPlanesMeasured(
     rgb8: ?*Rgb8Raster,
 ) !image.RgbImage {
     if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
-    const pixels = try std.math.mul(usize, header.width, header.height);
     if (quantized.planes.len != 3) return CodestreamError.InvalidCodestream;
-    for (quantized.planes) |plane_slice| {
-        if (plane_slice.len != pixels) return CodestreamError.InvalidCodestream;
-    }
 
+    // With a reduction the quantized planes are compact
+    // (`reconstructStrictComponentCoefficientPlanesFinishing`), and so are
+    // the jobs' planes.
     var reconstruction = try IrreversibleReconstruction.init(allocator, header, resolution_reduction, catalog);
     defer reconstruction.deinit();
-    for (&reconstruction.jobs, quantized.planes) |*job, plane| job.quantized = plane;
+    for (&reconstruction.jobs, quantized.planes) |*job, plane| {
+        if (plane.len != try std.math.mul(usize, job.width, job.height)) return CodestreamError.InvalidCodestream;
+        job.quantized = plane;
+    }
 
     const wavelet_start = monotonicNs();
     // Dequantization and the inverse 9/7 DWT are independent per component,
@@ -17259,8 +17259,18 @@ const IrreversibleReconstruction = struct {
         );
         errdefer allocator.free(bands);
 
+        // A reduced reconstruction is compact: its planes hold the retained
+        // resolution alone, a tile-component of its own with
+        // `resolution_reduction` fewer levels (ceiling divisions nest, so
+        // its origin and every coarser level's are the tile-component's).
+        // The bands, and with them the block rectangles, stay the whole
+        // tile-component's: the retained ones lie in the planes' corner.
+        if (resolution_reduction != 0 and !own_planes) return CodestreamError.InvalidCodestream;
+        if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
+        const plane_width = try reducedGridLength(full_resolution.x0, header.width, resolution_reduction);
+        const plane_height = try reducedGridLength(full_resolution.y0, header.height, resolution_reduction);
         var reconstructed = if (own_planes)
-            try color.IctPlanes.init(allocator, header.width, header.height, header.bit_depth, 3)
+            try color.IctPlanes.init(allocator, plane_width, plane_height, header.bit_depth, 3)
         else
             color.IctPlanes{
                 .allocator = allocator,
@@ -17314,14 +17324,15 @@ const IrreversibleReconstruction = struct {
             job.* = .{
                 .quantized = &.{},
                 .plane = reconstructed.planes[component],
-                .width = header.width,
-                .height = header.height,
-                .levels = header.levels,
-                .x0 = full_resolution.x0,
-                .y0 = full_resolution.y0,
+                .width = plane_width,
+                .height = plane_height,
+                .levels = header.levels - resolution_reduction,
+                .x0 = reducedGridCoordinate(full_resolution.x0, resolution_reduction),
+                .y0 = reducedGridCoordinate(full_resolution.y0, resolution_reduction),
                 .bands = bands,
                 .deltas = deltas[component * bands.len ..][0..bands.len],
-                .reduction = resolution_reduction,
+                .reduction = 0,
+                .discarded_levels = resolution_reduction,
                 .blocks = irreversibleMidpointBlocks(header, catalog, component),
             };
         }
@@ -17389,20 +17400,14 @@ const IrreversibleReconstruction = struct {
                 color.inverseIctThreaded(allocator, self.reconstructed, thread_count);
         }
 
-        var compact = try color.IctPlanes.init(allocator, decoded_width, decoded_height, header.bit_depth, 3);
-        defer compact.deinit();
-        for (0..3) |component| {
-            for (0..decoded_height) |row| {
-                @memcpy(
-                    compact.planes[component][row * decoded_width ..][0..decoded_width],
-                    self.reconstructed.planes[component][row * header.width ..][0..decoded_width],
-                );
-            }
+        // The reduced planes are compact already (`initPlanes`).
+        if (self.reconstructed.width != decoded_width or self.reconstructed.height != decoded_height) {
+            return CodestreamError.InvalidCodestream;
         }
         return if (header.mct == .none)
-            color.inverseNoTransformFloatThreaded(allocator, compact, thread_count)
+            color.inverseNoTransformFloatThreaded(allocator, self.reconstructed, thread_count)
         else
-            color.inverseIctThreaded(allocator, compact, thread_count);
+            color.inverseIctThreaded(allocator, self.reconstructed, thread_count);
     }
 };
 
@@ -18186,7 +18191,24 @@ fn reconstructStrictComponentCoefficientPlanesFinishing(
         for (plane_slices[0..allocated]) |plane_slice| plane_allocator.free(plane_slice);
         plane_allocator.free(plane_slices);
     }
-    const pixels = try std.math.mul(usize, header.width, header.height);
+    // A reduced decode keeps only the retained resolutions, which fill the
+    // top left corner of the Mallat layout: its planes have that corner's
+    // size and row stride (`prepareStrictComponentFill`), not the tile's.
+    var plane_width = header.width;
+    var plane_height = header.height;
+    if (options.resolution_reduction != 0) {
+        if (catalog.component_count < 3) return CodestreamError.InvalidCodestream;
+        plane_width = try reducedGridLength(catalog.component_x0[0], header.width, options.resolution_reduction);
+        plane_height = try reducedGridLength(catalog.component_y0[0], header.height, options.resolution_reduction);
+        for (1..3) |component| {
+            if (catalog.component_x0[component] != catalog.component_x0[0] or
+                catalog.component_y0[component] != catalog.component_y0[0])
+            {
+                return CodestreamError.InvalidCodestream;
+            }
+        }
+    }
+    const pixels = try std.math.mul(usize, plane_width, plane_height);
     while (allocated < 3) : (allocated += 1) {
         plane_slices[allocated] = try plane_allocator.alloc(i32, pixels);
     }
@@ -18234,8 +18256,8 @@ fn reconstructStrictComponentCoefficientPlanesFinishing(
 
     return .{
         .allocator = plane_allocator,
-        .width = header.width,
-        .height = header.height,
+        .width = plane_width,
+        .height = plane_height,
         .bit_depth = header.bit_depth,
         .planes = plane_slices,
     };
@@ -18410,7 +18432,15 @@ fn prepareStrictComponentFill(
     const plane = fill.plane;
     if (component >= catalog.component_count) return CodestreamError.InvalidCodestream;
     const pixels = try std.math.mul(usize, width, height);
-    if (plane.len != pixels) return CodestreamError.InvalidCodestream;
+    const required_width = try reducedGridLength(catalog.component_x0[component], width, options.resolution_reduction);
+    const required_height = try reducedGridLength(catalog.component_y0[component], height, options.resolution_reduction);
+    // A reduced decode may pass a compact plane: the retained resolutions'
+    // top left corner of the Mallat layout alone, with that corner's row
+    // stride. Its blocks keep their rectangles; the bands and the coverage
+    // check stay those of the whole tile-component.
+    const compact = options.resolution_reduction != 0 and
+        plane.len == try std.math.mul(usize, required_width, required_height);
+    if (plane.len != pixels and !compact) return CodestreamError.InvalidCodestream;
 
     const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
     const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
@@ -18427,14 +18457,14 @@ fn prepareStrictComponentFill(
         levels,
     );
     errdefer allocator.free(bands);
-    const required_width = try reducedGridLength(catalog.component_x0[component], width, options.resolution_reduction);
-    const required_height = try reducedGridLength(catalog.component_y0[component], height, options.resolution_reduction);
 
     const blocks = catalog.components[component];
     return .{
+        .geometry_width = width,
+        .geometry_height = height,
         .target = .{
-            .width = width,
-            .height = height,
+            .width = if (compact) required_width else width,
+            .height = if (compact) required_height else height,
             .component = component,
             .roi_shift = fill.roi_shift,
             .blocks = blocks,
@@ -18455,7 +18485,13 @@ fn prepareStrictComponentFill(
 /// decode never writes.
 fn StrictFillCheckJob(comptime Coefficient: type) type {
     return struct {
+        /// The plane and its row stride: the tile-component's, or of a
+        /// reduced decode's compact plane the retained corner's.
         target: StrictBlockDecodeTargetFor(Coefficient),
+        /// The tile-component's size, which the block rectangles and the
+        /// coverage check refer to.
+        geometry_width: usize,
+        geometry_height: usize,
         required_width: usize,
         required_height: usize,
         reduction: u8,
@@ -18470,8 +18506,8 @@ fn StrictFillCheckJob(comptime Coefficient: type) type {
 
         fn coveragePlane(self: *const @This()) StrictCoveragePlane {
             return .{
-                .width = self.target.width,
-                .height = self.target.height,
+                .width = self.geometry_width,
+                .height = self.geometry_height,
                 .required_width = self.required_width,
                 .required_height = self.required_height,
                 .blocks = self.target.blocks,
@@ -18486,8 +18522,8 @@ fn StrictFillCheckJob(comptime Coefficient: type) type {
             if (partial_plane) @memset(target.plane, 0);
             if (!self.coverage_checked) try validateStrictBlockCatalogCoverageBits(
                 std.heap.smp_allocator,
-                target.width,
-                target.height,
+                self.geometry_width,
+                self.geometry_height,
                 self.required_width,
                 self.required_height,
                 target.blocks,

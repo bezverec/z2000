@@ -5,6 +5,38 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Reduced RGB Decodes Keep Planes Of The Reduced Size (0.3.0 line)
+
+- A resolution-reduced decode of interleaved RGB (`resolution_reduction`
+  on `decodeLosslessTemporary*`, single-tile and per tile) allocated,
+  cleared, and faulted in the integer coefficient planes of the whole
+  tile, for 9/7 a second set of float planes as well, decoded the retained
+  blocks into their corner, and compacted that corner after the inverse
+  transform. Memory and a large part of the time followed the full image,
+  not the requested resolution: the report against rc.7 measured about
+  785 MiB for four concurrent previews and 49 ms for a 512-square window
+  reduced to 128. The planes now have the retained resolution's size and
+  row stride from the start (`prepareStrictComponentFill` accepts such a
+  compact plane; block rectangles, bands, and the coverage check stay the
+  tile-component's), and the inverse 5/3 or 9/7 runs on them as on a
+  tile-component of its own with fewer levels, whose level origins are
+  the same because ceiling divisions nest. Output unchanged (1,981
+  decodes of five 3539x5120 Grok 22.1.1 and Kakadu 8.4.1 files, 5/3 and
+  9/7, one tile and 1024- and 4096-sample tiles, and of the committed and
+  T.803/WG1 streams, whole and windowed, at every reduction on 1, 3, 4,
+  and 20 threads, identical to the previous build, as are the errors of
+  4,670 rejected combinations). One 3539x5120 single-tile 9/7 file, in
+  process, median: a 512-square window at reduction 2 on one thread
+  159 -> 57 ms and on four 66 -> 29 ms, peak working set 450 -> 46 MiB;
+  four concurrent whole-image decodes at reduction 3 on four threads each
+  131 -> 37 ms and 1,275 -> 55 MiB, at reduction 1 315 -> 211 ms and
+  1,769 -> 489 MiB. Grok 22.1.1 decodes the same window in 33 ms on one
+  thread and 12 ms on four: what is left is Tier-1 of the 147 blocks in
+  the window's synthesis margin, the packet headers of the whole
+  codestream, and the transform and colour passes over the whole reduced
+  image instead of the window. Planar and native reduced decodes still
+  use whole-tile planes.
+
 ### Faster HT SigProp And MagRef Decoding (0.3.0 line)
 
 - The HT refinement passes decoded sample by sample on one byte of flags

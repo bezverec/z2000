@@ -1207,8 +1207,27 @@ four threads against Grok's 23 ms on one, and four such windows at once
 74 ms against 28 ms, which points at fixed per-decode cost (whole
 codestream parse, block catalog, coverage checks) rather than Tier-1.
 Peak memory: four concurrent near-full previews peak at about 785 MiB of
-process RSS against Grok's 303 MiB and OpenJPEG's 512 MiB. Both need a
-profile of the per-request path before any change.
+process RSS against Grok's 303 MiB and OpenJPEG's 512 MiB.
+
+The profile of 2026-12-23 (in-process harness, a 3539x5120 scan as Grok
+22.1.1 and Kakadu 8.4.1 files, a 512-square window at reduction 2) found
+three fixed costs. (1) Reduced RGB decodes worked in coefficient planes of
+the whole tile: over half the time of a single-tile window was clearing
+and faulting in 217 MB, and the memory followed. Fixed the same day: the
+planes have the reduced size (`changelog.md`). (2) On tiled files the
+packet catalog dominates (15 to 23 ms of 20 to 28 ms on four threads):
+every unselected tile's packets are copied and all its packet headers
+audited, one tile after another. (3) Inside a decoded tile the inverse
+transform, dequantization, and colour transform still run over the whole
+reduced tile, and the synthesis margin keeps 147 blocks for a 128-square
+output. After (1) z2000 takes 57 ms on one thread and 29 ms on four for
+the single-tile 9/7 window against Grok 22.1.1's 33 and 12 ms, and 20 to
+28 ms on four threads for the tiled files against Grok's 4 to 6 ms. Next,
+in this order: audit unselected tiles without copying their packets and
+on all threads; window-sized planes and synthesis inside a tile; then the
+planar and native reduced decodes, which still use whole-tile planes.
+Whether a caller may skip the audit of unselected tiles altogether is a
+policy decision (today every decode validates the whole codestream).
 
 ## Gate For Every Slice
 

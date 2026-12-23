@@ -15632,6 +15632,86 @@ test "threaded reduced decode checks coverage only where rows are required" {
     }
 }
 
+test "reduced RGB decode keeps coefficient planes of the reduced size" {
+    const allocator = std.testing.allocator;
+    // A reduced decode used to allocate, clear, and fault in the coefficient
+    // planes of the whole tile (and for 9/7 a second set of float planes) and
+    // compact the retained corner afterwards, so a small preview of a large
+    // single-tile image cost the full image's memory. The planes now have the
+    // retained resolution's size and row stride.
+    const width = 512;
+    const height = 384;
+    const samples = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(samples);
+    for (samples, 0..) |*sample, index| {
+        const pixel = index / 3;
+        const x = pixel % width;
+        const y = pixel / width;
+        sample.* = @intCast((x / 2 + y / 3 + (index % 3) * 20 + ((x * 7 + y * 13) & 3)) & 0xff);
+    }
+    const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
+    const full_plane_bytes = width * height * @sizeOf(i32);
+
+    const Case = struct { options: codestream.LosslessOptions };
+    const cases = [_]Case{
+        .{ .options = .{ .levels = 5 } },
+        .{ .options = .{ .levels = 5, .mct = .none } },
+        .{ .options = .{ .levels = 5, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded } },
+        .{ .options = .{ .levels = 5, .transform = .irreversible_9_7, .mct = .none, .quantization = .scalar_derived } },
+        .{ .options = .{ .levels = 4, .tile_width = 200, .tile_height = 144 } },
+    };
+    for (cases) |case| {
+        const stream = try codestream.encodeLosslessWithOptions(allocator, rgb, case.options);
+        defer allocator.free(stream);
+        for ([_]u8{ 1, 2, 3, case.options.levels }) |reduction| {
+            var tracker = PeakAllocator{ .parent = allocator };
+            var serial = try codestream.decodeLosslessTemporaryWithOptions(
+                tracker.allocator(),
+                stream,
+                .{ .threads = 1, .resolution_reduction = reduction },
+            );
+            const peak = tracker.peak;
+            defer serial.deinit();
+            const shift: u6 = @intCast(reduction);
+            try std.testing.expectEqual((width + (@as(usize, 1) << shift) - 1) >> shift, serial.width);
+            try std.testing.expectEqual((height + (@as(usize, 1) << shift) - 1) >> shift, serial.height);
+            // Three integer planes of the tile alone were three times this.
+            if (reduction >= 2) try std.testing.expect(peak < full_plane_bytes);
+            for ([_]u8{ 2, 8 }) |threads| {
+                var parallel = try codestream.decodeLosslessTemporaryWithOptions(
+                    allocator,
+                    stream,
+                    .{ .threads = threads, .resolution_reduction = reduction },
+                );
+                defer parallel.deinit();
+                try std.testing.expectEqualSlices(u16, serial.samples, parallel.samples);
+            }
+            // The window of a reduced decode is the crop of the whole one.
+            const region = codestream.DecodeRegion{ .x0 = 130, .y0 = 70, .width = 210, .height = 150 };
+            var window = try codestream.decodeLosslessTemporaryWithOptions(
+                allocator,
+                stream,
+                .{ .threads = 2, .resolution_reduction = reduction, .reference_region = region },
+            );
+            defer window.deinit();
+            const step = @as(usize, 1) << shift;
+            const x0 = (region.x0 + step - 1) >> shift;
+            const y0 = (region.y0 + step - 1) >> shift;
+            const x1 = (region.x0 + region.width + step - 1) >> shift;
+            const y1 = (region.y0 + region.height + step - 1) >> shift;
+            try std.testing.expectEqual(x1 - x0, window.width);
+            try std.testing.expectEqual(y1 - y0, window.height);
+            for (0..window.height) |row| {
+                try std.testing.expectEqualSlices(
+                    u16,
+                    serial.samples[((y0 + row) * serial.width + x0) * 3 ..][0 .. window.width * 3],
+                    window.samples[row * window.width * 3 ..][0 .. window.width * 3],
+                );
+            }
+        }
+    }
+}
+
 test "native decode accepts irreversible 9/7 components" {
     const allocator = std.testing.allocator;
     // The native decoder -- and with it `j2k-to-pgx` and `j2k-to-zraw` -- used
