@@ -5,6 +5,29 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Block Coverage Checked Once Per Geometry (0.3.0 line)
+
+- Before a tile's blocks are decoded, their coverage of the retained
+  resolution is checked on a bitmap, and a window view checks the whole
+  tile's this way first. The bitmap had the size of the whole plane, at
+  any reduction, and each component was marked and checked on its own.
+  It now has the rows and columns the required blocks reach, a corner of
+  the plane under a reduction, and a component whose sizes, block places,
+  and band levels equal an earlier one's takes that one's verdict
+  (`strictCoveragePlanesAlike`), in the banded check on several threads
+  and before a window view. Verdicts unchanged: a new test compares both
+  checks, on one, two, and five threads, with marking every sample of
+  10,000 random block layouts, whole and damaged (a block missing,
+  moved, grown, doubled, outside the plane, empty, or of an unknown
+  band), more than 2,000 of each verdict; it passes on the previous code
+  too and fails for three planted defects. 3,240 windows and 3,730 mutants in ReleaseSafe decode or fail
+  as with the previous build, as do the general sweep's 6,675 cases. The
+  check before a window of the single 3539x5120 tile, measured alone:
+  3.9 -> 1.35 ms on one thread at full resolution, 1.5 -> 0.15 ms at
+  reduction 2, about 1.5 -> 0.8 ms and 0.35 -> 0.12 ms on four threads;
+  0.2 -> 0.07 ms for a 1024-sample tile. That is 2.5 ms of a 63 ms
+  window at best and under the host's noise in whole-request timings.
+
 ### A Region Keeps Only The Blocks Its Synthesis Reads (0.3.0 line)
 
 - A `reference_region` kept, at every level, the code-blocks within

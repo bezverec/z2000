@@ -19669,7 +19669,12 @@ fn validateStrictBlockCatalogForWindowView(
         try validateStrictCoverageInBands(allocator, planes, coverage, options.threads);
         for (coverage) |result| try result;
     } else {
-        for (planes) |plane| {
+        for (planes, 0..) |plane, index| {
+            // A component with an earlier one's geometry passes as it did.
+            const repeats = for (planes[0..index]) |earlier| {
+                if (strictCoveragePlanesAlike(earlier, plane)) break true;
+            } else false;
+            if (repeats) continue;
             try validateStrictBlockCatalogCoverageBits(
                 std.heap.smp_allocator,
                 plane.width,
@@ -19752,8 +19757,20 @@ fn validateStrictBlockCatalogCoverageBits(
     {
         return CodestreamError.InvalidCodestream;
     }
-    const row_words = strictCoverageRowWords(width);
-    const word_count = try std.math.mul(usize, row_words, height);
+    // The bitmap holds the rows and columns the required blocks reach, not
+    // the whole plane: with a reduction they lie in a corner of it. A block
+    // this pass cannot place fails in the pass below, in block order.
+    var extent_width: usize = 0;
+    var extent_height: usize = 0;
+    for (blocks) |block| {
+        if (!(strictBlockRequiredForReduction(block, bands, reduction) catch false)) continue;
+        extent_width = @max(extent_width, @min(width, block.rect.x +| block.rect.width));
+        extent_height = @max(extent_height, @min(height, block.rect.y +| block.rect.height));
+    }
+    // No bit to mark: every block fails below or the required area is bare.
+    if (extent_width == 0 or extent_height == 0) return CodestreamError.InvalidCodestream;
+    const row_words = strictCoverageRowWords(extent_width);
+    const word_count = try std.math.mul(usize, row_words, extent_height);
     const covered = try allocator.alloc(u64, word_count);
     defer allocator.free(covered);
     @memset(covered, 0);
@@ -19763,6 +19780,8 @@ fn validateStrictBlockCatalogCoverageBits(
         if (!try strictBlockRequiredForReduction(block, bands, reduction)) continue;
         try markStrictRectCoveredBits(covered, row_words, width, height, block.rect);
     }
+    // Rows or columns of the required area that no block reaches.
+    if (extent_width < required_width or extent_height < required_height) return CodestreamError.InvalidCodestream;
 
     const full_word = std.math.maxInt(u64);
     const required_row_words = strictCoverageRowWords(required_width);
@@ -19789,13 +19808,39 @@ const StrictCoveragePlane = struct {
     reduction: u8,
 };
 
+/// Whether two planes have the same coverage verdict because nothing it
+/// depends on differs: their sizes, the reduction, every block's place and
+/// band, and every band's level. The components of an image usually do.
+fn strictCoveragePlanesAlike(a: StrictCoveragePlane, b: StrictCoveragePlane) bool {
+    if (a.width != b.width or a.height != b.height or a.required_width != b.required_width or
+        a.required_height != b.required_height or a.reduction != b.reduction or
+        a.blocks.len != b.blocks.len or a.bands.len != b.bands.len)
+    {
+        return false;
+    }
+    for (a.bands, b.bands) |band_a, band_b| {
+        if (band_a.kind != band_b.kind or band_a.level != band_b.level) return false;
+    }
+    if (a.blocks.ptr == b.blocks.ptr) return true;
+    for (a.blocks, b.blocks) |block_a, block_b| {
+        if (block_a.band_index != block_b.band_index or block_a.rect.x != block_b.rect.x or
+            block_a.rect.y != block_b.rect.y or block_a.rect.width != block_b.rect.width or
+            block_a.rect.height != block_b.rect.height)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// `validateStrictBlockCatalogCoverageBits` for several planes on up to
 /// `threads` threads, with each plane's rows cut into bands that hold small
 /// bitmaps of their own: a band marks the part of every required block that
 /// reaches its rows (an overlap anywhere fails) and checks its rows of the
 /// required area for gaps. The blocks' own fields (size, band, bounds) are
 /// checked first, in block order, as in the serial check; every other failure
-/// is `InvalidCodestream` there too. `results` receives one verdict per plane.
+/// is `InvalidCodestream` there too. `results` receives one verdict per plane;
+/// a plane like an earlier one (`strictCoveragePlanesAlike`) takes its verdict.
 fn validateStrictCoverageInBands(
     allocator: std.mem.Allocator,
     planes: []const StrictCoveragePlane,
@@ -19810,9 +19855,14 @@ fn validateStrictCoverageInBands(
     try required_storage.resize(allocator, block_count);
     var required_start: usize = 0;
 
+    const alike = try allocator.alloc(?usize, planes.len);
+    defer allocator.free(alike);
+
     const Job = struct {
         plane: *const StrictCoveragePlane,
         required: []const bool,
+        /// The columns the plane's required blocks reach.
+        width: usize,
         first_row: usize,
         end_row: usize,
         failed: bool = false,
@@ -19826,7 +19876,7 @@ fn validateStrictCoverageInBands(
         const stack_words = 4096;
 
         fn check(job: *const @This()) bool {
-            const row_words = strictCoverageRowWords(job.plane.width);
+            const row_words = strictCoverageRowWords(job.width);
             var stack: [stack_words]u64 = undefined;
             if (row_words > stack_words) {
                 const covered = std.heap.smp_allocator.alloc(u64, row_words) catch return false;
@@ -19839,7 +19889,7 @@ fn validateStrictCoverageInBands(
         /// Checks the job's rows `rows_per_pass` at a time in `buffer`.
         fn checkRows(job: *const @This(), buffer: []u64, rows_per_pass: usize) bool {
             const plane = job.plane;
-            const row_words = strictCoverageRowWords(plane.width);
+            const row_words = strictCoverageRowWords(job.width);
             const full_word = std.math.maxInt(u64);
             const required_row_words = strictCoverageRowWords(plane.required_width);
             const last_word_mask = strictCoverageBitRangeMask(0, (plane.required_width - 1) & 63);
@@ -19856,7 +19906,7 @@ fn validateStrictCoverageInBands(
                     const bottom = @min(rect.y + rect.height, end_row);
                     if (top >= bottom) continue;
                     const clipped = subband.Rect{ .x = rect.x, .y = top - first_row, .width = rect.width, .height = bottom - top };
-                    markStrictRectCoveredBits(covered, row_words, plane.width, rows, clipped) catch return false;
+                    markStrictRectCoveredBits(covered, row_words, job.width, rows, clipped) catch return false;
                 }
                 // Rows below the required area are only marked: a band can
                 // start there, and then has no rows to check.
@@ -19874,22 +19924,36 @@ fn validateStrictCoverageInBands(
     var jobs: std.ArrayList(Job) = .empty;
     defer jobs.deinit(allocator);
     const bands_per_plane = @max(1, (@as(usize, threads) + planes.len - 1) / planes.len);
-    for (planes, results) |*plane, *result| {
+    for (planes, results, alike, 0..) |*plane, *result, *same, index| {
         result.* = {};
+        same.* = null;
         const required = required_storage.items[required_start..][0..plane.blocks.len];
         required_start += plane.blocks.len;
-        prepareStrictCoveragePlane(plane.*, required) catch |err| {
+        const extent = prepareStrictCoveragePlane(plane.*, required) catch |err| {
             result.* = err;
             continue;
         };
-        const band_rows = @max(64, (plane.height + bands_per_plane - 1) / bands_per_plane);
+        for (planes[0..index], 0..) |earlier, earlier_index| {
+            if (alike[earlier_index] != null or !strictCoveragePlanesAlike(earlier, plane.*)) continue;
+            same.* = earlier_index;
+            break;
+        }
+        if (same.* != null) continue;
+        // Rows or columns of the required area that no block reaches.
+        if (extent.width < plane.required_width or extent.height < plane.required_height) {
+            result.* = CodestreamError.InvalidCodestream;
+            continue;
+        }
+        // Rows below the blocks' extent hold nothing to mark or check.
+        const band_rows = @max(64, (extent.height + bands_per_plane - 1) / bands_per_plane);
         var first_row: usize = 0;
-        while (first_row < plane.height) : (first_row += band_rows) {
+        while (first_row < extent.height) : (first_row += band_rows) {
             try jobs.append(allocator, .{
                 .plane = plane,
                 .required = required,
+                .width = extent.width,
                 .first_row = first_row,
-                .end_row = @min(plane.height, first_row + band_rows),
+                .end_row = @min(extent.height, first_row + band_rows),
             });
         }
     }
@@ -19901,16 +19965,22 @@ fn validateStrictCoverageInBands(
         const index = (@intFromPtr(job.plane) - @intFromPtr(planes.ptr)) / @sizeOf(StrictCoveragePlane);
         results[index] = CodestreamError.InvalidCodestream;
     }
+    for (results, alike) |*result, same| {
+        if (same) |earlier| result.* = results[earlier];
+    }
 }
 
 /// The per-block part of the coverage check, in block order: every block
 /// non-empty and in a known band, every required one inside the plane.
-fn prepareStrictCoveragePlane(plane: StrictCoveragePlane, required: []bool) !void {
+/// Returns the columns and rows the required blocks reach.
+fn prepareStrictCoveragePlane(plane: StrictCoveragePlane, required: []bool) !struct { width: usize, height: usize } {
     if (plane.width == 0 or plane.height == 0 or plane.required_width == 0 or plane.required_height == 0 or
         plane.required_width > plane.width or plane.required_height > plane.height)
     {
         return CodestreamError.InvalidCodestream;
     }
+    var extent_width: usize = 0;
+    var extent_height: usize = 0;
     for (plane.blocks, required) |block, *is_required| {
         if (block.rect.width == 0 or block.rect.height == 0) return CodestreamError.InvalidCodestream;
         is_required.* = try strictBlockRequiredForReduction(block, plane.bands, plane.reduction);
@@ -19918,7 +19988,10 @@ fn prepareStrictCoveragePlane(plane: StrictCoveragePlane, required: []bool) !voi
         const end_x = try std.math.add(usize, block.rect.x, block.rect.width);
         const end_y = try std.math.add(usize, block.rect.y, block.rect.height);
         if (end_x > plane.width or end_y > plane.height) return CodestreamError.InvalidCodestream;
+        extent_width = @max(extent_width, end_x);
+        extent_height = @max(extent_height, end_y);
     }
+    return .{ .width = extent_width, .height = extent_height };
 }
 
 fn strictCoverageRowWords(width: usize) usize {
@@ -19962,6 +20035,174 @@ fn strictCoverageBitRangeMask(lo: usize, hi: usize) u64 {
     else
         (@as(u64, 1) << @as(u6, @intCast(hi + 1))) - 1;
     return lower & upper;
+}
+
+test "block coverage checks agree with marking every sample" {
+    const allocator = std.testing.allocator;
+    // The coverage checks size their bitmaps to the blocks, cut rows into
+    // bands, and give a plane like an earlier one that plane's verdict. Each
+    // must still say what marking every sample of every required block in a
+    // map of the whole plane says: partitions of random grids, whole and
+    // damaged (a block missing, moved, grown, doubled, outside the plane,
+    // empty, or of an unknown band), under a reduction or none.
+    const Reference = struct {
+        fn block(band_index: usize, rect: subband.Rect) StrictPacketBlock {
+            return .{
+                .metadata_ready = true,
+                .band_index = band_index,
+                .rect = rect,
+                .nominal_bitplanes = 0,
+                .encoded_bitplanes = 0,
+                .cumulative_passes = 0,
+                .cumulative_bytes = 0,
+                .payload_offset = 0,
+                .payload_length = 0,
+            };
+        }
+
+        fn check(gpa: std.mem.Allocator, plane: StrictCoveragePlane) !void {
+            if (plane.width == 0 or plane.height == 0 or plane.required_width == 0 or plane.required_height == 0 or
+                plane.required_width > plane.width or plane.required_height > plane.height)
+            {
+                return CodestreamError.InvalidCodestream;
+            }
+            const marked = try gpa.alloc(bool, plane.width * plane.height);
+            defer gpa.free(marked);
+            @memset(marked, false);
+            for (plane.blocks) |entry| {
+                const rect = entry.rect;
+                if (rect.width == 0 or rect.height == 0) return CodestreamError.InvalidCodestream;
+                if (entry.band_index >= plane.bands.len) return CodestreamError.InvalidCodestream;
+                if (!strictBandRequiredForReduction(plane.bands[entry.band_index], plane.reduction)) continue;
+                if (rect.x + rect.width > plane.width or rect.y + rect.height > plane.height) {
+                    return CodestreamError.InvalidCodestream;
+                }
+                for (rect.y..rect.y + rect.height) |y| {
+                    for (marked[y * plane.width ..][rect.x..][0..rect.width]) |*cell| {
+                        if (cell.*) return CodestreamError.InvalidCodestream;
+                        cell.* = true;
+                    }
+                }
+            }
+            // The checks compare whole 64-column words of the required rows:
+            // up to the end of the required area's last word, no kept block
+            // may lie beside the area either.
+            const word_end = @min(plane.width, (plane.required_width + 63) / 64 * 64);
+            for (0..plane.required_height) |y| {
+                for (marked[y * plane.width ..][0..word_end], 0..) |cell, x| {
+                    if (cell != (x < plane.required_width)) return CodestreamError.InvalidCodestream;
+                }
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x636f766572);
+    const random = prng.random();
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (0..2500) |_| {
+        const width = 1 + random.uintLessThan(usize, 200);
+        const height = 1 + random.uintLessThan(usize, 150);
+        const levels: u8 = 1 + random.uintLessThan(u8, 3);
+        const reduction: u8 = random.uintLessThan(u8, levels + 1);
+        const bands = try subband.makeBands(allocator, width, height, levels);
+        defer allocator.free(bands);
+        // The bands a reduction keeps, and one it drops when there is one.
+        var kept_band: usize = 0;
+        var dropped_band: ?usize = null;
+        for (bands, 0..) |band, index| {
+            if (strictBandRequiredForReduction(band, reduction)) kept_band = index else dropped_band = index;
+        }
+
+        // A partition of the part of the plane the kept blocks fill: all of
+        // it, or, as under a reduction, a corner. The required area is that
+        // part, or now and then smaller or larger than it.
+        const filled_width = if (random.boolean()) width else 1 + random.uintLessThan(usize, width);
+        const filled_height = if (random.boolean()) height else 1 + random.uintLessThan(usize, height);
+        const required_width = if (random.uintLessThan(u8, 6) == 0) 1 + random.uintLessThan(usize, width) else filled_width;
+        const required_height = if (random.uintLessThan(u8, 6) == 0) 1 + random.uintLessThan(usize, height) else filled_height;
+        var blocks: std.ArrayList(StrictPacketBlock) = .empty;
+        defer blocks.deinit(allocator);
+        var y: usize = 0;
+        while (y < filled_height) {
+            const block_height = @min(filled_height - y, 1 + random.uintLessThan(usize, 70));
+            var x: usize = 0;
+            while (x < filled_width) {
+                const block_width = @min(filled_width - x, 1 + random.uintLessThan(usize, 70));
+                try blocks.append(allocator, Reference.block(kept_band, .{ .x = x, .y = y, .width = block_width, .height = block_height }));
+                x += block_width;
+            }
+            y += block_height;
+        }
+        // Blocks of dropped bands lie anywhere and count for nothing.
+        if (dropped_band) |band_index| {
+            for (0..random.uintLessThan(usize, 4)) |_| {
+                try blocks.append(allocator, Reference.block(band_index, .{
+                    .x = random.uintLessThan(usize, width + 20),
+                    .y = random.uintLessThan(usize, height + 20),
+                    .width = 1 + random.uintLessThan(usize, 90),
+                    .height = 1 + random.uintLessThan(usize, 90),
+                }));
+            }
+        }
+        random.shuffle(StrictPacketBlock, blocks.items);
+        const victim = &blocks.items[random.uintLessThan(usize, blocks.items.len)];
+        switch (random.uintLessThan(u8, 26)) {
+            0 => _ = blocks.swapRemove(random.uintLessThan(usize, blocks.items.len)),
+            1 => victim.rect.x += 1,
+            2 => victim.rect.y += 1,
+            3 => victim.rect.x -|= 1,
+            4 => victim.rect.width += 1,
+            5 => victim.rect.height += 1,
+            6 => try blocks.append(allocator, victim.*),
+            7 => victim.rect.x = width,
+            8 => victim.rect.y = height + 3,
+            9 => victim.rect.width = 0,
+            10 => victim.rect.height = 0,
+            11 => victim.band_index = bands.len,
+            12 => victim.rect.width -|= 1,
+            else => {},
+        }
+        if (blocks.items.len == 0) continue;
+
+        // Four planes: this one, one like it, one with a block less, and
+        // one with a block moved.
+        const twin = try allocator.dupe(StrictPacketBlock, blocks.items);
+        defer allocator.free(twin);
+        const moved = try allocator.dupe(StrictPacketBlock, blocks.items);
+        defer allocator.free(moved);
+        moved[random.uintLessThan(usize, moved.len)].rect.x += 1;
+        const planes = [_]StrictCoveragePlane{
+            .{ .width = width, .height = height, .required_width = required_width, .required_height = required_height, .blocks = blocks.items, .bands = bands, .reduction = reduction },
+            .{ .width = width, .height = height, .required_width = required_width, .required_height = required_height, .blocks = twin, .bands = bands, .reduction = reduction },
+            .{ .width = width, .height = height, .required_width = required_width, .required_height = required_height, .blocks = twin[0 .. twin.len - 1], .bands = bands, .reduction = reduction },
+            .{ .width = width, .height = height, .required_width = required_width, .required_height = required_height, .blocks = moved, .bands = bands, .reduction = reduction },
+        };
+        var expected: [planes.len]anyerror!void = undefined;
+        for (planes, &expected) |plane, *verdict| {
+            verdict.* = Reference.check(allocator, plane);
+            if (verdict.*) |_| {
+                passed += 1;
+            } else |_| failed += 1;
+            try std.testing.expectEqual(verdict.*, validateStrictBlockCatalogCoverageBits(
+                allocator,
+                plane.width,
+                plane.height,
+                plane.required_width,
+                plane.required_height,
+                plane.blocks,
+                plane.bands,
+                plane.reduction,
+            ));
+        }
+        for ([_]u8{ 1, 2, 5 }) |threads| {
+            var results: [planes.len]anyerror!void = undefined;
+            try validateStrictCoverageInBands(allocator, &planes, &results, threads);
+            for (expected, results) |verdict, result| try std.testing.expectEqual(verdict, result);
+        }
+    }
+    // Both verdicts are common: neither side of the comparison is idle.
+    try std.testing.expect(passed > 2000 and failed > 2000);
 }
 
 fn reconstructStrictComponentBlocksParallel(

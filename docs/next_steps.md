@@ -1257,9 +1257,12 @@ What is left, in the order of expected gain:
   no view.
 - With a view the block stage is most of what is left beside the catalog.
   The region's block windows are exact now, so what remains there is the
-  block decoder itself, 64-sample blocks decoded whole for the few rows
-  or columns a window's edge needs of them, and the tile's coverage,
-  still checked on a bitmap of the whole tile for every window.
+  block decoder itself and 64-sample blocks decoded whole for the few
+  rows or columns a window's edge needs of them. The tile's coverage
+  check before a view is down to 1.35 ms for the single 3539x5120 tile
+  at full resolution (one bitmap of the plane, marked block by block)
+  and 0.15 ms at reduction 2; measured alone it was never more than
+  4 ms, so nothing more is to be had there.
 - `decode-temp-jp2` has no `--reduce`, so the CLI cannot show these
   requests; the timings above come from an in-process harness.
 
