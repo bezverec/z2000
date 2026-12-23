@@ -685,13 +685,33 @@ pub const DecodedPacketBlock = struct {
     /// into a reused slot (`readCodeBlockPacketHeaderInto`) keeps whatever
     /// the rest held.
     segment_count: u8 = 0,
-    segment_lengths: [max_block_segments]u64 = @splat(0),
+    /// Where the reader puts those lengths: `max_block_segments` of them,
+    /// which the slot's owner provides for a code-block whose style has
+    /// codeword segments (BYPASS, TERMALL, HT, mixed) and may leave empty
+    /// for any other (`bindSegmentLengths`). Kept apart because a slot that
+    /// held them was close to a kilobyte, and reading the packet headers of
+    /// a tile then walked megabytes for a few bytes per code-block.
+    segment_lengths: []u64 = &.{},
     /// HT only: the block's first HT cleanup pass, if it has been included.
     ht_cleanup_pass: ?u16 = null,
     /// This contribution showed a mixed tile-component's block to be a Part
     /// 1 one; `byte_length` is its one continuous segment.
     part1_in_mixed: bool = false,
 };
+
+/// Gives each of `blocks` its `max_block_segments` lengths of `storage`,
+/// or, with no storage, none: for code-blocks whose style has no codeword
+/// segments.
+pub fn bindSegmentLengths(blocks: []DecodedPacketBlock, storage: []u64) void {
+    if (storage.len == 0) {
+        for (blocks) |*block| block.segment_lengths = &.{};
+        return;
+    }
+    std.debug.assert(storage.len == blocks.len * max_block_segments);
+    for (blocks, 0..) |*block, index| {
+        block.segment_lengths = storage[index * max_block_segments ..][0..max_block_segments];
+    }
+}
 
 pub const LayerTruncation = struct {
     cumulative_passes: u16,
@@ -1668,6 +1688,8 @@ pub fn readCodeBlockPacketHeader(
     bypass: bool,
     terminate_all: bool,
     first_pass: u16,
+    /// Where the block's segment lengths go, see `DecodedPacketBlock`.
+    segment_lengths: []u64,
 ) !DecodedPacketBlock {
     var block = DecodedPacketBlock{
         .included = false,
@@ -1675,6 +1697,7 @@ pub fn readCodeBlockPacketHeader(
         .zero_bitplanes = 0,
         .pass_count = 0,
         .byte_length = 0,
+        .segment_lengths = segment_lengths,
     };
     try readCodeBlockPacketHeaderInto(
         reader,
@@ -1695,12 +1718,9 @@ pub fn readCodeBlockPacketHeader(
 }
 
 /// `readCodeBlockPacketHeader` into a slot the caller reuses from packet to
-/// packet. A `DecodedPacketBlock` is close to a kilobyte of segment lengths,
-/// and clearing and copying one for every code-block of every packet was a
-/// quarter of the packet-header time of a many-layer stream; this sets the
-/// scalar fields and the segment lengths the contribution has, and leaves
-/// the rest of `block.segment_lengths` as it was. On an error `block` is
-/// unspecified.
+/// packet: this sets the scalar fields and the segment lengths the
+/// contribution has, and leaves the rest of `block.segment_lengths`, and
+/// where it points, as it was. On an error `block` is unspecified.
 pub fn readCodeBlockPacketHeaderInto(
     reader: *PacketHeaderReader,
     inclusion: *TagTreeDecoder,
@@ -1753,6 +1773,7 @@ pub fn readCodeBlockPacketHeaderInto(
             for (0..pass_count) |i| span_passes[i] = 1;
             break :blk @as(u8, @intCast(pass_count));
         } else try bypassSegmentPassCounts(first_pass, pass_count, &span_passes);
+        if (block.segment_lengths.len < segment_count) return PacketHeaderError.InvalidPacketHeader;
         block.segment_count = segment_count;
         block.byte_length = try length_state.readSegments(
             reader,
@@ -1790,6 +1811,7 @@ pub fn readHighThroughputLengths(
     first_pass: u16,
     block: *DecodedPacketBlock,
 ) !void {
+    if (block.segment_lengths.len < max_block_segments) return PacketHeaderError.InvalidPacketHeader;
     const pass_count = block.pass_count;
     const end_pass = std.math.add(u16, first_pass, pass_count) catch return PacketHeaderError.InvalidPacketHeader;
     while (try reader.readBit()) {
@@ -1899,6 +1921,7 @@ pub fn readPrecinctPacketHeader(
                 .zero_bitplanes = 0,
                 .pass_count = 0,
                 .byte_length = 0,
+                .segment_lengths = block.segment_lengths,
             };
         }
         return false;

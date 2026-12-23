@@ -5,6 +5,55 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Packet Headers Cost Less On Every Request (0.3.0 line)
+
+- Four changes to the stage every decode pays before its first block,
+  none to what is validated: every packet header of every tile is still
+  read on every request, and a stream decodes or fails as before.
+  (1) The index from a precinct to its code-blocks was built by letting
+  every precinct of a resolution try every block of it. Precincts are a
+  grid, so each block now finds its precinct rows and columns by binary
+  search (`rpclPrecinctRectsAreAGrid`, with the old loop kept for
+  rectangles that are no grid): 3 to 5 ms of a request on a lossless
+  4096-sample-tile file with precincts. (2) A block's packet-header
+  result held room for 109 segment lengths, 896 bytes that every header
+  read walked over; the lengths now live in storage of the slot's owner,
+  allocated only for code-block styles that have segments
+  (`t2.bindSegmentLengths`), and the result is 56 bytes. (3) The search
+  for SOP and EPH markers in packet bytes goes 32 bytes at a time, as
+  the JP2 wrapper's already did. (4) A tile outside the request was
+  audited by filling block assemblies that nothing read; the audit now
+  only walks the headers, and where the tile's reader had to read every
+  header to find the packets (no packet lengths, no packed headers) it
+  does not read them a second time (`StrictPacketCatalog.
+  parsed_payload_bytes`).
+- Measured as the whole request on one thread, best of nine runs, a
+  64-sample window at reduction 5 of a 3539x5120 scan, where the stage
+  is nearly all there is: single 9/7 tile 11.3 -> 8.8 ms, single
+  lossless tile 11.7 -> 9.2 ms, Grok's 1024-sample tiles 7.2 -> 4.8 ms,
+  Kakadu's twelve-layer 1024-sample tiles 9.5 -> 7.6 ms, lossless
+  4096-sample tiles with precincts 14.1 -> 10.8 ms. The 512-square
+  window at reduction 2 on four threads: 12.2 -> 9.9, 13.2 -> 10.5,
+  11.1 -> 7.6, 13.8 -> 11.9, and 19.1 -> 13.4 ms, against Grok 22.1.1's
+  9.4, 9.7, 5.4, 7.9, and 8.9 ms.
+- Identity with the previous build: 3,325 windows of the five scans and
+  78 small streams (22 new tiled ones with and without packet lengths,
+  layers in four progressions, SOP and EPH, tile-parts, packed headers,
+  HT, BYPASS) and
+  the general sweep's 6,675 cases give the same samples or the same
+  error; 2,600 mutants in ReleaseSafe too, with no crash. Three new
+  tests: the block index against the per-precinct scan on 300 random
+  tiles (40 in a Debug build), the marker search against a search from
+  one 0xFF to the next on 40,000 random payloads, and the audit of an
+  unselected tile against reading its headers into assemblies, value and
+  error, on 34 tiled fixtures whole and with bytes changed. The last
+  fails for a planted defect in the byte count, in the choice of the
+  short audit, in the precinct search's bounds, and in the walk's packet
+  count. Five checks the audit repeats from the assembly set-up (a
+  component without samples, a band without bit-planes, three packet
+  counts) were not reached by any stream, made or mutated: readers
+  before them refuse such streams.
+
 ### Block Coverage Checked Once Per Geometry (0.3.0 line)
 
 - Before a tile's blocks are decoded, their coverage of the retained

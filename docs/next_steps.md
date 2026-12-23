@@ -1237,21 +1237,44 @@ ms (one thread 63 against 47), single lossless tile 39 against 34 ms,
 Grok's 1024-sample 9/7 tiles 17 against 14 ms, Kakadu's 24 against 12
 ms, lossless 4096-sample tiles 46 against 25 ms. Seven to fourteen
 milliseconds of each is the catalog.
+
+The catalog was then made cheaper without changing what it validates
+(`changelog.md`, "Packet Headers Cost Less On Every Request"): the
+precinct-to-block index in one pass, a 56-byte block header result,
+a vector marker search, and an audit of unselected tiles that fills no
+assemblies and does not read headers twice. The 512-square window at
+reduction 2 on four threads is now 9.9 against Grok 22.1.1's 9.4 ms
+(single 9/7 tile), 10.5 against 9.7 (single lossless tile), 7.6 against
+5.4 (Grok's 1024-sample tiles), 11.9 against 7.9 (Kakadu's twelve-layer
+tiles), and 13.4 against 8.9 ms (lossless 4096-sample tiles); at full
+resolution 16.6 against 18.8, 31.2 against 32.9, 13.5 against 13.0, 16.8
+against 13.6, and 34.9 against 26.2 ms. These are best-of-seven times on
+a noisy host; medians are 2 to 5 ms higher.
 Four concurrent whole-image decodes at reduction 3 take 43 ms and 55 MiB
 on the single 9/7 tile (139 ms and 1,275 MiB before).
 
 What is left, in the order of expected gain:
 
-- The packet headers of every tile are still read on every request: 7 to
-  12 ms of the tiled windows above is the catalog, almost all of it
-  unselected tiles, one after another on one thread, and 8 ms of a
-  single-tile window is the walk over the whole codestream's packet
-  headers. Auditing unselected tiles on all threads is a plain speed-up
-  for one request, but four concurrent requests share one pool. Not
-  reading them at all, or reading them once for many requests (an opened
-  codestream that keeps its validated index), is a decision about the
-  API and about the rule that every decode validates the whole
-  codestream.
+- The packet headers of every tile are still read on every request: 4.4
+  to 8.5 ms of a request is this stage (4.4 ms on a single 9/7 tile,
+  6 ms on a single lossless tile, 4.4 and 8.5 ms on Grok's and Kakadu's
+  1024-sample tiles, 7 ms on lossless 4096-sample tiles with precincts),
+  nearly all of the smallest requests. Two experiments, not kept, show
+  what the rest is: the smallest request on Kakadu's twelve-layer tiles
+  takes 7.6 ms now, 4.1 ms when unselected tiles are located but not
+  audited, and 2.2 ms when they are not read at all (Grok's tiles 4.8,
+  4.3, and 1.5 ms; lossless 4096-sample tiles 10.8, 9.3, and 8.8 ms,
+  where the selected tile is the cost). So what is left is mostly a
+  decision, not an optimization: not reading unselected tiles,
+  or reading them once for many requests (an opened codestream that
+  keeps its validated index), changes the API or the rule that every
+  decode validates the whole codestream. Within the rule there is a long
+  tail of small costs: the tile geometry is built once for the reader
+  and once for the assemblies, per-band values are recomputed per block
+  in the assembly set-up, the tile header is passed by value, the
+  JP2 wrapper and the codestream reader each scan the packets for
+  markers, and a stream without packet lengths in one tile has its
+  headers read twice.
 - The window view is used for RGB decodes only. The planar and native
   decoders, which also still use whole-tile planes for a reduction, have
   no view.
@@ -1273,6 +1296,21 @@ InvalidCodestream, while Kakadu 8.4.1 decodes both to its decode of the
 source (`kdu_compress Stiles={64,64} ORGgen_plt=yes Cuse_sop=yes
 Cuse_eph=yes Clayers=3 ORGtparts=R Corder=RPCL`, then `kdu_makeppm in
 out -ppt`). The PPT stream made from a PLT-less source decodes.
+
+Two more, found on 2026-12-23 while making tiled test streams, both
+older than that work. (1) Kakadu 8.4.1 streams with `Cmodes=RESTART`
+(termination on each coding pass) fail with InvalidBlock whenever passes
+are missing or the transform is irreversible: `kdu_compress -i g.pgm -o
+x.j2c Cmodes=RESTART -rate 2`, the same with `Creversible=yes`, with
+`Qstep=0.002` and no rate, with ERTERM, SEGMARK, or CAUSAL added, in one
+tile or many. `Cmodes=RESTART Creversible=yes` without a rate decodes,
+and so does `BYPASS|RESTART` at a rate. `kdu_expand` and Grok 22.1.1
+decode them. (2) A tile in which a subsampled component has no samples
+is refused with InvalidCodestream while the headers are read: a 34x34
+luma plane with 17x17 chroma planes and `Stiles={33,33}` (`kdu_compress
+-i y.pgm,cb.pgm,cr.pgm -o e.j2c Stiles={33,33} Creversible=yes
+Clevels=2`), whose second tile column covers luma column 33 and no
+chroma column. Kakadu decodes it back to the three source planes.
 
 ## Gate For Every Slice
 

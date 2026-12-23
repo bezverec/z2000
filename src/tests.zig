@@ -4420,6 +4420,7 @@ test "T2 terminated packet header rejects segment counts above table capacity" {
         defer zero_bitplanes.deinit();
         var length_state = t2.SegmentLengthState{};
 
+        var segment_lengths: [t2.max_block_segments]u64 = undefined;
         try std.testing.expectError(
             t2.PacketHeaderError.InvalidPacketHeader,
             t2.readCodeBlockPacketHeader(
@@ -4435,6 +4436,7 @@ test "T2 terminated packet header rejects segment counts above table capacity" {
                 case.bypass,
                 case.terminate_all,
                 0,
+                &segment_lengths,
             ),
         );
     }
@@ -4559,6 +4561,7 @@ test "T2 block packet header roundtrips first inclusion metadata" {
         false,
         false,
         0,
+        &.{},
     );
     try reader.byteAlign();
     try std.testing.expectEqual(bytes.items.len, reader.bytesConsumed());
@@ -4605,6 +4608,7 @@ test "T2 block packet header read into a reused slot ignores what the slot held"
         const terminate_all = mode == 2;
 
         var results: [2]anyerror!t2.DecodedPacketBlock = undefined;
+        var segment_lengths: [2][t2.max_block_segments]u64 = @splat(@splat(0xa5a5_a5a5_a5a5_a5a5));
         var states: [2]t2.SegmentLengthState = .{ state, state };
         var consumed: [2]usize = undefined;
         for (0..2) |variant| {
@@ -4614,7 +4618,7 @@ test "T2 block packet header read into a reused slot ignores what the slot held"
             var zero_bitplanes = try t2.TagTreeDecoder.init(allocator, 1, 1);
             defer zero_bitplanes.deinit();
             if (variant == 0) {
-                results[0] = t2.readCodeBlockPacketHeader(&reader, &inclusion, &zero_bitplanes, &states[0], 0, 0, 0, previously_included, 12, bypass, terminate_all, first_pass);
+                results[0] = t2.readCodeBlockPacketHeader(&reader, &inclusion, &zero_bitplanes, &states[0], 0, 0, 0, previously_included, 12, bypass, terminate_all, first_pass, &segment_lengths[0]);
             } else {
                 var slot = t2.DecodedPacketBlock{
                     .included = true,
@@ -4623,7 +4627,7 @@ test "T2 block packet header read into a reused slot ignores what the slot held"
                     .pass_count = 0x5a5a,
                     .byte_length = 0xa5a5_a5a5_a5a5,
                     .segment_count = 77,
-                    .segment_lengths = @splat(0xa5a5_a5a5_a5a5_a5a5),
+                    .segment_lengths = &segment_lengths[1],
                     .ht_cleanup_pass = 0x1234,
                     .part1_in_mixed = true,
                 };
@@ -4713,6 +4717,7 @@ test "T2 block packet header roundtrips continued block metadata" {
         false,
         false,
         0,
+        &.{},
     );
     try reader.byteAlign();
     try std.testing.expectEqual(bytes.items.len, reader.bytesConsumed());
@@ -14983,7 +14988,8 @@ test "HT packet headers split contributions around placeholder and HT set passes
         for (step.fields) |field| try writer.writeBits(field.value, field.bits);
         try writer.finish();
         var reader = t2.PacketHeaderReader.init(bytes.items);
-        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = false, .zero_bitplanes = 0, .pass_count = step.passes, .byte_length = 0 };
+        var segment_lengths: [t2.max_block_segments]u64 = undefined;
+        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = false, .zero_bitplanes = 0, .pass_count = step.passes, .byte_length = 0, .segment_lengths = &segment_lengths };
         try t2.readHighThroughputLengths(&reader, &length_state, step.first_pass, &block);
         try std.testing.expectEqual(step.cleanup_pass, block.ht_cleanup_pass);
         try std.testing.expectEqualSlices(u64, step.lengths, block.segment_lengths[0..block.segment_count]);
@@ -15006,7 +15012,8 @@ test "HT packet headers split contributions around placeholder and HT set passes
         try writer.finish();
         var reader = t2.PacketHeaderReader.init(bytes.items);
         var state = t2.SegmentLengthState{ .high_throughput = true };
-        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = true, .zero_bitplanes = 0, .pass_count = if (fields.len == 1) 1 else 3, .byte_length = 0 };
+        var segment_lengths: [t2.max_block_segments]u64 = undefined;
+        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = true, .zero_bitplanes = 0, .pass_count = if (fields.len == 1) 1 else 3, .byte_length = 0, .segment_lengths = &segment_lengths };
         try std.testing.expectError(t2.PacketHeaderError.InvalidPacketHeader, t2.readHighThroughputLengths(&reader, &state, 0, &block));
     }
 }
@@ -15262,7 +15269,8 @@ test "mixed tile-component packet headers tell HT from Part 1 code-blocks" {
         try writer.finish();
         var reader = t2.PacketHeaderReader.init(bytes.items);
         var state = t2.SegmentLengthState{ .high_throughput = true, .mixed = true };
-        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = true, .zero_bitplanes = 0, .pass_count = case.passes, .byte_length = 0 };
+        var segment_lengths: [t2.max_block_segments]u64 = undefined;
+        var block = t2.DecodedPacketBlock{ .included = true, .first_inclusion = true, .zero_bitplanes = 0, .pass_count = case.passes, .byte_length = 0, .segment_lengths = &segment_lengths };
         try t2.readHighThroughputLengths(&reader, &state, 0, &block);
         try std.testing.expectEqual(case.part1, block.part1_in_mixed);
         try std.testing.expectEqual(case.length, block.byte_length);

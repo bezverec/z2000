@@ -3845,6 +3845,12 @@ pub const StrictPacketCatalog = struct {
     /// Public readers return owned bytes. Internal synchronous decode/audit may
     /// borrow the caller's codestream for contiguous inline packet views.
     owns_packet_bytes: bool = true,
+    /// Set by a tile's reader when every packet header of the tile was read
+    /// with the tile's coding state to find where its packet ends, as a tile
+    /// without packet lengths and packed headers needs: the bytes of
+    /// code-block data its packets carry. Reading those headers again finds
+    /// what the first reading did.
+    parsed_payload_bytes: ?u64 = null,
 
     pub fn deinit(self: *StrictPacketCatalog) void {
         if (self.entries.len > 0) self.allocator.free(self.entries);
@@ -4257,9 +4263,13 @@ const StrictPacketAuditBandGroup = struct {
     locations: []t2.PacketBlockLocation,
     reader_state: t2.PrecinctPacketReaderState,
     decoded: []t2.DecodedPacketBlock,
+    /// The segment lengths of `decoded`; empty for a style without codeword
+    /// segments.
+    segment_storage: []u64,
     max_zero_bitplanes: u8,
 
     fn deinit(self: *StrictPacketAuditBandGroup, allocator: std.mem.Allocator) void {
+        allocator.free(self.segment_storage);
         allocator.free(self.decoded);
         self.reader_state.deinit();
         allocator.free(self.locations);
@@ -11492,30 +11502,244 @@ fn auditStrictPacketCatalogHeaders(
     return audit;
 }
 
+/// Checks the packet headers of a tile the decode does not select, and
+/// returns the bytes of code-block data its packets carry. It accepts and
+/// refuses what `assembleStrictPacketCatalogHeaders` does when it keeps no
+/// payload, without that function's per-block assemblies, which nothing
+/// would read: setting them up for every block of every unselected tile was
+/// a fifth of a window request on an image of many tiles.
 fn auditStrictPacketCatalogHeadersDiscardingPayload(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
     resolution_reduction: u8,
     quality_layer_limit: u16,
-) !StrictPacketHeaderAudit {
-    var audit = StrictPacketHeaderAudit{};
-    var assemblies = try assembleStrictPacketCatalogHeaders(
-        allocator,
-        header,
-        catalog,
-        resolution_reduction,
-        quality_layer_limit,
-        false,
-        null,
-        &audit,
-    );
-    defer assemblies.deinit();
-    const assembly_stats = try strictAssemblyStats(assemblies.assemblies[0..assemblies.initialized]);
-    if (assembly_stats.bytes != 0 or audit.retained_payload_bytes != 0) {
+) !u64 {
+    if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
+    const retained_layer_count = if (quality_layer_limit == 0)
+        header.layers
+    else if (quality_layer_limit <= header.layers)
+        quality_layer_limit
+    else
         return CodestreamError.InvalidCodestream;
+
+    if (catalog.parsed_payload_bytes) |payload_bytes| {
+        // The tile's reader already read every header with the state this
+        // would rebuild, so only what that reading does not look at is left.
+        if (try strictHeaderHasEmptyComponent(allocator, header)) return CodestreamError.InvalidCodestream;
+        if (catalog.entries.len != header.packet_count) return CodestreamError.InvalidCodestream;
+        return payload_bytes;
     }
-    return audit;
+
+    var geometries = try StrictComponentGeometrySet.init(allocator, header);
+    defer geometries.deinit();
+    // What setting up the assemblies checks: every component has samples,
+    // and every band that has code-blocks a number of bit-planes.
+    for (0..header.component_count) |component| {
+        const geometry = try geometries.geometryFor(component);
+        if (geometry.width == 0 or geometry.height == 0) return CodestreamError.InvalidCodestream;
+    }
+    for (0..header.component_count) |component| {
+        const geometry = try geometries.geometryFor(component);
+        var checked_band: usize = std.math.maxInt(usize);
+        for (geometry.blocks) |block| {
+            if (block.band_index == checked_band) continue;
+            if (block.band_index >= geometry.bands.len) return CodestreamError.InvalidCodestream;
+            const band = geometry.bands[block.band_index];
+            _ = try bandNominalBitplanesForHeader(header, component, band.kind, band.level, dwtLevelsFromBands(geometry.bands));
+            checked_band = block.band_index;
+        }
+    }
+
+    const persistent_precinct_state = packetCatalogRevisitsPrecincts(catalog.entries);
+    var stateful_groups: ?StrictStatefulPrecinctGroups = if (persistent_precinct_state)
+        try StrictStatefulPrecinctGroups.init(allocator, header)
+    else
+        null;
+    defer if (stateful_groups) |*groups| groups.deinit();
+    // A precinct's groups last until the next precinct's first packet, in
+    // an arena that is reset there.
+    var packet_group_arena = std.heap.ArenaAllocator.init(allocator);
+    defer packet_group_arena.deinit();
+    var state = StrictCatalogEntryState{
+        .group_allocator = if (persistent_precinct_state) allocator else packet_group_arena.allocator(),
+        .packet_group_arena = &packet_group_arena,
+        .use_packet_group_arena = !persistent_precinct_state,
+        .persistent_precinct_state = persistent_precinct_state,
+        .stateful_groups = if (stateful_groups) |*groups| groups else null,
+    };
+    defer state.deinit();
+    var audit = StrictPacketHeaderAudit{};
+    for (catalog.entries) |entry| {
+        try assembleStrictCatalogEntry(header, catalog, &geometries, &.{}, false, retained_layer_count, &audit, &state, entry);
+    }
+    if (audit.packets != header.packet_count) return CodestreamError.InvalidCodestream;
+    if (audit.present_packets + audit.absent_packets != audit.packets) return CodestreamError.InvalidCodestream;
+    if (audit.header_decoded_packets != audit.packets) return CodestreamError.InvalidCodestream;
+    if (audit.retained_payload_bytes != 0) return CodestreamError.InvalidCodestream;
+    return audit.payload_bytes;
+}
+
+/// Whether a component of the tile `header` describes has no samples, which
+/// `setStrictAssemblyExtent` refuses: from the packet plans alone, as
+/// `StrictComponentGeometrySet.init` derives them.
+fn strictHeaderHasEmptyComponent(allocator: std.mem.Allocator, header: TemporaryHeader) !bool {
+    if (header.component_count < 1) return CodestreamError.UnsupportedPayload;
+    const reference_plan = temporaryPacketPlan(header);
+    if (reference_plan.resolution_count != @as(u8, header.levels) + 1) return CodestreamError.InvalidCodestream;
+    var component_plans = try StrictComponentPacketPlans.initWithCoding(
+        allocator,
+        reference_plan,
+        header.component_count,
+        header.layers,
+        header.component_xrsiz[0..header.component_count],
+        header.component_yrsiz[0..header.component_count],
+        componentCodingSliceForHeader(header),
+    );
+    defer component_plans.deinit();
+    for (component_plans.components) |component_plan| {
+        const plan = component_plan.plan;
+        const full = plan.resolutions[plan.resolution_count - 1];
+        if (full.width == 0 or full.height == 0) return true;
+    }
+    return false;
+}
+
+test "the audit of an unselected tile agrees with reading its headers into assemblies" {
+    const allocator = std.testing.allocator;
+    const Reference = struct {
+        /// What the audit was: the walk that fills block assemblies, told
+        /// to keep no payload.
+        fn audit(gpa: std.mem.Allocator, header: TemporaryHeader, catalog: StrictPacketCatalog, reduction: u8, layer_limit: u16) !u64 {
+            var counts = StrictPacketHeaderAudit{};
+            var assemblies = try assembleStrictPacketCatalogHeaders(gpa, header, catalog, reduction, layer_limit, false, null, &counts);
+            defer assemblies.deinit();
+            const stats = try strictAssemblyStats(assemblies.assemblies[0..assemblies.initialized]);
+            if (stats.bytes != 0 or counts.retained_payload_bytes != 0) return CodestreamError.InvalidCodestream;
+            return counts.payload_bytes;
+        }
+    };
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-signed-8bit-multitile.j2c"),
+        @embedFile("testdata/kakadu-97-native-multitile.j2c"),
+        @embedFile("testdata/kakadu-sampled-97-multitile-pltless.j2c"),
+        @embedFile("testdata/kakadu-sampled-97-multitile.j2c"),
+        @embedFile("testdata/kakadu-tile-coc-qcc-pltless.j2c"),
+        @embedFile("testdata/kakadu-tile-coc-qcc-rparts-pltless.j2c"),
+        @embedFile("testdata/kakadu-tile-coc-qcc-rparts.j2c"),
+        @embedFile("testdata/kakadu-empty-tail-layers-tiles.j2c"),
+        @embedFile("testdata/kakadu-rpcl-420-multitile-pltless.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc-pltless.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-tile-qcd-lrcp.j2c"),
+        @embedFile("testdata/kakadu-rlcp-poc-tileparts.j2c"),
+        @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/grok-resolution-tileparts-pltless.jp2"),
+        @embedFile("testdata/grok-tile-level-plt.jp2"),
+        @embedFile("testdata/kakadu-roi-ict-tiles.jp2"),
+        @embedFile("testdata/kakadu-sampled-poc-resolution-tileparts.j2c"),
+        @embedFile("testdata/kakadu-mixed-transform-tile.j2c"),
+        @embedFile("testdata/kakadu-five-component-ict-tiles.j2c"),
+        @embedFile("testdata/kakadu-12bit-gray-97-tiles.jp2"),
+        @embedFile("testdata/kakadu-97-narrow-tiles.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-empty-resolution.jp2"),
+        @embedFile("testdata/kakadu-97-tile-origin-empty-resolution.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-signed-sampled-multitile.j2c"),
+        @embedFile("testdata/kakadu-multipart-tlm.jp2"),
+        @embedFile("testdata/kakadu-poc-multipart-ppm.jp2"),
+        @embedFile("testdata/kakadu-poc-multipart-ppt.jp2"),
+        @embedFile("testdata/kakadu-native-ppm-poc-multitile.jp2"),
+        @embedFile("testdata/kakadu-native-ppt-pltless.jp2"),
+        @embedFile("testdata/kakadu-poc-layer-tileparts.jp2"),
+    };
+    // A Debug build walks the headers some forty times slower.
+    const rounds: usize = if (builtin.mode == .debug) 10 else 60;
+    var prng = std.Random.DefaultPrng.init(0x6175_6469);
+    const random = prng.random();
+    var accepted: usize = 0;
+    var refused: usize = 0;
+    var refused_headers: usize = 0;
+    var already_read: usize = 0;
+    var read_here: usize = 0;
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const first_sot = std.mem.indexOfPos(u8, fixture, soc, "\xff\x90") orelse return error.TestUnexpectedResult;
+        const bytes = try allocator.dupe(u8, fixture[soc..]);
+        defer allocator.free(bytes);
+        // The stream as it is, then with a few bytes changed: anywhere
+        // after SOC in one round (sizes, sampling, coding and quantization
+        // of the main header), at or after the first tile-part in the next
+        // (tile-part headers, packet lengths, packets).
+        for (0..rounds) |round| {
+            @memcpy(bytes, fixture[soc..]);
+            if (round != 0) {
+                const first: usize = if (round % 2 == 0) 2 else first_sot - soc;
+                for (0..random.intRangeAtMost(usize, 1, 3)) |_| {
+                    const at = random.intRangeLessThan(usize, first, bytes.len);
+                    bytes[at] = switch (random.uintLessThan(u8, 4)) {
+                        0 => bytes[at] ^ (@as(u8, 1) << random.int(u3)),
+                        1 => 0xff,
+                        2 => 0,
+                        else => random.int(u8),
+                    };
+                }
+            }
+            var header = readStrictNativeCodestreamMetadata(allocator, bytes) catch continue;
+            defer header.deinit();
+            if (header.tile_width == 0 and header.tile_height == 0) continue;
+            var context = readStrictMultiTileContext(allocator, bytes, header) catch continue;
+            defer context.deinit();
+            var tile_index: u32 = 0;
+            while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
+                const tile = context.grid.tile(tile_index) catch continue;
+                const tile_header = context.tileHeader(header, tile) catch continue;
+                const tile_plan = temporaryPacketPlan(tile_header);
+                var effective_poc_records: std.ArrayList(poc.Record) = .empty;
+                defer effective_poc_records.deinit(allocator);
+                const tile_poc_records = context.appendEffectivePocRecords(allocator, tile_index, &effective_poc_records) catch continue;
+                var catalog = readStrictMultiTilePacketCatalogForTile(
+                    allocator,
+                    bytes,
+                    context.spans.items,
+                    @intCast(tile_index),
+                    tile_header,
+                    tile_plan,
+                    header.layers,
+                    header.progression,
+                    tile_poc_records,
+                    context.main_header.packet_markers,
+                    if (context.main_header.plm_lengths) |lengths| lengths else null,
+                    if (context.main_header.ppm_headers) |headers| headers else null,
+                    true,
+                ) catch continue;
+                defer catalog.deinit();
+                if (catalog.parsed_payload_bytes != null) already_read += 1 else read_here += 1;
+                for ([_]u8{ 0, 1, tile_header.levels, tile_header.levels +| 1 }) |reduction| {
+                    for ([_]u16{ 0, 1, header.layers, header.layers +| 1 }) |layer_limit| {
+                        const actual = auditStrictPacketCatalogHeadersDiscardingPayload(allocator, tile_header, catalog, reduction, layer_limit);
+                        if (Reference.audit(allocator, tile_header, catalog, reduction, layer_limit)) |expected| {
+                            try std.testing.expectEqual(expected, try actual);
+                            accepted += 1;
+                        } else |err| {
+                            try std.testing.expectError(err, actual);
+                            refused += 1;
+                            if (reduction <= tile_header.levels and layer_limit <= header.layers) refused_headers += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Both ways of auditing must be common, and so must tiles the audit
+    // refuses for their packet headers: asking for too much reduction or
+    // too many layers, as seven calls in sixteen do, is refused before any
+    // header is read.
+    try std.testing.expect(already_read > 50 * rounds and read_here > 10 * rounds);
+    try std.testing.expect(accepted > 500 * rounds and refused > 400 * rounds);
+    try std.testing.expect(refused_headers > 10 * rounds);
 }
 
 fn assembleStrictPacketCatalogHeaders(
@@ -12746,12 +12970,20 @@ fn buildStrictPacketAuditBandGroup(
     }
     const decoded = try allocator.alloc(t2.DecodedPacketBlock, leaf_count);
     errdefer allocator.free(decoded);
+    const segment_storage: []u64 = if (code_block_style.bypass or code_block_style.terminate_all or
+        code_block_style.high_throughput or code_block_style.mixed)
+        try allocator.alloc(u64, try std.math.mul(usize, leaf_count, t2.max_block_segments))
+    else
+        &.{};
+    errdefer allocator.free(segment_storage);
+    t2.bindSegmentLengths(decoded, segment_storage);
 
     return .{
         .source_indexes = source_indexes,
         .locations = locations,
         .reader_state = reader_state,
         .decoded = decoded,
+        .segment_storage = segment_storage,
         .max_zero_bitplanes = try bandNominalBitplanesForHeader(header, component, band.kind, band.level, levels),
     };
 }
@@ -12871,6 +13103,8 @@ fn buildRpclPacketReaderBandGroup(
     errdefer reader_state.deinit();
     const decoded = try allocator.alloc(t2.DecodedPacketBlock, leaf_count);
     errdefer allocator.free(decoded);
+    // These packets are read without BYPASS, TERMALL or HT segments.
+    t2.bindSegmentLengths(decoded, &.{});
     const payloads = try allocator.alloc(?[]const u8, leaf_count);
     errdefer allocator.free(payloads);
 
@@ -14822,6 +15056,7 @@ fn readStrictMultiTileTilePartPacketCatalog(
 
     var cursor = span.sod + 2;
     var packet_sequence: u16 = @truncate(span.first_packet);
+    var parsed_payload_bytes: ?u64 = null;
     if (span.missing_plt) {
         if (has_packed_headers) {
             var packed_header_cursor: usize = 0;
@@ -14869,6 +15104,7 @@ fn readStrictMultiTileTilePartPacketCatalog(
                 return CodestreamError.InvalidCodestream;
             }
         } else {
+            var payload_total: u64 = 0;
             var sequence_index: usize = 0;
             while (cursor < span.end and sequence_index < sequence.len) : (sequence_index += 1) {
                 const packet = sequence[sequence_index];
@@ -14912,11 +15148,13 @@ fn readStrictMultiTileTilePartPacketCatalog(
                     .body_offset = if (split) body_start else 0,
                     .body_length = if (split) @intCast(packet_span.payload_length) else 0,
                 });
+                payload_total = try std.math.add(u64, payload_total, packet_span.payload_length);
                 cursor = packet_end;
             }
             if (span.packet_count_known and sequence_index != sequence.len) {
                 return CodestreamError.InvalidCodestream;
             }
+            parsed_payload_bytes = payload_total;
         }
     } else {
         var packed_header_cursor: usize = 0;
@@ -14997,6 +15235,7 @@ fn readStrictMultiTileTilePartPacketCatalog(
             .entries = owned_entries,
             .packet_bytes = @constCast(bytes),
             .owns_packet_bytes = false,
+            .parsed_payload_bytes = parsed_payload_bytes,
         };
     }
     const owned_packet_bytes = try packet_bytes.toOwnedSlice(allocator);
@@ -15004,6 +15243,7 @@ fn readStrictMultiTileTilePartPacketCatalog(
         .allocator = allocator,
         .entries = owned_entries,
         .packet_bytes = owned_packet_bytes,
+        .parsed_payload_bytes = parsed_payload_bytes,
     };
 }
 
@@ -15094,6 +15334,8 @@ fn readStrictMultiTilePacketCatalogForTileAs(
     defer stateful.deinit();
     var tile_sequence: ?[]packet_plan.Packet = null;
     defer if (tile_sequence) |sequence| allocator.free(sequence);
+    // Stays set while every part read its packet headers to delimit them.
+    var parsed_payload_bytes: ?u64 = 0;
     for (spans) |span| {
         if (span.tile_index != tile_index) continue;
         if (span.packet_count_known and span.first_packet != expected_first_packet) {
@@ -15145,6 +15387,10 @@ fn readStrictMultiTilePacketCatalogForTileAs(
         }
         expected_first_packet = try std.math.add(usize, expected_first_packet, part.entries.len);
         part_count += 1;
+        parsed_payload_bytes = if (parsed_payload_bytes) |total|
+            (if (part.parsed_payload_bytes) |part_bytes| try std.math.add(u64, total, part_bytes) else null)
+        else
+            null;
     }
     // A tile-level PLT or PPT that outlives its tile is an overrun.
     if (plt_carry.items.len != 0) return CodestreamError.InvalidCodestream;
@@ -15170,6 +15416,7 @@ fn readStrictMultiTilePacketCatalogForTileAs(
             .entries = owned_entries,
             .packet_bytes = @constCast(bytes),
             .owns_packet_bytes = false,
+            .parsed_payload_bytes = parsed_payload_bytes,
         };
     }
     const owned_packet_bytes = try packet_bytes.toOwnedSlice(allocator);
@@ -15177,6 +15424,7 @@ fn readStrictMultiTilePacketCatalogForTileAs(
         .allocator = allocator,
         .entries = owned_entries,
         .packet_bytes = owned_packet_bytes,
+        .parsed_payload_bytes = parsed_payload_bytes,
     };
 }
 
@@ -16084,7 +16332,7 @@ fn decodeStrictMultiTilePlanarToSink(
         defer catalog.deinit();
 
         if (!window.includes(tile_index, tile.rect)) {
-            const audit = try auditStrictPacketCatalogHeadersDiscardingPayload(
+            const discarded = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
                 tile_header,
                 catalog,
@@ -16092,7 +16340,7 @@ fn decodeStrictMultiTilePlanarToSink(
                 options.quality_layer_limit,
             );
             if (timings) |value| {
-                value.packet_catalog_payload_bytes_discarded += audit.payload_bytes;
+                value.packet_catalog_payload_bytes_discarded += discarded;
                 value.packet_catalog_ns += elapsedNs(catalog_start);
             }
             continue;
@@ -16813,7 +17061,7 @@ fn decodeStrictMultiTileImageToSink(
         if (timings) |t| t.packet_catalog_scan_ns += header_start - catalog_start;
 
         if (!window.includes(tile_index, tile.rect)) {
-            const audit = try auditStrictPacketCatalogHeadersDiscardingPayload(
+            const discarded = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
                 tile_header,
                 catalog,
@@ -16821,7 +17069,7 @@ fn decodeStrictMultiTileImageToSink(
                 options.quality_layer_limit,
             );
             if (timings) |value| {
-                value.packet_catalog_payload_bytes_discarded += audit.payload_bytes;
+                value.packet_catalog_payload_bytes_discarded += discarded;
                 value.packet_catalog_header_ns += elapsedNs(header_start);
                 value.packet_catalog_ns += elapsedNs(catalog_start);
             }
@@ -22822,22 +23070,89 @@ fn validateStrictTlmEntry(entries: []const TlmEntry, tile_part_index: usize, til
     if (entry.tile_index != tile_index or entry.psot != psot) return CodestreamError.InvalidCodestream;
 }
 
+/// Where the packet in `bytes[start..end]` has its EPH marker, if any.
+/// An SOP marker inside it, or a second EPH, is an error.
 fn packetEphOffsetRejectingSop(bytes: []const u8, start: usize, end: usize) !?usize {
     var eph_offset: ?usize = null;
+    // Whole vectors of marker starts first, as the JP2 reader's scan of the
+    // same name does: only an 0xFF before 0x91 (SOP) or 0x92 (EPH) matters,
+    // and coded data has 0xFF bytes often enough that stopping at each one
+    // made this walk over every packet of a lossless image twice as slow as
+    // the scan.
+    const lanes = 32;
+    const Bytes = @Vector(lanes, u8);
     var cursor = start;
-    while (cursor + 1 < end) {
-        const searchable = bytes[cursor .. end - 1];
-        const relative = std.mem.indexOfScalar(u8, searchable, 0xff) orelse break;
-        const offset = cursor + relative;
-        const marker = readU16Be(bytes, offset);
-        if (marker == @backingInt(Marker.sop)) return CodestreamError.InvalidCodestream;
-        if (marker == @backingInt(Marker.eph)) {
-            if (eph_offset != null) return CodestreamError.InvalidCodestream;
-            eph_offset = offset;
+    while (cursor + lanes < end) : (cursor += lanes) {
+        const first: Bytes = bytes[cursor..][0..lanes].*;
+        const second: Bytes = bytes[cursor + 1 ..][0..lanes].*;
+        const candidates = (first == @as(Bytes, @splat(0xff))) &
+            ((second == @as(Bytes, @splat(0x91))) | (second == @as(Bytes, @splat(0x92))));
+        var mask: u32 = @bitCast(candidates);
+        while (mask != 0) : (mask &= mask - 1) {
+            try checkPacketMarkerAt(bytes, cursor + @ctz(mask), &eph_offset);
         }
-        cursor = offset + 1;
+    }
+    while (cursor + 1 < end) : (cursor += 1) {
+        if (bytes[cursor] == 0xff) try checkPacketMarkerAt(bytes, cursor, &eph_offset);
     }
     return eph_offset;
+}
+
+fn checkPacketMarkerAt(bytes: []const u8, offset: usize, eph_offset: *?usize) !void {
+    const marker = readU16Be(bytes, offset);
+    if (marker == @backingInt(Marker.sop)) return CodestreamError.InvalidCodestream;
+    if (marker == @backingInt(Marker.eph)) {
+        if (eph_offset.* != null) return CodestreamError.InvalidCodestream;
+        eph_offset.* = offset;
+    }
+}
+
+test "packet marker scan finds SOP and EPH as a search from one 0xFF to the next does" {
+    const reference = struct {
+        fn scan(bytes: []const u8, start: usize, end: usize) !?usize {
+            var eph_offset: ?usize = null;
+            var cursor = start;
+            while (cursor + 1 < end) {
+                const searchable = bytes[cursor .. end - 1];
+                const relative = std.mem.indexOfScalar(u8, searchable, 0xff) orelse break;
+                const offset = cursor + relative;
+                const marker = readU16Be(bytes, offset);
+                if (marker == @backingInt(Marker.sop)) return CodestreamError.InvalidCodestream;
+                if (marker == @backingInt(Marker.eph)) {
+                    if (eph_offset != null) return CodestreamError.InvalidCodestream;
+                    eph_offset = offset;
+                }
+                cursor = offset + 1;
+            }
+            return eph_offset;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x7a32_6b70);
+    const random = prng.random();
+    var payload: [200]u8 = undefined;
+    var found: usize = 0;
+    var failed: usize = 0;
+    for (0..40_000) |round| {
+        // Marker bytes thick in one half of the rounds and thin in the
+        // other, so both no marker, one EPH and the errors are common.
+        const span: u8 = if (round % 2 == 0) 64 else 255;
+        for (&payload) |*byte| byte.* = switch (random.uintLessThan(u8, span)) {
+            0...3 => 0xff,
+            4 => 0x91,
+            5, 6 => 0x92,
+            else => random.int(u8),
+        };
+        const start = random.uintLessThan(usize, 40);
+        const end = start + random.uintLessThan(usize, payload.len - start + 1);
+        if (reference.scan(&payload, start, end)) |expected| {
+            try std.testing.expectEqual(expected, try packetEphOffsetRejectingSop(&payload, start, end));
+            if (expected != null) found += 1;
+        } else |err| {
+            try std.testing.expectError(err, packetEphOffsetRejectingSop(&payload, start, end));
+            failed += 1;
+        }
+    }
+    try std.testing.expect(found > 2000 and failed > 2000);
 }
 
 fn appendStrictSodPackets(
@@ -25148,8 +25463,21 @@ fn buildRpclBlockIndex(
         resolution_blocks[fill[resolution]] = block_index;
         fill[resolution] += 1;
     }
-    const band_precincts = try allocator.alloc(packet_plan.Rect, bands.len);
-    defer allocator.free(band_precincts);
+    // A band's part of a precinct is a column range that depends on the
+    // precinct's column alone and a row range that depends on its row alone,
+    // both moving right and down with it. So a block finds the precincts it
+    // meets by two searches instead of every precinct trying every block of
+    // its resolution, which for a tile of many precincts was most of the
+    // time of reading the tile's packet headers. `band_slots` maps a band to
+    // its place among its resolution's bands.
+    const band_slots = try allocator.alloc(usize, bands.len);
+    defer allocator.free(band_slots);
+    var precinct_rects: std.ArrayList(packet_plan.Rect) = .empty;
+    defer precinct_rects.deinit(allocator);
+    var hits: std.ArrayList(RpclBlockIndexHit) = .empty;
+    defer hits.deinit(allocator);
+    var cell_ends: std.ArrayList(usize) = .empty;
+    defer cell_ends.deinit(allocator);
     var selected: std.ArrayList(usize) = .empty;
     defer selected.deinit(allocator);
 
@@ -25157,39 +25485,165 @@ fn buildRpclBlockIndex(
     while (resolution_index < plan.resolution_count) : (resolution_index += 1) {
         const resolution = plan.resolutions[resolution_index];
         const members = resolution_blocks[resolution_starts[resolution_index]..resolution_starts[@as(usize, resolution_index) + 1]];
-        var precinct_index: u64 = 0;
-        while (precinct_index < resolution.precincts) : (precinct_index += 1) {
+        const precinct_count = std.math.cast(usize, resolution.precincts) orelse return CodestreamError.InvalidCodestream;
+        const columns: usize = resolution.precincts_x;
+        var slot_count: usize = 0;
+        for (bands, 0..) |band, band_index| {
+            if (try t2.bandResolutionIndex(levels, band) != resolution_index) continue;
+            band_slots[band_index] = slot_count;
+            slot_count += 1;
+        }
+        // Every precinct's part of every band, in the order the walk over
+        // precincts asked for them, so the same geometry fails the same way.
+        try precinct_rects.resize(allocator, try std.math.mul(usize, precinct_count, slot_count));
+        for (0..precinct_count) |precinct| {
             const packet = packet_plan.Packet{
                 .sequence = 0,
                 .resolution = resolution_index,
-                .precinct_x = @intCast(precinct_index % resolution.precincts_x),
-                .precinct_y = @intCast(precinct_index / resolution.precincts_x),
-                .precinct_index = precinct_index,
+                .precinct_x = @intCast(precinct % columns),
+                .precinct_y = @intCast(precinct / columns),
+                .precinct_index = precinct,
                 .component = 0,
                 .layer = 0,
             };
             for (bands, 0..) |band, band_index| {
                 if (try t2.bandResolutionIndex(levels, band) != resolution_index) continue;
-                band_precincts[band_index] = try t2.bandPrecinctRect(plan, packet, band);
+                precinct_rects.items[precinct * slot_count + band_slots[band_index]] = try t2.bandPrecinctRect(plan, packet, band);
             }
+        }
+
+        if (rpclPrecinctRectsAreAGrid(precinct_rects.items, precinct_count, columns, slot_count)) {
+            const rows = precinct_count / columns;
+            hits.clearRetainingCapacity();
+            try cell_ends.resize(allocator, precinct_count);
+            @memset(cell_ends.items, 0);
+            for (members) |block_index| {
+                const block_rect = block_rects[block_index];
+                if (block_rect.width == 0 or block_rect.height == 0) continue;
+                const slot = band_slots[blocks[block_index].band_index];
+                const block_right = @as(u64, block_rect.x) + block_rect.width;
+                const block_bottom = @as(u64, block_rect.y) + block_rect.height;
+                // The first row and column whose band part ends past the
+                // block's start; the walk stops at the first that starts at
+                // or past the block's end.
+                var row = rpclFirstPrecinctPast(precinct_rects.items, slot, slot_count * columns, rows, block_rect.y, .vertical);
+                while (row < rows) : (row += 1) {
+                    const row_rect = precinct_rects.items[row * columns * slot_count + slot];
+                    if (row_rect.y >= block_bottom) break;
+                    var column = rpclFirstPrecinctPast(precinct_rects.items, slot, slot_count, columns, block_rect.x, .horizontal);
+                    while (column < columns) : (column += 1) {
+                        const precinct = row * columns + column;
+                        const rect = precinct_rects.items[precinct * slot_count + slot];
+                        if (rect.x >= block_right) break;
+                        if (!packet_plan.rectsIntersect(rect, block_rect)) continue;
+                        try hits.append(allocator, .{ .precinct = precinct, .block = block_index });
+                        cell_ends.items[precinct] += 1;
+                    }
+                }
+            }
+            // Blocks went in ascending order, so a stable split by precinct
+            // leaves each precinct's blocks ascending too.
+            var total: usize = 0;
+            for (cell_ends.items) |*end| {
+                total += end.*;
+                end.* = total - end.*;
+            }
+            try selected.resize(allocator, hits.items.len);
+            for (hits.items) |hit| {
+                selected.items[cell_ends.items[hit.precinct]] = hit.block;
+                cell_ends.items[hit.precinct] += 1;
+            }
+            var start: usize = 0;
+            for (cell_ends.items, 0..) |end, precinct| {
+                var component: u16 = 0;
+                while (component < component_count) : (component += 1) {
+                    const cell = try index.cell(resolution_index, precinct, component);
+                    try cell.indexes.appendSlice(allocator, selected.items[start..end]);
+                }
+                start = end;
+            }
+            continue;
+        }
+
+        // Not a grid: every precinct tries every block of the resolution.
+        for (0..precinct_count) |precinct| {
             selected.clearRetainingCapacity();
             for (members) |block_index| {
-                const precinct = band_precincts[blocks[block_index].band_index];
-                if (precinct.width == 0 or precinct.height == 0) continue;
-                if (packet_plan.rectsIntersect(precinct, block_rects[block_index])) {
+                const rect = precinct_rects.items[precinct * slot_count + band_slots[blocks[block_index].band_index]];
+                if (rect.width == 0 or rect.height == 0) continue;
+                if (packet_plan.rectsIntersect(rect, block_rects[block_index])) {
                     try selected.append(allocator, block_index);
                 }
             }
 
             var component: u16 = 0;
             while (component < component_count) : (component += 1) {
-                const cell = try index.cell(resolution_index, precinct_index, component);
+                const cell = try index.cell(resolution_index, precinct, component);
                 try cell.indexes.appendSlice(allocator, selected.items);
             }
         }
     }
 
     return index;
+}
+
+const RpclBlockIndexHit = struct { precinct: usize, block: usize };
+
+/// Whether each band's parts of a resolution's precincts (`rects`, by
+/// precinct and then by band) are the product of one column range per
+/// precinct column and one row range per precinct row, with the ranges'
+/// starts and ends never moving back from one column or row to the next.
+/// `bandPrecinctRect` makes them so; the block index checks rather than
+/// assumes it.
+fn rpclPrecinctRectsAreAGrid(rects: []const packet_plan.Rect, precinct_count: usize, columns: usize, slot_count: usize) bool {
+    if (columns == 0 or precinct_count % columns != 0) return false;
+    const rows = precinct_count / columns;
+    for (0..slot_count) |slot| {
+        for (0..rows) |row| {
+            const left = rects[row * columns * slot_count + slot];
+            for (0..columns) |column| {
+                const top = rects[column * slot_count + slot];
+                const rect = rects[(row * columns + column) * slot_count + slot];
+                if (rect.x != top.x or rect.width != top.width or rect.y != left.y or rect.height != left.height) return false;
+            }
+        }
+        for (1..columns) |column| {
+            const before = rects[(column - 1) * slot_count + slot];
+            const rect = rects[column * slot_count + slot];
+            if (rect.x < before.x or @as(u64, rect.x) + rect.width < @as(u64, before.x) + before.width) return false;
+        }
+        for (1..rows) |row| {
+            const before = rects[(row - 1) * columns * slot_count + slot];
+            const rect = rects[row * columns * slot_count + slot];
+            if (rect.y < before.y or @as(u64, rect.y) + rect.height < @as(u64, before.y) + before.height) return false;
+        }
+    }
+    return true;
+}
+
+/// The first of `count` precinct columns (or rows) of a band whose part of
+/// the band ends past `start`, or `count`. `rects[slot + index * stride]` is
+/// the band's part of the `index`-th one; the ends never move back.
+fn rpclFirstPrecinctPast(
+    rects: []const packet_plan.Rect,
+    slot: usize,
+    stride: usize,
+    count: usize,
+    start: u32,
+    comptime axis: enum { horizontal, vertical },
+) usize {
+    var low: usize = 0;
+    var high: usize = count;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const rect = rects[slot + middle * stride];
+        const end = switch (axis) {
+            .horizontal => @as(u64, rect.x) + rect.width,
+            .vertical => @as(u64, rect.y) + rect.height,
+        };
+        if (end > start) high = middle else low = middle + 1;
+    }
+    return low;
 }
 
 test "RPCL block index selects what the per-precinct block scan selects" {
@@ -25201,16 +25655,84 @@ test "RPCL block index selects what the per-precinct block scan selects" {
         .{ .x0 = 1, .y0 = 0, .x1 = 130, .y1 = 97, .levels = 3, .block = 16, .precinct = 32 },
         .{ .x0 = 0, .y0 = 5, .x1 = 77, .y1 = 200, .levels = 6, .block = 64, .precinct = 32768 },
     };
-    for (cases) |case| {
+    var prng = std.Random.DefaultPrng.init(0x7270_636c);
+    const random = prng.random();
+    var compared: usize = 0;
+    var many_precincts: usize = 0;
+    // The scan this compares with is slow in a Debug build.
+    const random_rounds: usize = if (builtin.mode == .debug) 40 else 300;
+    for (0..cases.len + random_rounds) |round| {
+        // The fixed cases, then random tiles: any origin, sizes from one
+        // sample up, precincts from the smallest to larger than the tile,
+        // a different one on each axis and at each resolution.
         var precincts: [7]packet_plan.Precinct = undefined;
-        for (&precincts) |*precinct| precinct.* = .{ .width = case.precinct, .height = case.precinct };
-        const plan = try packet_plan.rpclTileRegion(case.x0, case.y0, case.x1, case.y1, case.levels, 2, 1, precincts[0 .. @as(usize, case.levels) + 1]);
-        const bands = try makeBandsForPacketPlan(allocator, plan, case.levels);
+        const case: Case = if (round < cases.len) fixed: {
+            for (&precincts) |*precinct| precinct.* = .{ .width = cases[round].precinct, .height = cases[round].precinct };
+            break :fixed cases[round];
+        } else random_case: {
+            for (&precincts) |*precinct| precinct.* = .{
+                .width = @as(u32, 1) << random.intRangeAtMost(u5, 1, 7),
+                .height = @as(u32, 1) << random.intRangeAtMost(u5, 1, 7),
+            };
+            const x0 = random.uintLessThan(u32, 300);
+            const y0 = random.uintLessThan(u32, 300);
+            break :random_case .{
+                .x0 = x0,
+                .y0 = y0,
+                .x1 = x0 + random.intRangeAtMost(u32, 1, 200),
+                .y1 = y0 + random.intRangeAtMost(u32, 1, 200),
+                .levels = random.uintLessThan(u8, 6),
+                .block = @as(usize, 4) << random.uintLessThan(u3, 4),
+                .precinct = 0,
+            };
+        };
+        // A random tile may have no valid layout; the fixed ones all have.
+        const plan = packet_plan.rpclTileRegion(case.x0, case.y0, case.x1, case.y1, case.levels, 2, 1, precincts[0 .. @as(usize, case.levels) + 1]) catch |err| {
+            if (round < cases.len) return err;
+            continue;
+        };
+        const bands = makeBandsForPacketPlan(allocator, plan, case.levels) catch |err| {
+            if (round < cases.len) return err;
+            continue;
+        };
         defer allocator.free(bands);
-        const blocks = try makeCodeBlocksForPacketPlan(allocator, bands, case.block, case.block, plan);
+        const blocks = makeCodeBlocksForPacketPlan(allocator, bands, case.block, case.block, plan) catch |err| {
+            if (round < cases.len) return err;
+            continue;
+        };
         defer allocator.free(blocks);
-        var index = try buildRpclBlockIndex(allocator, plan, 2, case.levels, bands, blocks);
+        var index = buildRpclBlockIndex(allocator, plan, 2, case.levels, bands, blocks) catch |err| {
+            // Then the scan of some precinct fails the same way.
+            if (round < cases.len) return err;
+            var scan_failed = false;
+            var failed_resolution: u8 = 0;
+            while (failed_resolution < plan.resolution_count and !scan_failed) : (failed_resolution += 1) {
+                const resolution = plan.resolutions[failed_resolution];
+                var precinct_index: u64 = 0;
+                while (precinct_index < resolution.precincts) : (precinct_index += 1) {
+                    const packet = packet_plan.Packet{
+                        .sequence = 0,
+                        .resolution = failed_resolution,
+                        .precinct_x = @intCast(precinct_index % resolution.precincts_x),
+                        .precinct_y = @intCast(precinct_index / resolution.precincts_x),
+                        .precinct_index = precinct_index,
+                        .component = 0,
+                        .layer = 0,
+                    };
+                    if (t2.collectRpclCodeBlockIndexes(allocator, plan, packet, case.levels, bands, blocks)) |expected| {
+                        allocator.free(expected);
+                    } else |scan_err| {
+                        try std.testing.expectEqual(err, scan_err);
+                        scan_failed = true;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expect(scan_failed);
+            continue;
+        };
         defer index.deinit();
+        compared += 1;
 
         var resolution_index: u8 = 0;
         while (resolution_index < plan.resolution_count) : (resolution_index += 1) {
@@ -25233,8 +25755,12 @@ test "RPCL block index selects what the per-precinct block scan selects" {
                     try std.testing.expectEqualSlices(usize, expected, cell.indexes.items);
                 }
             }
+            if (resolution.precincts_x > 2 and resolution.precincts > 2 * @as(u64, resolution.precincts_x)) many_precincts += 1;
         }
     }
+    // Most random tiles have a layout, and many resolutions several rows
+    // and columns of precincts.
+    try std.testing.expect(compared > random_rounds / 2 and many_precincts > random_rounds / 2);
 }
 
 /// Rate-distortion data for global PCRD (ISO 15444-1 J.14): per-block

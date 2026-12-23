@@ -299,11 +299,14 @@ const TilePacketReaderBandGroup = struct {
     reader_state: t2.PrecinctPacketReaderState,
     locations: []t2.PacketBlockLocation,
     decoded: []t2.DecodedPacketBlock,
+    /// The segment lengths of `decoded`.
+    segment_storage: []u64,
     payloads: []?[]const u8,
     max_zero_bitplanes: u8,
 
     fn deinit(self: *TilePacketReaderBandGroup, allocator: std.mem.Allocator) void {
         allocator.free(self.payloads);
+        allocator.free(self.segment_storage);
         allocator.free(self.decoded);
         allocator.free(self.locations);
         self.reader_state.deinit();
@@ -4256,6 +4259,9 @@ fn initTilePacketReaderBandGroup(
     const decoded = try allocator.alloc(t2.DecodedPacketBlock, encoded.len);
     var decoded_moved = false;
     errdefer if (!decoded_moved) allocator.free(decoded);
+    const segment_storage = try allocator.alloc(u64, try std.math.mul(usize, encoded.len, t2.max_block_segments));
+    errdefer if (!decoded_moved) allocator.free(segment_storage);
+    t2.bindSegmentLengths(decoded, segment_storage);
 
     const payloads = try allocator.alloc(?[]const u8, encoded.len);
     var payloads_moved = false;
@@ -4300,6 +4306,7 @@ fn initTilePacketReaderBandGroup(
         .reader_state = reader_state,
         .locations = locations,
         .decoded = decoded,
+        .segment_storage = segment_storage,
         .payloads = payloads,
         .max_zero_bitplanes = max_zero_bitplanes,
     };
