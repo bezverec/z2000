@@ -126,6 +126,11 @@ pub const State = struct {
 };
 
 /// The Ccap15 word of an HTJ2K CAP marker (ITU-T T.814 Table A.2).
+///
+/// Bit 11 (HETEROGENEOUS, T.814 8.5) is not read: a codestream that leaves
+/// it clear and still has a PPT marker segment, or a functional marker
+/// segment in a tile-part header, decodes. `kdu_makeppm -ppt` of Kakadu
+/// 8.4.1 writes such streams, and so did this writer up to 0.3.0-rc.1.
 pub const HighThroughput = struct {
     ccap15: u16,
 

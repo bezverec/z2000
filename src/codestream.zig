@@ -1730,7 +1730,7 @@ fn wideComponentwiseMainHeaderBytes(
     if (encode_options.high_throughput) {
         var magnitude_bits: u8 = 0;
         for (quantizations) |quantization| magnitude_bits = @max(magnitude_bits, std.mem.max(u8, &quantization.bitplanes));
-        try appendHighThroughputCap(allocator, &out, magnitude_bits, false);
+        try appendHighThroughputCap(allocator, &out, magnitude_bits, false, highThroughputIsHeterogeneous(encode_options));
     }
     const two_byte_selector = component_count > 256;
     try appendCod(allocator, &out, levels, encode_options);
@@ -24460,25 +24460,46 @@ fn appendSizAndCapabilities(
     if (options.high_throughput) siz.rsiz = profile_signaling.rsiz_cap_present;
     try appendSizForComponents(allocator, out, siz);
     if (options.high_throughput) {
-        try appendHighThroughputCap(allocator, out, magnitude_bits, options.transform == .irreversible_9_7);
+        try appendHighThroughputCap(
+            allocator,
+            out,
+            magnitude_bits,
+            options.transform == .irreversible_9_7,
+            highThroughputIsHeterogeneous(options),
+        );
     }
 }
 
+/// Whether an HT codestream written with `options` is outside the
+/// HOMOGENEOUS set (T.814 8.5): that set has no PPT marker segment and no
+/// functional marker segment in a tile-part header, of which this writer
+/// has one, the POC of `poc_in_tile_header`.
+fn highThroughputIsHeterogeneous(options: LosslessOptions) bool {
+    return options.ppt or options.poc_in_tile_header;
+}
+
 /// CAP with Pcap bit 17 (Part 15) and its Ccap15 word (T.814 A.3): every
-/// code-block HT (HTONLY) with one HT set (SINGLEHT), the same in every
-/// tile (HOMOGENEOUS), no RGN, reversible transforms only (HTREV) unless
-/// `irreversible` (HTIRV, bit 5), and the smallest MAGB set (Table 4) whose
-/// bound B reaches `magnitude_bound`.
-fn appendHighThroughputCap(allocator: std.mem.Allocator, out: *std.ArrayList(u8), magnitude_bound: u8, irreversible: bool) !void {
+/// code-block HT (HTONLY) with one HT set (SINGLEHT), no RGN, HOMOGENEOUS
+/// unless `heterogeneous` (bit 11), reversible transforms only (HTREV)
+/// unless `irreversible` (HTIRV, bit 5), and the smallest MAGB set
+/// (Table 4) whose bound B reaches `magnitude_bound`.
+fn appendHighThroughputCap(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    magnitude_bound: u8,
+    irreversible: bool,
+    heterogeneous: bool,
+) !void {
     var magnitude_set: u16 = 0;
     while (magnitude_set < 31 and
         (profile_signaling.HighThroughput{ .ccap15 = magnitude_set }).magnitudeBound() < magnitude_bound) : (magnitude_set += 1)
     {}
     const htirv: u16 = 0x0020;
+    const het: u16 = 0x0800;
     try appendMarker(allocator, out, .cap);
     try appendU16Be(allocator, out, 8);
     try appendU32Be(allocator, out, profile_signaling.pcap_part15);
-    try appendU16Be(allocator, out, magnitude_set | if (irreversible) htirv else 0);
+    try appendU16Be(allocator, out, magnitude_set | (if (irreversible) htirv else 0) | (if (heterogeneous) het else 0));
 }
 
 /// A bound on the magnitude bits of reversible bands of `depth`-bit

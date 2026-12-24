@@ -1289,13 +1289,18 @@ What is left, in the order of expected gain:
 - `decode-temp-jp2` has no `--reduce`, so the CLI cannot show these
   requests; the timings above come from an in-process harness.
 
-Found on the way and still open: `kdu_makeppm -ppt` output of a
-multi-layer RPCL stream with PLT, SOP, and EPH in resolution tile-parts,
-and of a single-part HT stream with `-eph`, is rejected with
-InvalidCodestream, while Kakadu 8.4.1 decodes both to its decode of the
-source (`kdu_compress Stiles={64,64} ORGgen_plt=yes Cuse_sop=yes
-Cuse_eph=yes Clayers=3 ORGtparts=R Corder=RPCL`, then `kdu_makeppm in
-out -ppt`). The PPT stream made from a PLT-less source decodes.
+Noted here on 2026-12-23 as a gap and withdrawn on 2026-12-24:
+`kdu_makeppm -ppt` output of a multi-layer RPCL stream with PLT, SOP,
+and EPH in resolution tile-parts, and of a single-part HT stream with
+`-eph`, is rejected with InvalidCodestream while Kakadu 8.4.1 decodes
+both. The streams are malformed and the rejection is right: it is the
+stale `Psot` that `docs/reference_tools.md` records and the fixture
+`kakadu-makeppm-stale-psot` pins. What the two had in common was not
+the layers, the progression, or HT, but a source with PLT. Looking into
+it found two faults of the writer instead, both fixed: an HT stream with
+PPT or a tile-part POC did not say it is heterogeneous, and packed
+headers asked for one tile-part of a planar image were not written (see
+the changelog).
 
 The two gaps found on 2026-12-23 while making tiled test streams were
 closed on 2026-12-24: Kakadu `Cmodes=RESTART` streams with truncated

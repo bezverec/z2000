@@ -5,6 +5,40 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### HT Codestreams With PPT Or A Tile-Part POC Say So (0.3.0 line)
+
+- An HTJ2K codestream is HOMOGENEOUS (T.814 8.5) when no tile-part header
+  has a functional marker segment (COD, COC, RGN, QCD, QCC, POC) and the
+  codestream has no PPT; bit 11 of the CAP segment's Ccap15 word says
+  which set it is in. The HT writer always left the bit clear, so
+  `--ht --ppt` and `--ht --poc ... --poc-location tile` wrote streams
+  that claim a set they are not in. `kdu_expand` 8.4.1 decodes them and
+  warns that the "Part-15 code-stream is strictly invalid". The bit is
+  now set for those two options, by all three writers (RGB, planar, and
+  the native one of wide components). PPM and a POC in the main header
+  leave the tile-part headers alone and the stream homogeneous.
+- The decoder still does not read the bit, so streams of 0.3.0-rc.1,
+  and `kdu_makeppm -ppt` output of an HT stream, which leaves the CAP
+  as it was, decode as before.
+- Of 750 random option sets on an RGB and a gray image, written by this
+  and the previous build: 88 HT streams with PPT or a tile-part POC
+  differ in that one bit and nothing else; Kakadu warns about each
+  previous one and about none now, and Kakadu, Grok 22.1.1, OpenJPEG
+  2.5.4, and both builds of z2000 decode the two alike. 184 others (118
+  of them HT) are byte-identical, 471 are refused as before with the
+  same message, and 7 are the streams of the entry below. On a grid of
+  540 HT option sets, 156 are accepted: the bit is set in the 58 whose
+  tile-part headers hold a PPT or a POC and clear in the other 98.
+- The "PPT gap" noted on 2026-12-23 is not one. Those `kdu_makeppm`
+  streams are malformed, in the way `docs/reference_tools.md` has
+  recorded since September: made from a source with PLT, every
+  tile-part's `Psot` is too large by the size of the PLT segments the
+  tool dropped. Measured now on 349 streams of random layout: all 164
+  from sources with PLT are wrong in exactly that way, in PPM mode as in
+  PPT mode, and all 185 from sources without PLT are right and decode.
+  With `Psot` set to each tile-part's real length, all 164 decode to
+  Kakadu's decode of the source.
+
 ### Packed Headers In One Tile-Part Of A Planar Image (0.3.0 line)
 
 - `--ppm` or `--ppt` with `--tile-parts none` on a gray image, or any

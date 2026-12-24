@@ -15350,6 +15350,129 @@ test "HT encoder writes lossless HTJ2K codestreams and JPH files" {
     try std.testing.expectEqualSlices(u8, "jp2 ", part1_wrapped[20..24]);
 }
 
+/// Whether any tile-part header of `stream` holds a PPT marker segment or a
+/// functional one (COD, COC, RGN, QCD, QCC, POC): what takes an HTJ2K
+/// codestream out of the HOMOGENEOUS set (T.814 8.5).
+fn tilePartHeadersAreHeterogeneousForTest(stream: []const u8) !bool {
+    var found = false;
+    var sot = findMarker(stream, codestream.markerValue("sot")) orelse return error.MissingSot;
+    while (readU16BeTest(stream, sot) == codestream.markerValue("sot")) {
+        var at = sot + 12;
+        while (readU16BeTest(stream, at) != codestream.markerValue("sod")) {
+            inline for (.{ "ppt", "cod", "coc", "rgn", "qcd", "qcc", "poc" }) |name| {
+                if (readU16BeTest(stream, at) == codestream.markerValue(name)) found = true;
+            }
+            at += 2 + @as(usize, readU16BeTest(stream, at + 2));
+        }
+        sot += readU32BeTest(stream, sot + 6);
+    }
+    try std.testing.expectEqual(codestream.markerValue("eoc"), readU16BeTest(stream, sot));
+    return found;
+}
+
+test "HT encoder signals a heterogeneous codestream for PPT and tile-part POC" {
+    const allocator = std.testing.allocator;
+    const texture = htGrayTextureForTest();
+    var gray_samples: [64 * 48]u16 = undefined;
+    for (&gray_samples, texture) |*out, sample| out.* = @intCast(sample);
+    const gray = image.GrayImage{ .allocator = allocator, .width = 64, .height = 48, .bit_depth = 8, .samples = &gray_samples };
+    // One progression over every packet of three levels and one layer.
+    const records = [_]codestream.PocRecord{
+        .{ .resolution_start = 0, .component_start = 0, .layer_end = 1, .resolution_end = 4, .component_end = 1, .progression = .lrcp },
+    };
+    const het: u16 = 0x0800;
+    const Case = struct { options: codestream.LosslessOptions, heterogeneous: bool };
+    const cases = [_]Case{
+        .{ .options = .{ .mct = .none, .levels = 3 }, .heterogeneous = false },
+        .{ .options = .{ .mct = .none, .levels = 3, .tile_width = 40, .tile_height = 24 }, .heterogeneous = false },
+        // Packed headers in the main header leave the tile-part headers alone.
+        .{ .options = .{ .mct = .none, .levels = 3, .ppm = true, .tile_width = 40, .tile_height = 24 }, .heterogeneous = false },
+        .{ .options = .{ .mct = .none, .levels = 3, .ppt = true }, .heterogeneous = true },
+        .{ .options = .{ .mct = .none, .levels = 3, .ppt = true, .tile_width = 40, .tile_height = 24, .eph = true }, .heterogeneous = true },
+        .{ .options = .{ .mct = .none, .levels = 3, .ppt = true, .tile_part_divisions = null }, .heterogeneous = true },
+        // POC is a functional marker segment: in the main header it changes
+        // nothing, in a tile-part header it does.
+        .{ .options = .{ .mct = .none, .levels = 3, .poc_records = &records, .tile_part_divisions = null }, .heterogeneous = false },
+        .{ .options = .{ .mct = .none, .levels = 3, .poc_records = &records, .poc_in_tile_header = true, .tile_part_divisions = null }, .heterogeneous = true },
+        .{ .options = .{ .mct = .none, .levels = 3, .poc_records = &records, .poc_in_tile_header = true, .tile_part_divisions = null, .tile_width = 40, .tile_height = 24 }, .heterogeneous = true },
+    };
+    for (cases) |case| {
+        var options = case.options;
+        options.high_throughput = true;
+        const stream = try codestream.encodeLosslessGrayWithOptions(allocator, gray, options);
+        defer allocator.free(stream);
+        // The bit says what the tile-part headers hold, and the rest of the
+        // word is what a homogeneous stream of these bands has (MAGB set 3).
+        try std.testing.expectEqual(case.heterogeneous, try tilePartHeadersAreHeterogeneousForTest(stream));
+        try std.testing.expectEqual(@as(u16, 3) | (if (case.heterogeneous) het else 0), try expectHighThroughputHeaderForTest(stream));
+        var decoded = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{}, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualSlices(i64, &texture, decoded.planes[0].samples);
+
+        // A stream that leaves the bit clear, as this writer's did up to
+        // 0.3.0-rc.1 and `kdu_makeppm -ppt` output does, still decodes.
+        if (case.heterogeneous) {
+            const cap = 4 + @as(usize, readU16BeTest(stream, 4));
+            try std.testing.expectEqual(@as(u8, 0x08), stream[cap + 8]);
+            stream[cap + 8] = 0;
+            var unflagged = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{}, .{});
+            defer unflagged.deinit();
+            try std.testing.expectEqualSlices(i64, &texture, unflagged.planes[0].samples);
+        }
+
+        // The Part 1 stream of the same options has no CAP to say it in.
+        var part1 = case.options;
+        part1.high_throughput = false;
+        const part1_stream = try codestream.encodeLosslessGrayWithOptions(allocator, gray, part1);
+        defer allocator.free(part1_stream);
+        try std.testing.expectEqual(@as(u16, 0), readU16BeTest(part1_stream, 6));
+        try std.testing.expect(findMarker(part1_stream[0 .. findMarker(part1_stream, codestream.markerValue("sot")) orelse return error.MissingSot], 0xff50) == null);
+        try std.testing.expectEqual(case.heterogeneous, try tilePartHeadersAreHeterogeneousForTest(part1_stream));
+    }
+
+    // The 9/7 word carries HTIRV beside it.
+    var lossy = codestream.LosslessOptions{ .high_throughput = true, .mct = .none, .levels = 3, .ppt = true, .transform = .irreversible_9_7, .quantization = .scalar_expounded };
+    const lossy_stream = try codestream.encodeLosslessGrayWithOptions(allocator, gray, lossy);
+    defer allocator.free(lossy_stream);
+    try std.testing.expectEqual(@as(u16, 0x0820), (try expectHighThroughputHeaderForTest(lossy_stream)) & 0xffe0);
+    lossy.ppt = false;
+    const lossy_plain = try codestream.encodeLosslessGrayWithOptions(allocator, gray, lossy);
+    defer allocator.free(lossy_plain);
+    try std.testing.expectEqual(@as(u16, 0x0020), (try expectHighThroughputHeaderForTest(lossy_plain)) & 0xffe0);
+
+    // The native encoder of wide components writes its own CAP.
+    var components: [2]native_samples.ComponentLayout = undefined;
+    for (&components) |*layout| layout.* = .{ .precision = 20, .signed = true, .x0 = 0, .y0 = 0, .x_step = 1, .y_step = 1, .width = 37, .height = 29 };
+    var source = try native_samples.SamplePlanes.initFromLayout(allocator, .{
+        .allocator = allocator,
+        .capabilities = 0,
+        .reference_x0 = 0,
+        .reference_y0 = 0,
+        .reference_x1 = 37,
+        .reference_y1 = 29,
+        .tile_width = 37,
+        .tile_height = 29,
+        .tile_origin_x = 0,
+        .tile_origin_y = 0,
+        .components = &components,
+    }, .{});
+    defer source.deinit();
+    for (source.planes, 0..) |plane, component| {
+        for (plane.samples, 0..) |*sample, index| sample.* = @as(i64, @intCast((index * 2654435761 + component * 977) % 1048576)) - 524288;
+    }
+    for ([_]bool{ false, true }) |packed_in_tile_parts| {
+        const wide = try codestream.encodeNativeLosslessWithOptions(allocator, source, .{ .high_throughput = true, .mct = .none, .levels = 2, .ppt = packed_in_tile_parts });
+        defer allocator.free(wide);
+        try std.testing.expectEqual(packed_in_tile_parts, try tilePartHeadersAreHeterogeneousForTest(wide));
+        try std.testing.expectEqual(packed_in_tile_parts, ((try expectHighThroughputHeaderForTest(wide)) & het) != 0);
+        var decoded = try codestream.decodeLosslessNative(allocator, wide, .{});
+        defer decoded.deinit();
+        for (source.planes, decoded.planes) |expected, actual| {
+            try std.testing.expectEqualSlices(i64, expected.samples, actual.samples);
+        }
+    }
+}
+
 test "HT encoder codes wide components through the native encoder" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4854_4e41);

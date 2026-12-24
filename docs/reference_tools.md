@@ -94,7 +94,25 @@ Recorded rather than worked around, so the behaviour stays pinned.
   tile-part's `Psot`, so every part overstates its length by exactly the bytes
   it dropped — 34 per part in the reproduced case. Rejecting that stream is
   correct; it is committed as the fail-closed entry
-  `kakadu-makeppm-stale-psot`.
+  `kakadu-makeppm-stale-psot`. Measured on 2026-12-24 over 349 outputs of
+  random layout (PPT and PPM mode, SOP and EPH kept or stripped, Part 1
+  and HT, one to three layers, every progression order and `ORGtparts`
+  division): all 164 made from a source with PLT have every `Psot` wrong
+  by exactly that amount, and all 185 made from a source without PLT are
+  right. Of the 164 as written, OpenJPEG 2.5.4 decodes none, Grok 22.1.1
+  decodes 23 right, 81 to wrong pixels, and fails on 60, and `kdu_expand`
+  itself decodes 86 right, 7 to wrong pixels, and fails on 71. With each
+  `Psot` set to the tile-part's real length all 164 decode here to
+  Kakadu's decode of the source. A stream of this kind that one decoder
+  happens to read is therefore not evidence of a gap: walk the tile-parts
+  first (`Psot` against the distance to the next SOT). Make packed-header
+  fixtures from sources without PLT.
+- **`kdu_makeppm -ppt` leaves an HT stream's CAP as it was.** The output
+  has PPT segments and still declares a homogeneous codestream (Ccap15
+  bit 11 clear, T.814 8.5). `kdu_expand` decodes it and warns that the
+  "Part-15 code-stream is strictly invalid, since the HET flag is missing
+  from `SCP15_caps` yet a PPT marker segment has been encountered". z2000
+  decodes such streams without reading the bit, and its own writer sets it.
 - **`kdu_expand` refuses `kdu_compress` output.** `kdu_compress ORGgen_plt=yes
   ORGtparts=R\|L\|C` on a single tile writes 27 tile-parts whose PLTs each sum
   exactly to their own SOD body. `kdu_expand` on that file exits `-1` with
