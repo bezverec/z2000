@@ -31620,6 +31620,82 @@ test "natively emitted Kakadu PPM carries a POC schedule" {
     try std.testing.expectEqualSlices(u16, without_poc.samples, with_poc.samples);
 }
 
+test "one tile-part of a planar image carries packed headers when asked" {
+    const allocator = std.testing.allocator;
+    // `ppm` or `ppt` with one tile-part for the one tile of a planar image
+    // (gray, gray with alpha: what does not go through the RGB writer) was
+    // accepted and then written with every packet header in band.
+    const texture = htGrayTextureForTest();
+    var gray_samples: [64 * 48]u16 = undefined;
+    var alpha_samples: [64 * 48]u16 = undefined;
+    for (&gray_samples, &alpha_samples, texture) |*gray_sample, *alpha_sample, sample| {
+        gray_sample.* = @intCast(sample);
+        alpha_sample.* = @intCast(255 - @divTrunc(sample, 2));
+    }
+    var planes = [2][]u16{ &gray_samples, &alpha_samples };
+    for ([_]usize{ 1, 2 }) |plane_count| {
+        const planar = color.SamplePlanes{ .allocator = allocator, .width = 64, .height = 48, .bit_depth = 8, .planes = planes[0..plane_count] };
+        for ([_]bool{ false, true }) |high_throughput| {
+            const base = codestream.LosslessOptions{
+                .mct = .none,
+                .levels = 3,
+                .tile_part_divisions = null,
+                .high_throughput = high_throughput,
+                .sop = false,
+            };
+            const in_band = try codestream.encodeLosslessPlanarWithOptions(allocator, planar, base);
+            defer allocator.free(in_band);
+            const in_band_sod = findMarker(in_band, codestream.markerValue("sod")) orelse return error.MissingSod;
+            try std.testing.expect(findMarker(in_band[0..in_band_sod], codestream.markerValue("ppm")) == null);
+            try std.testing.expect(findMarker(in_band[0..in_band_sod], codestream.markerValue("ppt")) == null);
+
+            for ([_]bool{ false, true }) |in_tile_part| {
+                var options = base;
+                options.ppm = !in_tile_part;
+                options.ppt = in_tile_part;
+                const stream = try codestream.encodeLosslessPlanarWithOptions(allocator, planar, options);
+                defer allocator.free(stream);
+                const sot = findMarker(stream, codestream.markerValue("sot")) orelse return error.MissingSot;
+                const sod = findMarkerAfter(stream, codestream.markerValue("sod"), sot + 12) orelse return error.MissingSod;
+                // One tile-part, as asked: it ends at EOC.
+                try std.testing.expectEqual(@as(u8, 1), stream[sot + 11]);
+                try std.testing.expectEqual(stream.len - 2, sot + readU32BeTest(stream, sot + 6));
+                // The one segment, PPM in the main header or PPT in the
+                // tile-part header, and no other.
+                const ppm_at = findMarker(stream[0..sot], codestream.markerValue("ppm"));
+                const ppt_at = findMarkerAfter(stream[0..sod], codestream.markerValue("ppt"), sot + 12);
+                try std.testing.expectEqual(!in_tile_part, ppm_at != null);
+                try std.testing.expectEqual(in_tile_part, ppt_at != null);
+                // Lppm covers Zppm and one Nppm, Lppt covers Zppt: the rest
+                // is the packet headers, which are exactly what the packets
+                // after SOD no longer hold.
+                const header_bytes: usize = if (ppm_at) |at|
+                    @as(usize, readU16BeTest(stream, at + 2)) - 7
+                else
+                    @as(usize, readU16BeTest(stream, ppt_at.? + 2)) - 3;
+                try std.testing.expect(header_bytes != 0);
+                try std.testing.expectEqual(in_band.len - 2 - (in_band_sod + 2), stream.len - 2 - (sod + 2) + header_bytes);
+
+                var decoded = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{}, .{});
+                defer decoded.deinit();
+                try std.testing.expectEqual(plane_count, decoded.planes.len);
+                for (decoded.planes, planes[0..plane_count]) |plane, source| {
+                    for (plane.samples, source) |sample, expected| try std.testing.expectEqual(@as(i64, expected), sample);
+                }
+
+                // Several tiles still need resolution tile-parts for them.
+                var tiled = options;
+                tiled.tile_width = 40;
+                tiled.tile_height = 24;
+                try std.testing.expectError(
+                    codestream.CodestreamError.UnsupportedPayload,
+                    codestream.encodeLosslessPlanarWithOptions(allocator, planar, tiled),
+                );
+            }
+        }
+    }
+}
+
 test "kdu_makeppm leaves Psot stale when it strips PLT and is rejected" {
     const allocator = std.testing.allocator;
     // Reference-tool defect, recorded rather than worked around: given a source

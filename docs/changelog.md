@@ -5,6 +5,22 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Packed Headers In One Tile-Part Of A Planar Image (0.3.0 line)
+
+- `--ppm` or `--ppt` with `--tile-parts none` on a gray image, or any
+  other that is not written by the RGB writer, was accepted, reported as
+  on ("PPM true", "PPT true"), and written with every packet header in
+  band: the codestream had neither segment. The one tile-part now
+  carries the PPM group or the PPT segment asked for, as it did for RGB
+  input and does with resolution tile-parts. Several tiles still need
+  resolution tile-parts for packed headers and are refused without.
+- 277 such streams (Part 1 and HT, 5/3 and 9/7, one to three layers,
+  with and without SOP, EPH, and TLM) have the segment asked for and
+  decode in Kakadu, Grok, OpenJPEG, and z2000 as the previous build's
+  stream of the same options, the one without it. In 18 of the 9/7
+  ones Grok's two decodes differ by one level, as they do between that
+  build's own in-band and packed layouts.
+
 ### Tiles Without Samples Of A Component Decode (0.3.0 line)
 
 - A tile need not hold a sample of every component (ISO B.3): one

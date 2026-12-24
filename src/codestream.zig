@@ -29053,8 +29053,11 @@ fn assembleMultiTileArtifactsCodestream(
 
     const marker_start = monotonicNs();
     const division = encode_options.tile_part_divisions;
+    // One tile-part per tile has a layout of its own below, which writes
+    // packet headers in band and no tile-part POC; with either asked for,
+    // the parts are written as one division's are.
     if (division == 'R' or division == 'L' or division == 'C' or division == 'P' or
-        (division == null and encode_options.poc_in_tile_header))
+        (division == null and (encode_options.poc_in_tile_header or encode_options.ppm or encode_options.ppt)))
     {
         const parts = if (division == null)
             try buildMultiTileSingleParts(allocator, artifacts, encode_options)
