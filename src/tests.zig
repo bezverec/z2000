@@ -30871,6 +30871,308 @@ test "Kakadu RESTART streams with truncated blocks decode as Kakadu decodes them
     }
 }
 
+test "a tile in which a sub-sampled component has no samples decodes" {
+    const allocator = std.testing.allocator;
+    // 35x34 luma with 18x17 chroma (2x2 sub-sampling) in 33x33 tiles. The
+    // right-hand tiles are two reference columns wide, 33 and 34, with one
+    // chroma column in them; the bottom tiles are the one reference row 33,
+    // which lies between two chroma rows. So the bottom tiles hold no chroma
+    // sample at all (ISO B.3): those tile-components have no resolutions with
+    // samples, no precincts, no packets, and no code-blocks. And one
+    // resolution down the right-hand tiles hold none either, their one chroma
+    // column 17 falling between the columns of that resolution, while luma
+    // still has column 33 there. The decoder used to refuse both with
+    // InvalidCodestream. The references are Kakadu 8.4.1's decodes, which
+    // Grok 22.1.1 agrees with: exact for 5/3, within one LSB for 9/7.
+    const Case = struct {
+        stream: []const u8,
+        reduction: u8,
+        peak: u16,
+        references: [3][]const u8,
+    };
+    const reversible = @embedFile("testdata/kakadu-empty-tile-component-53.j2c");
+    const irreversible = @embedFile("testdata/kakadu-empty-tile-component-97.j2c");
+    const cases = [_]Case{
+        .{ .stream = reversible, .reduction = 0, .peak = 0, .references = .{
+            @embedFile("testdata/kakadu-empty-tile-component-53-c0.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-53-c1.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-53-c2.pgx"),
+        } },
+        .{ .stream = reversible, .reduction = 1, .peak = 0, .references = .{
+            @embedFile("testdata/kakadu-empty-tile-component-53-reduce1-c0.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-53-reduce1-c1.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-53-reduce1-c2.pgx"),
+        } },
+        .{ .stream = irreversible, .reduction = 0, .peak = 1, .references = .{
+            @embedFile("testdata/kakadu-empty-tile-component-97-c0.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-97-c1.pgx"),
+            @embedFile("testdata/kakadu-empty-tile-component-97-c2.pgx"),
+        } },
+    };
+    for (cases) |case| {
+        for ([_]u8{ 1, 8 }) |threads| {
+            const options = codestream.DecodeOptions{ .threads = threads, .resolution_reduction = case.reduction };
+
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, case.stream, options, .{});
+            defer native.deinit();
+            try std.testing.expectEqual(@as(usize, 3), native.planes.len);
+            for (native.planes, case.references) |plane, reference| {
+                const narrowed = try allocator.alloc(u16, plane.samples.len);
+                defer allocator.free(narrowed);
+                for (plane.samples, narrowed) |sample, *out| out.* = @intCast(sample);
+                const difference = try compareUnsigned8Pgx(narrowed, reference);
+                try std.testing.expect(difference.peak <= case.peak);
+            }
+
+            var planar = try codestream.decodeLosslessPlanarWithOptions(allocator, case.stream, options);
+            defer planar.deinit();
+            try std.testing.expectEqual(@as(usize, 3), planar.planes.len);
+            for (planar.planes, case.references) |plane, reference| {
+                const difference = try compareUnsigned8Pgx(plane, reference);
+                try std.testing.expect(difference.peak <= case.peak);
+            }
+
+            // The band decode follows the tile rows, so its last band is the
+            // row of tiles with no chroma: a band whose chroma windows are
+            // empty.
+            var sink = ReassemblingBandSink{ .allocator = allocator };
+            defer sink.deinit();
+            try codestream.decodeLosslessPlanarBandsToSink(allocator, case.stream, options, &sink);
+            try sink.expectMatches(planar);
+        }
+    }
+
+    // A window that has samples of every component decodes as its part of
+    // the whole image, whichever tiles it touches.
+    var whole = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, .{ .threads = 1 });
+    defer whole.deinit();
+    var corner = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, .{
+        .threads = 1,
+        .reference_region = .{ .x0 = 30, .y0 = 29, .width = 5, .height = 5 },
+    });
+    defer corner.deinit();
+    const corner_windows = [3][4]usize{ .{ 30, 29, 5, 5 }, .{ 15, 15, 3, 2 }, .{ 15, 15, 3, 2 } };
+    for (corner.planes, whole.planes, corner_windows, 0..) |plane, whole_plane, window, component| {
+        try std.testing.expectEqual(@as(?[2]usize, .{ window[2], window[3] }), corner.componentDimensions(component));
+        const stride = whole.componentDimensions(component).?[0];
+        for (0..window[3]) |row| {
+            try std.testing.expectEqualSlices(
+                u16,
+                whole_plane[(window[1] + row) * stride + window[0] ..][0..window[2]],
+                plane[row * window[2] ..][0..window[2]],
+            );
+        }
+    }
+
+    // A request for a window in which a component has no samples is still
+    // refused: the planes of a decode cannot hold a component without any.
+    // That is the bottom-right tile (3), the tile to the right (1) one
+    // resolution down, and a region of reference row 33 alone.
+    const refused = [_]codestream.DecodeOptions{
+        .{ .threads = 1, .tile_index = 3 },
+        .{ .threads = 1, .tile_index = 1, .resolution_reduction = 1 },
+        .{ .threads = 1, .reference_region = .{ .x0 = 0, .y0 = 33, .width = 35, .height = 1 } },
+    };
+    for (refused) |options| {
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            codestream.decodeLosslessPlanarWithOptions(allocator, reversible, options),
+        );
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            codestream.decodeLosslessNativeWithOptions(allocator, reversible, options, .{}),
+        );
+    }
+    // The tile to the right has its chroma column at full resolution.
+    var right = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, .{ .threads = 1, .tile_index = 1 });
+    defer right.deinit();
+    try std.testing.expectEqual(@as(?[2]usize, .{ 2, 33 }), right.componentDimensions(0));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 1, 17 }), right.componentDimensions(1));
+    for (0..17) |row| try std.testing.expectEqual(whole.planes[1][row * 18 + 17], right.planes[1][row]);
+}
+
+test "a tile without the components of the component transform decodes the rest" {
+    const allocator = std.testing.allocator;
+    // Three 12x3 planes under RCT, sub-sampled 2x2, and a 24x6 fourth
+    // component at full resolution, in tiles one reference row high. The odd
+    // rows hold samples of the fourth component only, so those tiles carry
+    // no component the transform joins and decode without it. The references
+    // are the planes the stream was made from, which Kakadu 8.4.1 decodes it
+    // back to.
+    const stream = @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c");
+    const references = [4][]const u8{
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha-c0.pgx"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha-c1.pgx"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha-c2.pgx"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha-c3.pgx"),
+    };
+    const cod = findMarker(stream, codestream.markerValue("cod")).?;
+    try std.testing.expectEqual(@as(u8, 1), stream[cod + 8]);
+    for ([_]u8{ 1, 8 }) |threads| {
+        var native = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{ .threads = threads }, .{});
+        defer native.deinit();
+        try std.testing.expectEqual(@as(usize, 4), native.planes.len);
+        for (native.planes, references) |plane, reference| {
+            const narrowed = try allocator.alloc(u16, plane.samples.len);
+            defer allocator.free(narrowed);
+            for (plane.samples, narrowed) |sample, *out| out.* = @intCast(sample);
+            const difference = try compareUnsigned8Pgx(narrowed, reference);
+            try std.testing.expectEqual(@as(u16, 0), difference.peak);
+        }
+    }
+}
+
+test "a tile with no samples needs no tile-part" {
+    const allocator = std.testing.allocator;
+    // One 9x3 component sub-sampled 2x2 on an 18x6 reference grid, in tiles
+    // six columns wide and one row high. The tiles of the odd rows hold no
+    // sample of any component, so they have no packets, and Kakadu writes no
+    // tile-part for them: nine tile-parts for eighteen tiles. Both the JP2
+    // audit and the codestream reader used to require a tile-part of every
+    // tile. The reference is the plane the file was made from, which Kakadu
+    // 8.4.1 decodes it back to.
+    const file = @embedFile("testdata/kakadu-sampleless-tile.jp2");
+    const reference = @embedFile("testdata/kakadu-sampleless-tile-c0.pgx");
+    _ = try jp2.parseInfo(allocator, file);
+    const stream = try jp2.extractParsedCodestream(file);
+
+    var tile_parts: usize = 0;
+    var present: [18]bool = @splat(false);
+    var cursor = findMarker(stream, codestream.markerValue("sot")).?;
+    while (std.mem.readInt(u16, stream[cursor..][0..2], .big) == codestream.markerValue("sot")) {
+        present[std.mem.readInt(u16, stream[cursor + 4 ..][0..2], .big)] = true;
+        cursor += std.mem.readInt(u32, stream[cursor + 6 ..][0..4], .big);
+        tile_parts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 9), tile_parts);
+    for (present, 0..) |has_part, tile| try std.testing.expectEqual((tile / 3) % 2 == 0, has_part);
+
+    for ([_]u8{ 1, 8 }) |threads| {
+        var planar = try codestream.decodeLosslessPlanarWithOptions(allocator, stream, .{ .threads = threads });
+        defer planar.deinit();
+        try std.testing.expectEqual(@as(?[2]usize, .{ 9, 3 }), planar.componentDimensions(0));
+        try std.testing.expectEqual(@as(u16, 0), (try compareUnsigned8Pgx(planar.planes[0], reference)).peak);
+
+        var native = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{ .threads = threads }, .{});
+        defer native.deinit();
+        const narrowed = try allocator.alloc(u16, native.planes[0].samples.len);
+        defer allocator.free(narrowed);
+        for (native.planes[0].samples, narrowed) |sample, *out| out.* = @intCast(sample);
+        try std.testing.expectEqual(@as(u16, 0), (try compareUnsigned8Pgx(narrowed, reference)).peak);
+
+        var sink = ReassemblingBandSink{ .allocator = allocator };
+        defer sink.deinit();
+        try codestream.decodeLosslessPlanarBandsToSink(allocator, stream, .{ .threads = threads }, &sink);
+        try sink.expectMatches(planar);
+    }
+
+    // A writer may also give such a tile a tile-part with nothing in it.
+    // Tile 3 gets one here, and the stream decodes as before; with bytes
+    // after its SOD, where the tile has no packets, it is malformed.
+    for ([_][]const u8{ "", "\x80\x00\x11\x22" }) |body| {
+        const with_part = try allocator.alloc(u8, stream.len + 14 + body.len);
+        defer allocator.free(with_part);
+        const eoc = stream.len - 2;
+        @memcpy(with_part[0..eoc], stream[0..eoc]);
+        const part = with_part[eoc..][0 .. 14 + body.len];
+        std.mem.writeInt(u16, part[0..2], codestream.markerValue("sot"), .big);
+        std.mem.writeInt(u16, part[2..4], 10, .big);
+        std.mem.writeInt(u16, part[4..6], 3, .big);
+        std.mem.writeInt(u32, part[6..10], @intCast(part.len), .big);
+        part[10] = 0;
+        part[11] = 1;
+        std.mem.writeInt(u16, part[12..14], codestream.markerValue("sod"), .big);
+        @memcpy(part[14..], body);
+        @memcpy(with_part[eoc + part.len ..], stream[eoc..]);
+        if (body.len == 0) {
+            var planar = try codestream.decodeLosslessPlanarWithOptions(allocator, with_part, .{ .threads = 1 });
+            defer planar.deinit();
+            try std.testing.expectEqual(@as(u16, 0), (try compareUnsigned8Pgx(planar.planes[0], reference)).peak);
+        } else {
+            try std.testing.expectError(
+                codestream.CodestreamError.InvalidCodestream,
+                codestream.decodeLosslessPlanarWithOptions(allocator, with_part, .{ .threads = 1 }),
+            );
+        }
+    }
+
+    // A tile that has samples still needs its tile-part: without the first
+    // one, tile 0's, neither reader accepts the rest.
+    const first_sot = findMarker(stream, codestream.markerValue("sot")).?;
+    const first_length = std.mem.readInt(u32, stream[first_sot + 6 ..][0..4], .big);
+    const cut = try allocator.alloc(u8, stream.len - first_length);
+    defer allocator.free(cut);
+    @memcpy(cut[0..first_sot], stream[0..first_sot]);
+    @memcpy(cut[first_sot..], stream[first_sot + first_length ..]);
+    try std.testing.expectError(
+        codestream.CodestreamError.InvalidCodestream,
+        codestream.decodeLosslessPlanarWithOptions(allocator, cut, .{ .threads = 1 }),
+    );
+    try std.testing.expectError(
+        codestream.CodestreamError.InvalidCodestream,
+        codestream.decodeLosslessNativeWithOptions(allocator, cut, .{ .threads = 1 }, .{}),
+    );
+    // The codestream box is the file's last and runs to its end.
+    const box_start = @intFromPtr(stream.ptr) - @intFromPtr(file.ptr) - 8;
+    try std.testing.expectEqualSlices(u8, "jp2c", file[box_start + 4 ..][0..4]);
+    try std.testing.expectEqual(file.len, box_start + 8 + stream.len);
+    const cut_file = try allocator.alloc(u8, box_start + 8 + cut.len);
+    defer allocator.free(cut_file);
+    @memcpy(cut_file[0 .. box_start + 8], file[0 .. box_start + 8]);
+    @memcpy(cut_file[box_start + 8 ..], cut);
+    if (std.mem.readInt(u32, file[box_start..][0..4], .big) != 0) {
+        std.mem.writeInt(u32, cut_file[box_start..][0..4], @intCast(8 + cut.len), .big);
+    }
+    try std.testing.expectError(jp2.Jp2Error.InvalidCodestream, jp2.parseInfo(allocator, cut_file));
+}
+
+test "a tile-component with no samples has resolutions and bands but no packets" {
+    const allocator = std.testing.allocator;
+    // The chroma of a tile that covers reference columns 33 and 34 alone,
+    // rows 0 to 32, under 2x2 sub-sampling: columns ceil(33 / 2) to
+    // ceil(35 / 2), which is 17 to 18, one column. One that covers column 33
+    // alone has columns 17 to 17: none (ISO B.3, B.5).
+    const precincts: [3]packet_plan.Precinct = @splat(.{ .width = 32768, .height = 32768 });
+    try std.testing.expectError(
+        packet_plan.PacketPlanError.InvalidDimensions,
+        packet_plan.rpclTileRegion(17, 0, 17, 17, 2, 1, 1, &precincts),
+    );
+    const empty = try packet_plan.rpclTileRegionOrEmpty(17, 0, 17, 17, 2, 1, 1, &precincts);
+    try std.testing.expectEqual(@as(u8, 3), empty.resolution_count);
+    try std.testing.expectEqual(@as(u64, 0), empty.packets);
+    for (empty.resolutions[0..empty.resolution_count]) |resolution| {
+        try std.testing.expect(resolution.width == 0 or resolution.height == 0);
+        try std.testing.expectEqual(@as(u64, 0), resolution.precincts);
+        try std.testing.expectEqual(@as(u64, 0), resolution.packets);
+    }
+    // With one column, 17, the two lower resolutions are empty in x (their
+    // columns are ceil(17 / 2) to ceil(18 / 2) and ceil(17 / 4) to
+    // ceil(18 / 4)) and only the full one has a precinct and a packet.
+    const column = try packet_plan.rpclTileRegion(17, 0, 18, 17, 2, 1, 1, &precincts);
+    try std.testing.expectEqual(@as(u64, 1), column.packets);
+    try std.testing.expectEqual(@as(u64, 0), column.resolutions[0].packets);
+    try std.testing.expectEqual(@as(u64, 0), column.resolutions[1].packets);
+    try std.testing.expectEqual(@as(u64, 1), column.resolutions[2].packets);
+    // Coordinates the wrong way round are not an empty region.
+    try std.testing.expectError(
+        packet_plan.PacketPlanError.InvalidDimensions,
+        packet_plan.rpclTileRegionOrEmpty(18, 0, 17, 17, 2, 1, 1, &precincts),
+    );
+
+    try std.testing.expectError(
+        subband.SubbandError.InvalidDimensions,
+        subband.makeBandsForRegion(allocator, 17, 0, 17, 17, 2),
+    );
+    const bands = try subband.makeBandsForRegionOrEmpty(allocator, 17, 0, 17, 17, 2);
+    defer allocator.free(bands);
+    try std.testing.expectEqual(@as(usize, 7), bands.len);
+    for (bands) |band| try std.testing.expectEqual(@as(usize, 0), band.rect.width * band.rect.height);
+    try std.testing.expectError(
+        subband.SubbandError.InvalidDimensions,
+        subband.makeBandsForRegionOrEmpty(allocator, 17, 5, 17, 4, 2),
+    );
+}
+
 test "combined resolution/layer/component tile-part divisions decode" {
     const allocator = std.testing.allocator;
     // `ORGtparts=R|L|C` divides a tile by all three axes at once. The

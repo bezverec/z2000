@@ -7048,6 +7048,233 @@
           "max_mse": 0.12
         }
       ]
+    },
+    {
+      "id": "kakadu-empty-tile-component-53",
+      "path": "src/testdata/kakadu-empty-tile-component-53.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "native",
+      "sha256": "501243b2560756a2556cb8f619f56b87ae62e5bc3e981179b2ecea40b0960010",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-empty-tile-component-53-c0..c2.pgx planes",
+        "version": "8.4.1",
+        "origin": "reversible 5/3 without a component transform, 35x34 luma and 18x17 chroma planes (2x2 sub-sampling) in 33x33 tiles: the bottom tiles are reference row 33 alone and hold no chroma sample (empty tile-components, ISO B.3), and the right-hand tiles, reference columns 33 and 34, hold one chroma column that has no sample left one resolution down",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source planes (the full-resolution PGX references), codestream, and PGX references committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-empty-tile-component-53-c0.pgx,src/testdata/kakadu-empty-tile-component-53-c1.pgx,src/testdata/kakadu-empty-tile-component-53-c2.pgx -o src/testdata/kakadu-empty-tile-component-53.j2c Ssize={34,35} Ssampling={1,1},{2,2},{2,2} Stiles={33,33} Creversible=yes Clevels=2 -num_threads 0 -quiet; kdu_expand -i src/testdata/kakadu-empty-tile-component-53.j2c -o src/testdata/kakadu-empty-tile-component-53-reduce1-c0.pgx,src/testdata/kakadu-empty-tile-component-53-reduce1-c1.pgx,src/testdata/kakadu-empty-tile-component-53-reduce1-c2.pgx -reduce 1"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand PGX planes at full resolution (the source planes) and at reduction 1, matched sample for sample; Grok 22.1.1 decodes both the same",
+      "features": [
+        "siz-subsampled-components",
+        "tiles-and-tile-parts",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-c0.pgx",
+          "sha256": "c55f3d6034f30b8d8d9e2309342c127dabdddf5f624af5143ad0038ba5b71798",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-c1.pgx",
+          "sha256": "4249cd2279832b2735c341b6f9f535057e02c6540f0c28d518cf411c467f0d66",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-c2.pgx",
+          "sha256": "c6643fee29da5ad567ce5ace19ff586fe7346265862b19019cdb5af20a523c55",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-reduce1-c0.pgx",
+          "sha256": "a7321ae6bdc0bf26f57805347102a8b12e5fb4fc9f6ef618aed3b1dcda7cd0de",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 1,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-reduce1-c1.pgx",
+          "sha256": "c0b3572b3017ae11649ca68f8b655354b7b991c95cf0bdbc97807a802336d428",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 1,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-53-reduce1-c2.pgx",
+          "sha256": "ca073d9b8bd8a25a19b3976fd09315d8f4ffd598dcc69c102ade85ce065e2f61",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 1,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
+    },
+    {
+      "id": "kakadu-empty-tile-component-97",
+      "path": "src/testdata/kakadu-empty-tile-component-97.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "native",
+      "sha256": "eb26f7fecd2959908e55231165542b1c68e2af44fa09f647bd45f7bff8a63dc2",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-empty-tile-component-53-c0..c2.pgx planes",
+        "version": "8.4.1",
+        "origin": "irreversible 9/7 without a component transform over the geometry of kakadu-empty-tile-component-53: bottom tiles with no chroma sample",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source planes, codestream, and PGX references committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-empty-tile-component-53-c0.pgx,src/testdata/kakadu-empty-tile-component-53-c1.pgx,src/testdata/kakadu-empty-tile-component-53-c2.pgx -o src/testdata/kakadu-empty-tile-component-97.j2c Ssize={34,35} Ssampling={1,1},{2,2},{2,2} Stiles={33,33} Creversible=no Clevels=2 -num_threads 0 -quiet; kdu_expand -i src/testdata/kakadu-empty-tile-component-97.j2c -o src/testdata/kakadu-empty-tile-component-97-c0.pgx,src/testdata/kakadu-empty-tile-component-97-c1.pgx,src/testdata/kakadu-empty-tile-component-97-c2.pgx"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand PGX planes, within one LSB",
+      "features": [
+        "siz-subsampled-components",
+        "tiles-and-tile-parts",
+        "irreversible-97"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-97-c0.pgx",
+          "sha256": "61bdc3b37ee02314c199ac7658cb436ebec96d7f91d5219ee240e9339d5f091b",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.06
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-97-c1.pgx",
+          "sha256": "852068e7330117ee577d5a6c2666bcbba9506ebdce6928738e13102137291712",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.06
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-97-c2.pgx",
+          "sha256": "59e4f432d2f17ba5506822c52dd126ed18971bfd84827dd5266975a6d10ae228",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.06
+        }
+      ]
+    },
+    {
+      "id": "kakadu-empty-tile-component-rct-alpha",
+      "path": "src/testdata/kakadu-empty-tile-component-rct-alpha.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "native",
+      "sha256": "2257b28f782bc37722c51ddaf45155858e234550c84d80090908ce9301561b06",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-empty-tile-component-rct-alpha-c0..c3.pgx planes",
+        "version": "8.4.1",
+        "origin": "reversible 5/3 with RCT over three 12x3 planes sub-sampled 2x2 and a fourth 24x6 plane at full resolution, in tiles one reference row high: the tiles of the odd rows hold samples of the fourth component only, none of the three the transform joins",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source planes (the PGX references), codestream committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-empty-tile-component-rct-alpha-c0.pgx,src/testdata/kakadu-empty-tile-component-rct-alpha-c1.pgx,src/testdata/kakadu-empty-tile-component-rct-alpha-c2.pgx,src/testdata/kakadu-empty-tile-component-rct-alpha-c3.pgx -o src/testdata/kakadu-empty-tile-component-rct-alpha.j2c Ssize={6,24} Ssampling={2,2},{2,2},{2,2},{1,1} Stiles={1,12} Creversible=yes Cycc=yes Clevels=1 -num_threads 0 -quiet"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand decodes the stream back to the committed source planes, matched sample for sample",
+      "features": [
+        "siz-subsampled-components",
+        "tiles-and-tile-parts",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-rct-alpha-c0.pgx",
+          "sha256": "fa73e65ceaa472851c7f45ec67bf1e7f7f33e26330188cc3cfa48c1d2ee401a7",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-rct-alpha-c1.pgx",
+          "sha256": "b2a5ab91b6b3b2a14d3777857ce58818b153fb0d0525ef0ea6fdc2e202ab9c7b",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-rct-alpha-c2.pgx",
+          "sha256": "43a67b42c7852597b06b37fadbabe5d434b0a353c3b0ca6708a016935e38b8d3",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-empty-tile-component-rct-alpha-c3.pgx",
+          "sha256": "520f409de7535115f41daefa9eb3b3ac3611c1698939b7164d9c7fd4ecee42b2",
+          "format": "pgx",
+          "component": 3,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
+    },
+    {
+      "id": "kakadu-sampleless-tile",
+      "path": "src/testdata/kakadu-sampleless-tile.jp2",
+      "availability": "committed",
+      "format": "jp2",
+      "decoder": "native",
+      "sha256": "edf7e592914bd99d9de2a9a035e616fa54f3acd042acfe0fe926f7bf1e709795",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-sampleless-tile-c0.pgx plane",
+        "version": "8.4.1",
+        "origin": "one 9x3 component sub-sampled 2x2 on an 18x6 reference grid in tiles six columns wide and one row high: the nine tiles of the odd rows hold no sample of any component, and Kakadu writes no tile-part for them",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source plane (the PGX reference) and JP2 committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-sampleless-tile-c0.pgx -o src/testdata/kakadu-sampleless-tile.jp2 Ssize={6,18} Ssampling={2,2} Stiles={1,6} Creversible=yes Clevels=1 -num_threads 0 -quiet"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand decodes the file back to the committed source plane, matched sample for sample",
+      "features": [
+        "siz-subsampled-components",
+        "tiles-and-tile-parts",
+        "jp2-core-container",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-sampleless-tile-c0.pgx",
+          "sha256": "b622b1d4bd74460f4f273b122303c9cd9348f82c28f496aa914a272bd30dbffc",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
     }
   ]
 }

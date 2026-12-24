@@ -613,7 +613,26 @@ pub fn rpclTileRegion(
     layers: u16,
     precincts: []const Precinct,
 ) !Plan {
-    if (x1 <= x0 or y1 <= y0 or components == 0 or layers == 0 or precincts.len == 0) {
+    if (x1 <= x0 or y1 <= y0) return PacketPlanError.InvalidDimensions;
+    return rpclTileRegionOrEmpty(x0, y0, x1, y1, levels, components, layers, precincts);
+}
+
+/// As `rpclTileRegion`, for a region that may hold no samples. A tile need
+/// not contain a sample of every component: where a tile is narrower than a
+/// component's sub-sampling step, the tile-component is empty (ISO B.3), every
+/// one of its resolutions is empty, and it has no precincts and no packets
+/// (ISO B.6).
+pub fn rpclTileRegionOrEmpty(
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    levels: u8,
+    components: u16,
+    layers: u16,
+    precincts: []const Precinct,
+) !Plan {
+    if (x1 < x0 or y1 < y0 or components == 0 or layers == 0 or precincts.len == 0) {
         return PacketPlanError.InvalidDimensions;
     }
     if (levels > 32) return PacketPlanError.TooManyResolutions;

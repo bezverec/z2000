@@ -2134,15 +2134,57 @@ fn validateMultiTileTilePartSequence(
     // Tiles whose count was never signalled (TNsot 0 everywhere) are
     // structurally complete with at least one part; the strict decoder's
     // packet accounting decides whether the data is actually whole.
-    for (completed_tiles[0..tile_count], next_parts[0..tile_count], expected_parts[0..tile_count], plt_carry[0..tile_count]) |completed, next, expected, carry| {
+    for (completed_tiles[0..tile_count], next_parts[0..tile_count], expected_parts[0..tile_count], plt_carry[0..tile_count], 0..) |completed, next, expected, carry, tile_index| {
         if (carry != 0) return Jp2Error.InvalidCodestream;
         if (completed) continue;
         if (expected == 0 and next > 0) continue;
+        // A tile in which no component has a sample has no packets, and a
+        // codestream may carry no tile-part for it: Kakadu writes none.
+        if (next == 0 and try tileHasNoComponentSamples(payload, @intCast(tile_index))) continue;
         return Jp2Error.InvalidCodestream;
     }
     if (tlm_state) |state| {
         if (state.count != sequence_index) return Jp2Error.InvalidCodestream;
     }
+}
+
+/// Whether no component has a sample in tile `tile_index` of the codestream
+/// `payload`, whose SIZ the caller has validated: between `ceil(tx0 / XRsiz)`
+/// and `ceil(tx1 / XRsiz)`, and the same in y, there is none (ISO B.3).
+fn tileHasNoComponentSamples(payload: []const u8, tile_index: u32) !bool {
+    const lsiz = try readU16Be(payload, 4);
+    const segment_end = std.math.add(usize, 4, lsiz) catch return Jp2Error.InvalidCodestream;
+    if (segment_end > payload.len or segment_end < 6 + 36) return Jp2Error.InvalidCodestream;
+    const segment = payload[6..segment_end];
+    const components = try readU16Be(segment, 34);
+    if (segment.len != 36 + @as(usize, components) * 3) return Jp2Error.InvalidCodestream;
+    const xsiz: u64 = try readU32Be(segment, 2);
+    const ysiz: u64 = try readU32Be(segment, 6);
+    const xosiz: u64 = try readU32Be(segment, 10);
+    const yosiz: u64 = try readU32Be(segment, 14);
+    const xtsiz: u64 = try readU32Be(segment, 18);
+    const ytsiz: u64 = try readU32Be(segment, 22);
+    const xtosiz: u64 = try readU32Be(segment, 26);
+    const ytosiz: u64 = try readU32Be(segment, 30);
+    if (xtsiz == 0 or ytsiz == 0 or xsiz <= xtosiz or ysiz <= ytosiz) return Jp2Error.InvalidCodestream;
+    const columns = (xsiz - xtosiz + xtsiz - 1) / xtsiz;
+    const column = tile_index % columns;
+    const row = tile_index / columns;
+    const x0 = @max(xtosiz + column * xtsiz, xosiz);
+    const y0 = @max(ytosiz + row * ytsiz, yosiz);
+    const x1 = @min(xtosiz + (column + 1) * xtsiz, xsiz);
+    const y1 = @min(ytosiz + (row + 1) * ytsiz, ysiz);
+    for (0..components) |component| {
+        const xrsiz: u64 = segment[36 + component * 3 + 1];
+        const yrsiz: u64 = segment[36 + component * 3 + 2];
+        if (xrsiz == 0 or yrsiz == 0) return Jp2Error.InvalidCodestream;
+        if ((x1 + xrsiz - 1) / xrsiz > (x0 + xrsiz - 1) / xrsiz and
+            (y1 + yrsiz - 1) / yrsiz > (y0 + yrsiz - 1) / yrsiz)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn validateSotSegment(

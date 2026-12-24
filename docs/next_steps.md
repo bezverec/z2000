@@ -1297,15 +1297,35 @@ source (`kdu_compress Stiles={64,64} ORGgen_plt=yes Cuse_sop=yes
 Cuse_eph=yes Clayers=3 ORGtparts=R Corder=RPCL`, then `kdu_makeppm in
 out -ppt`). The PPT stream made from a PLT-less source decodes.
 
-One more, found on 2026-12-23 while making tiled test streams and older
-than that work: a tile in which a subsampled component has no samples
-is refused with InvalidCodestream while the headers are read: a 34x34
-luma plane with 17x17 chroma planes and `Stiles={33,33}` (`kdu_compress
--i y.pgm,cb.pgm,cr.pgm -o e.j2c Stiles={33,33} Creversible=yes
-Clevels=2`), whose second tile column covers luma column 33 and no
-chroma column. Kakadu decodes it back to the three source planes. (The
-other gap found that day, Kakadu `Cmodes=RESTART` streams with truncated
-blocks failing with InvalidBlock, was closed on 2026-12-24.)
+The two gaps found on 2026-12-23 while making tiled test streams were
+closed on 2026-12-24: Kakadu `Cmodes=RESTART` streams with truncated
+blocks, and a tile in which a subsampled component has no samples (a
+34x34 luma plane with 17x17 chroma planes and `Stiles={33,33}`), together
+with a tile-component that a reduction empties and a tile with no samples
+and no tile-part. What stays refused there, on purpose: a region, a
+single tile, or a reduction that leaves a component with no samples in
+the requested window (`InvalidCodestream`), because the returned planes
+cannot hold a component without any; only the band sink receives empty
+windows. Opening that needs a decision on what such a result looks like.
+The writer also still refuses a tile grid that leaves a tile-component
+empty (item 7).
+
+Seen on the way and still open: the planar decode treats a reversible
+sample outside its component's range in two ways. A whole decode
+refuses the stream (`InvalidCodestream`, `SampleOutOfRange` on the
+native path), while the same decode asked for as a region covering the
+whole image clamps and returns it, as Kakadu and Grok do. Streams that
+show it come from `opj_compress -i a.raw -F 35,34,3,8,u@1x1:2x2:2x2
+-t 34,34 -n 3` (OpenJPEG 2.5.4 reads the 18-wide chroma planes of the
+raw file as 17 wide and writes a stream whose last chroma column leaves
+the range). It predates the work above and is the same before and after
+it.
+
+Seen on the way and left as it is: for one of 600 random geometries
+(two components sampled 1x2, 9/7, no decomposition, 50x25 in tiles of
+11x1, where every second tile row has no samples) `kdu_compress` wrote a
+codestream without EOC. Kakadu, Grok, and OpenJPEG decode it; z2000
+requires the marker and refuses it, as it always has.
 
 The writer still refuses `--terminate-all` with more than one layer
 (`UnsupportedPayload`, "not yet wired"). The decoder now reads such

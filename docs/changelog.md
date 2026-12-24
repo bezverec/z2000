@@ -5,6 +5,78 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Tiles Without Samples Of A Component Decode (0.3.0 line)
+
+- A tile need not hold a sample of every component (ISO B.3): one
+  narrower than a component's sub-sampling step can lie between two of
+  its samples. Such a tile-component has no resolutions with samples, no
+  precincts, no packets, and no code-blocks. z2000 refused every stream
+  with one, with `InvalidCodestream` while the tile's headers were read:
+  a 34x34 image with 2x2 sub-sampled chroma in 33x33 tiles
+  (`kdu_compress -i y.pgm,cb.pgm,cr.pgm -o e.j2c Stiles={33,33}`), whose
+  second tile column is luma column 33 and no chroma column. It decodes
+  now, through the native, planar, upsampled, and band decodes and
+  `decode-temp-jp2`.
+- Two neighbouring cases were refused the same way and decode too. A
+  tile-component with one sample at an odd coordinate has none left one
+  resolution down while the tile still has samples of another component
+  there, so a reduced decode of a stream that decoded at full size
+  failed (35x34 with 33-wide tiles, `--reduce 1`). And a tile with no
+  sample of any component has no packets, and Kakadu writes no tile-part
+  for it; both the codestream reader and the JP2 audit required a
+  tile-part of every tile. They still require one of every tile that has
+  a sample.
+- How: packet plans and subband lists are built for an empty
+  tile-component too (`rpclTileRegionOrEmpty`,
+  `makeBandsForRegionOrEmpty`), and one may be empty only if it has no
+  code-blocks. Before a tile is reconstructed its components without
+  samples at the decoded resolution are taken out
+  (`StrictTileComponentSelection`), the tile is decoded as the tile it is
+  without them, and each one is reported as an empty window. Components
+  0 to 2 under a component transform share a grid, so they are absent
+  together and the rest decodes without the transform. A tile in which
+  every component has samples takes the path it took before.
+- Unchanged: a request whose window leaves a component with no samples
+  at all, a region or a single tile between two chroma rows, or a
+  reduction that empties a whole image component, is refused with
+  `InvalidCodestream` as before, since the planes a decode returns
+  cannot hold a component without any. The band decode, whose bands
+  follow the tile rows, hands such a band's empty windows to its sink,
+  and the upsampled decode widens its window to the chroma grid first,
+  as it did, so it never asks for one.
+  The writer is unchanged as well: it still refuses a tile grid that
+  leaves a tile-component empty (`UnsupportedPayload`), and its output
+  for the grids it accepts is byte for byte what it was.
+- Checked on 595 Kakadu 8.4.1 streams of random geometry (one to four
+  components sampled 1 to 4 in each axis, image and tile origins, tiles
+  down to one reference sample, 5/3 and 9/7, zero to four levels, all
+  five progression orders, one to three layers, packet lengths, SOP,
+  EPH, tile-parts, precincts, HT blocks, with and without a component
+  transform); 150 have an empty tile-component at full size, 290 one
+  that a reduction empties, more than 30 a tile with no tile-part.
+  2,217 whole decodes at reductions 0 to 3 on one and four threads were
+  compared with `kdu_expand`, Grok 22.1.1, and OpenJPEG 2.5.4: wherever
+  a reference decoded, z2000 equals at least one of them, exactly for
+  5/3 and within two LSB for 9/7 (Kakadu fails on some of these tiles
+  under `-reduce`, and OpenJPEG sizes a reduced sub-sampled component
+  differently). The native, planar, and band decodes agree with each
+  other. 2,716 regions and single tiles equal the same part of the whole
+  decode when every component has samples there and are refused when
+  one has none. Everything the previous version decoded from these
+  streams, 6,478 whole outputs and 7,192 windows, is unchanged.
+- Four committed Kakadu fixtures with Kakadu's decodes as references:
+  `kakadu-empty-tile-component-53` (also at reduction 1) and `-97`,
+  `kakadu-empty-tile-component-rct-alpha` (tiles with the fourth
+  component only), and `kakadu-sampleless-tile.jp2` (nine tile-parts for
+  eighteen tiles; an empty tile-part added for such a tile decodes the
+  same, one with bytes in it is refused). An OpenJPEG 2.5.4 stream of
+  the first geometry, which gives every tile a tile-part, decodes as
+  Kakadu and Grok decode it. The tests fail on the previous version. 7,650
+  corrupted variants (bit and byte damage, truncation, changed SIZ and
+  SOT fields, dropped and repeated tile-parts) in ReleaseSafe and Debug
+  end in a decode or an error, none in a crash. The corpus holds 217
+  entries: 194 decode passes, 23 expected rejections.
+
 ### Truncated Blocks Under RESTART Decode (0.3.0 line)
 
 - A code-block coded with a termination on every coding pass (COD style

@@ -46,6 +46,21 @@ pub fn makeBandsForRegion(
     levels: u8,
 ) ![]Band {
     if (x1 <= x0 or y1 <= y0) return SubbandError.InvalidDimensions;
+    return makeBandsForRegionOrEmpty(allocator, x0, y0, x1, y1, levels);
+}
+
+/// As `makeBandsForRegion`, for a region that may hold no samples (an empty
+/// tile-component, ISO B.3): the list still has `1 + 3 * levels` bands, each
+/// of them empty in at least one axis.
+pub fn makeBandsForRegionOrEmpty(
+    allocator: std.mem.Allocator,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    levels: u8,
+) ![]Band {
+    if (x1 < x0 or y1 < y0) return SubbandError.InvalidDimensions;
     if (levels > 32) return SubbandError.TooManyLevels;
 
     var list: std.ArrayList(Band) = .empty;
