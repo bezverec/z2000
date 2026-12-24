@@ -39,7 +39,7 @@ zig build run -- dng-to-jp2 input.dng output.jp2 [options]
 zig build run -- exr-to-jp2 input.exr output.jp2 [options]
 zig build run -- jp2-info output.jp2
 zig build run -- jp2-stats output.jp2
-zig build run -- decode-temp-jp2 output.jp2 reconstructed.tif [--tile-index N|--region X,Y,W,H] [--layers N] [--threads N] [--convert-to-srgb]
+zig build run -- decode-temp-jp2 output.jp2 reconstructed.tif [--tile-index N|--region X,Y,W,H] [--layers N] [--reduce N] [--threads N] [--convert-to-srgb]
 zig build run -- *.tif .jp2 [tiff-to-jp2 options]
 zig build run -- *.bmp .jp2 [tiff-to-jp2 options]
 zig build run -- *.png .jp2 [tiff-to-jp2 options]

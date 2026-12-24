@@ -5,6 +5,33 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### `decode-temp-jp2 --reduce N` (0.3.0 line)
+
+- The JP2-to-TIFF command takes `--reduce N`, as `j2k-to-pgx` and
+  `j2k-to-zraw` do: N resolution levels fewer, each side the full one
+  divided by 2^N and rounded up. It combines with `--region` and
+  `--tile-index` (given in full-size coordinates), `--layers`,
+  `--convert-to-srgb`, and `--timings`, in the explicit, shorthand, and
+  batch forms. The conversion beneath it took a reduction already; only
+  the option was missing, so reduced windows could be timed only from an
+  in-process harness.
+- Refused: more reductions than the codestream has levels, a reduction
+  that leaves the image without samples (`InvalidCodestream` for both),
+  and a reduced decode of an sYCC JP2 (`UnsupportedPayload`), whose
+  conversion places chroma by the full-size grid.
+- 361 JP2 and JPH files (the 77 fixtures, 270 Kakadu files of random
+  layout: gray, RGB, palette, gray and RGB with alpha, 8 to 16 bits, 5/3
+  and 9/7, Part 1 and HT, tiles, image and tile origins, and fourteen
+  2048x2048 bench images), every reduction up to their levels: 1,059
+  reduced decodes, 915 of them equal to Kakadu's or Grok's decode of the
+  file at that reduction (5/3 exactly, 9/7 within two levels) and the
+  others (alpha and sub-sampled layouts, which those tools write
+  differently) equal to the library decode of the codestream through the
+  command's colour step.
+  2,155 regions and single tiles at a reduction equal the library decode
+  of the same request. The new test compares the written TIFF with the
+  library decode for every layout the command dispatches.
+
 ### HT Codestreams With PPT Or A Tile-Part POC Say So (0.3.0 line)
 
 - An HTJ2K codestream is HOMOGENEOUS (T.814 8.5) when no tile-part header

@@ -585,8 +585,13 @@ Other commands:
 - **decode-temp-jp2 INPUT OUTPUT**: Strict-decode JP2 into TIFF. The command
   keeps its historical name for compatibility and accepts --tile-index or
   --region,
-  --layers, --threads, --t1-backend, --convert-to-srgb, and --timings. ICC conversion is opt-in;
+  --layers, --reduce, --threads, --t1-backend, --convert-to-srgb, and --timings. ICC conversion is opt-in;
   without the flag, profile bytes and samples are preserved unchanged.
+  `--reduce N` decodes N resolution levels fewer, so each side is the full
+  one divided by 2^N and rounded up; a region or tile is still given in
+  full-size coordinates. More reductions than the codestream has levels,
+  or one that leaves the image without samples, is refused, as is a
+  reduced sYCC conversion.
   Grayscale, gray+alpha, RGBA, palette, and subsampled RGB conversions are
   written band by band through a streaming TIFF writer, so peak memory is one
   tile-row band rather than the whole raster plus the whole file. A

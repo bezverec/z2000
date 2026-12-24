@@ -40116,6 +40116,179 @@ test "JP2-to-TIFF conversion dispatch streams every bounded layout" {
     }
 }
 
+/// The samples `convert.jp2ToTiff` should write for `bytes` under `options`,
+/// from the plain library decode of its codestream and the JP2's colour
+/// step, interleaved as `tiff.read` returns them.
+fn expectedConversionSamplesForTest(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    comptime layout: ConversionLayout,
+    options: codestream.DecodeOptions,
+) ![]u16 {
+    const j2k = try jp2.extractCodestream(allocator, bytes);
+    switch (layout) {
+        .grayscale => {
+            var gray = try codestream.decodeLosslessGrayWithOptions(allocator, j2k, options);
+            defer gray.deinit();
+            return allocator.dupe(u16, gray.samples);
+        },
+        .palette => {
+            var indexed = try codestream.decodeLosslessGrayWithOptions(allocator, j2k, options);
+            defer indexed.deinit();
+            var table = (try jp2.extractPalette(allocator, bytes)) orelse return error.MissingPalette;
+            defer table.deinit();
+            var rgb = try table.expand(allocator, indexed);
+            defer rgb.deinit();
+            return allocator.dupe(u16, rgb.samples);
+        },
+        .gray_alpha, .rgba => {
+            var planes = try codestream.decodeLosslessPlanarWithOptions(allocator, j2k, options);
+            defer planes.deinit();
+            var alpha = try tiff.AlphaImage.fromSamplePlanes(allocator, planes, .unassociated);
+            defer alpha.deinit();
+            return allocator.dupe(u16, alpha.samples);
+        },
+        .sampled_rgb => {
+            var planes = try codestream.decodeLosslessPlanarUpsampledWithOptions(allocator, j2k, options);
+            defer planes.deinit();
+            var rgb = try color.interleaveRgb(allocator, planes);
+            defer rgb.deinit();
+            return allocator.dupe(u16, rgb.samples);
+        },
+    }
+}
+
+test "JP2-to-TIFF conversion at a resolution reduction writes the reduced library decode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffers: [2][160]u8 = undefined;
+    const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/reduced.tif", .{directory});
+
+    // The band-by-band layouts: the file holds what the library decodes at
+    // the reduction, whole and for a region or a tile, on one thread and on
+    // several.
+    const layouts = [_]ConversionLayout{ .grayscale, .gray_alpha, .rgba, .palette, .sampled_rgb };
+    inline for (layouts) |layout| {
+        const bytes = try conversionFixture(allocator, layout);
+        defer allocator.free(bytes);
+        // The generated fixtures have two levels, the Kakadu 4:2:0 one has one.
+        const levels: u8 = if (layout == .sampled_rgb) 1 else 2;
+        const region = codestream.DecodeRegion{ .x0 = 5, .y0 = 2, .width = 19, .height = 21 };
+        var reduction: u8 = 0;
+        while (reduction <= levels) : (reduction += 1) {
+            const cases = [_]codestream.DecodeOptions{
+                .{ .threads = 1, .resolution_reduction = reduction },
+                .{ .threads = 8, .resolution_reduction = reduction },
+                .{ .threads = 1, .resolution_reduction = reduction, .reference_region = region },
+                .{ .threads = 8, .resolution_reduction = reduction, .tile_index = 0 },
+            };
+            for (cases) |options| {
+                const expected = try expectedConversionSamplesForTest(allocator, bytes, layout, options);
+                defer allocator.free(expected);
+                const result = try convert.jp2ToTiff(io, allocator, bytes, path, options, false, false);
+                var reparsed = try tiff.read(io, allocator, path);
+                defer reparsed.deinit();
+                const samples, const dimensions = switch (reparsed) {
+                    .rgb => |rgb| .{ rgb.samples, [2]usize{ rgb.width, rgb.height } },
+                    .grayscale => |gray| .{ gray.samples, [2]usize{ gray.width, gray.height } },
+                    .alpha => |alpha| .{ alpha.samples, [2]usize{ alpha.width, alpha.height } },
+                };
+                try std.testing.expectEqual(result.width, dimensions[0]);
+                try std.testing.expectEqual(result.height, dimensions[1]);
+                try std.testing.expectEqualSlices(u16, expected, samples);
+                // The whole image at reduction r is ceil(size / 2^r) a side.
+                if (options.reference_region == null and options.tile_index == null and layout != .sampled_rgb) {
+                    const step = @as(usize, 1) << @intCast(reduction);
+                    try std.testing.expectEqual((37 + step - 1) / step, result.width);
+                    try std.testing.expectEqual((29 + step - 1) / step, result.height);
+                }
+            }
+        }
+        // One reduction more than the levels is refused.
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            convert.jp2ToTiff(io, allocator, bytes, path, .{ .threads = 1, .resolution_reduction = levels + 1 }, false, false),
+        );
+    }
+
+    // Three-component JP2s: the 5/3 one through the RGB decode, the 8-bit
+    // 9/7 one through the row pipeline that writes the file as it decodes,
+    // and a 16-bit one.
+    const width = 75;
+    const height = 53;
+    const RgbCase = struct { bit_depth: u8, options: codestream.LosslessOptions };
+    const rgb_cases = [_]RgbCase{
+        .{ .bit_depth = 8, .options = .{ .levels = 3, .block_width = 16, .block_height = 16 } },
+        .{ .bit_depth = 8, .options = .{ .levels = 3, .block_width = 16, .block_height = 16, .tile_width = 40, .tile_height = 32 } },
+        .{ .bit_depth = 8, .options = .{ .levels = 3, .mct = .ict, .transform = .irreversible_9_7, .quantization = .scalar_expounded, .block_width = 32, .block_height = 32 } },
+        .{ .bit_depth = 8, .options = .{ .levels = 2, .mct = .ict, .transform = .irreversible_9_7, .quantization = .scalar_expounded, .high_throughput = true, .tile_width = 40, .tile_height = 32 } },
+        .{ .bit_depth = 16, .options = .{ .levels = 3, .block_width = 16, .block_height = 16 } },
+        .{ .bit_depth = 16, .options = .{ .levels = 2, .mct = .ict, .transform = .irreversible_9_7, .quantization = .scalar_expounded } },
+    };
+    for (rgb_cases) |case| {
+        const samples = try allocator.alloc(u16, width * height * 3);
+        defer allocator.free(samples);
+        const max: usize = (@as(usize, 1) << @intCast(case.bit_depth)) - 1;
+        for (samples, 0..) |*sample, index| {
+            const pixel = index / 3;
+            const value = ((pixel % width) * 3 + (pixel / width) * 2 + (index % 3) * 40 + (index * 7919) % 13) % 256;
+            sample.* = @intCast(value * max / 255);
+        }
+        const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = case.bit_depth, .samples = samples };
+        const encoded = try codestream.encodeLosslessWithOptions(allocator, rgb, case.options);
+        defer allocator.free(encoded);
+        const wrapped = try jp2.wrapRgbCodestream(allocator, rgb, encoded);
+        defer allocator.free(wrapped);
+        const region = codestream.DecodeRegion{ .x0 = 9, .y0 = 4, .width = 50, .height = 41 };
+        var reduction: u8 = 0;
+        while (reduction <= case.options.levels) : (reduction += 1) {
+            const cases = [_]codestream.DecodeOptions{
+                .{ .threads = 1, .resolution_reduction = reduction },
+                .{ .threads = 8, .resolution_reduction = reduction },
+                .{ .threads = 8, .resolution_reduction = reduction, .reference_region = region },
+                .{ .threads = 1, .resolution_reduction = reduction, .tile_index = 0 },
+            };
+            for (cases) |options| {
+                var expected = try codestream.decodeLosslessTemporaryWithOptions(allocator, encoded, options);
+                defer expected.deinit();
+                const result = try convert.jp2ToTiff(io, allocator, wrapped, path, options, false, false);
+                try std.testing.expectEqual(expected.width, result.width);
+                try std.testing.expectEqual(expected.height, result.height);
+                var reparsed = try tiff.read(io, allocator, path);
+                defer reparsed.deinit();
+                try std.testing.expect(reparsed == .rgb);
+                try std.testing.expectEqual(expected.width, reparsed.rgb.width);
+                try std.testing.expectEqual(expected.height, reparsed.rgb.height);
+                try std.testing.expectEqual(case.bit_depth, reparsed.rgb.bit_depth);
+                try std.testing.expectEqualSlices(u16, expected.samples, reparsed.rgb.samples);
+                if (options.reference_region == null and options.tile_index == null) {
+                    const step = @as(usize, 1) << @intCast(reduction);
+                    try std.testing.expectEqual((width + step - 1) / step, result.width);
+                    try std.testing.expectEqual((height + step - 1) / step, result.height);
+                }
+            }
+        }
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            convert.jp2ToTiff(io, allocator, wrapped, path, .{ .threads = 1, .resolution_reduction = case.options.levels + 1 }, false, false),
+        );
+    }
+
+    // sYCC conversion places chroma by the full-size grid and has no reduced
+    // form yet: the request is refused, sub-sampled or not.
+    inline for (.{ "testdata/kakadu-sycc420.jp2", "testdata/kakadu-sycc444.jp2" }) |name| {
+        const sycc = @embedFile(name);
+        _ = try convert.jp2ToTiff(io, allocator, sycc, path, .{ .threads = 1 }, false, false);
+        try std.testing.expectError(
+            codestream.CodestreamError.UnsupportedPayload,
+            convert.jp2ToTiff(io, allocator, sycc, path, .{ .threads = 1, .resolution_reduction = 1 }, false, false),
+        );
+    }
+}
+
 test "8-bit 9/7 JP2-to-TIFF conversion streams the same file on any thread count" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
