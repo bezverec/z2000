@@ -1297,20 +1297,20 @@ source (`kdu_compress Stiles={64,64} ORGgen_plt=yes Cuse_sop=yes
 Cuse_eph=yes Clayers=3 ORGtparts=R Corder=RPCL`, then `kdu_makeppm in
 out -ppt`). The PPT stream made from a PLT-less source decodes.
 
-Two more, found on 2026-12-23 while making tiled test streams, both
-older than that work. (1) Kakadu 8.4.1 streams with `Cmodes=RESTART`
-(termination on each coding pass) fail with InvalidBlock whenever passes
-are missing or the transform is irreversible: `kdu_compress -i g.pgm -o
-x.j2c Cmodes=RESTART -rate 2`, the same with `Creversible=yes`, with
-`Qstep=0.002` and no rate, with ERTERM, SEGMARK, or CAUSAL added, in one
-tile or many. `Cmodes=RESTART Creversible=yes` without a rate decodes,
-and so does `BYPASS|RESTART` at a rate. `kdu_expand` and Grok 22.1.1
-decode them. (2) A tile in which a subsampled component has no samples
+One more, found on 2026-12-23 while making tiled test streams and older
+than that work: a tile in which a subsampled component has no samples
 is refused with InvalidCodestream while the headers are read: a 34x34
 luma plane with 17x17 chroma planes and `Stiles={33,33}` (`kdu_compress
 -i y.pgm,cb.pgm,cr.pgm -o e.j2c Stiles={33,33} Creversible=yes
 Clevels=2`), whose second tile column covers luma column 33 and no
-chroma column. Kakadu decodes it back to the three source planes.
+chroma column. Kakadu decodes it back to the three source planes. (The
+other gap found that day, Kakadu `Cmodes=RESTART` streams with truncated
+blocks failing with InvalidBlock, was closed on 2026-12-24.)
+
+The writer still refuses `--terminate-all` with more than one layer
+(`UnsupportedPayload`, "not yet wired"). The decoder now reads such
+streams from Kakadu, OpenJPEG, and Grok at every layer prefix, so the
+writer's side can be opened and checked against it.
 
 ## Gate For Every Slice
 

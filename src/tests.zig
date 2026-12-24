@@ -19890,6 +19890,142 @@ test "EBCOT ISO MQ predictable termination decodes larger terminated block" {
     }
 }
 
+test "EBCOT terminate-all decoder reads a prefix of the passes as the continuous decoder does" {
+    // Rate allocation leaves a block a prefix of its coding passes. With a
+    // termination on every pass (TERMALL, Kakadu's RESTART) the prefix is
+    // the block's first segments, and it holds the decisions that the same
+    // passes of a continuous codeword hold, so both must decode to the same
+    // coefficients. The decoder used to refuse every prefix short of the
+    // whole block, which is every rate-limited or irreversible Kakadu
+    // RESTART stream.
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7a32_3031);
+    const random = prng.random();
+    const sizes = [_][2]usize{ .{ 64, 64 }, .{ 32, 32 }, .{ 13, 7 }, .{ 4, 4 }, .{ 64, 16 }, .{ 1, 9 } };
+    const scales = [_]f64{ 0.7, 3, 25, 400, 9000 };
+    const styles = [_]ebcot.CodeBlockStyle{
+        .{},
+        .{ .reset_context = true },
+        .{ .vertical_causal = true, .segmentation_symbols = true },
+        .{ .predictable_termination = true },
+        .{ .reset_context = true, .vertical_causal = true, .segmentation_symbols = true, .predictable_termination = true },
+    };
+    var plane: [64 * 64]i32 = undefined;
+    var direct_scratch = ebcot.DirectBlockScratch.init(allocator);
+    defer direct_scratch.deinit();
+    var scratch = ebcot.DecodeBlockScratch.init(allocator);
+    defer scratch.deinit();
+    var lengths: [ebcot.max_block_segments]u64 = undefined;
+    var prefixes: usize = 0;
+    var lossy_prefixes: usize = 0;
+    for (0..60) |round| {
+        const size = sizes[round % sizes.len];
+        const width = size[0];
+        const height = size[1];
+        const scale = scales[(round / sizes.len) % scales.len];
+        const samples = plane[0 .. width * height];
+        for (samples) |*sample| {
+            const magnitude: i32 = @intFromFloat(@floor(-@log(1.0 - random.float(f64)) * scale));
+            sample.* = if (random.boolean()) -magnitude else magnitude;
+        }
+        const rect = subband.Rect{ .x = 0, .y = 0, .width = width, .height = height };
+        for (styles) |continuous_style| {
+            var terminated_style = continuous_style;
+            terminated_style.terminate_all = true;
+            var terminated = try ebcot.encodeCodeBlockSegmentIsoMqTerminatedWithStyle(allocator, samples, width, rect, terminated_style);
+            defer terminated.deinit(allocator);
+            if (terminated.bitplanes == 0) continue;
+            var continuous = try ebcot.encodeCodeBlockSegmentDirectIsoScratchWithStyle(&direct_scratch, samples, width, rect, continuous_style);
+            defer continuous.deinit(allocator);
+            try std.testing.expectEqual(continuous.bitplanes, terminated.bitplanes);
+            try std.testing.expectEqual(continuous.pass_count, terminated.pass_count);
+            const spans = terminated.segments orelse return error.MissingSegments;
+            try std.testing.expectEqual(@as(usize, terminated.pass_count), spans.len);
+            for (spans, lengths[0..spans.len]) |span, *length| length.* = span.byte_length;
+
+            var byte_length: usize = 0;
+            for (1..@as(usize, terminated.pass_count) + 1) |passes| {
+                byte_length += @intCast(lengths[passes - 1]);
+                const actual = try ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
+                    &scratch,
+                    terminated.bitplanes,
+                    @intCast(passes),
+                    terminated.bytes[0..byte_length],
+                    lengths[0..passes],
+                    width,
+                    height,
+                    terminated_style,
+                    null,
+                );
+                const expected = try ebcot.decodeCodeBlockPayloadContinuousInferredIsoMqWithStyle(
+                    allocator,
+                    continuous.bitplanes,
+                    @intCast(passes),
+                    continuous.bytes,
+                    width,
+                    height,
+                    continuous_style,
+                );
+                defer allocator.free(expected);
+                try std.testing.expectEqualSlices(i32, expected, actual);
+                if (passes == terminated.pass_count) {
+                    try std.testing.expectEqualSlices(i32, samples, actual);
+                } else {
+                    prefixes += 1;
+                    if (!std.mem.eql(i32, samples, actual)) lossy_prefixes += 1;
+                }
+            }
+            try std.testing.expectEqual(terminated.bytes.len, byte_length);
+
+            // The passes and the segments must still agree, a pass past the
+            // block's last bit-plane is still malformed, and so are bytes
+            // that the segments do not account for.
+            const all = lengths[0..spans.len];
+            if (spans.len > 1) {
+                try std.testing.expectError(ebcot.EbcotError.InvalidBlock, ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
+                    &scratch,
+                    terminated.bitplanes,
+                    terminated.pass_count - 1,
+                    terminated.bytes,
+                    all,
+                    width,
+                    height,
+                    terminated_style,
+                    null,
+                ));
+            }
+            if (spans.len > 1 and all[all.len - 1] != 0) {
+                try std.testing.expectError(ebcot.EbcotError.InvalidBlock, ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
+                    &scratch,
+                    terminated.bitplanes,
+                    terminated.pass_count - 1,
+                    terminated.bytes,
+                    all[0 .. all.len - 1],
+                    width,
+                    height,
+                    terminated_style,
+                    null,
+                ));
+            }
+            lengths[spans.len] = 0;
+            try std.testing.expectError(ebcot.EbcotError.InvalidBlock, ebcot.decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
+                &scratch,
+                terminated.bitplanes,
+                terminated.pass_count + 1,
+                terminated.bytes,
+                lengths[0 .. spans.len + 1],
+                width,
+                height,
+                terminated_style,
+                null,
+            ));
+        }
+    }
+    try std.testing.expect(prefixes > 4000);
+    // Nearly every prefix leaves magnitude bits out.
+    try std.testing.expect(lossy_prefixes > prefixes - prefixes / 10);
+}
+
 test "EBCOT direct MQ segment matches symbol oracle" {
     const allocator = std.testing.allocator;
     const plane = [_]i32{
@@ -30656,6 +30792,83 @@ test "arithmetic bypass spanning quality layers decodes" {
     try std.testing.expectEqual(@as(usize, 32), lossy.width);
     try std.testing.expectEqual(@as(usize, 32), lossy.height);
     try std.testing.expectEqual(reference.samples.len, lossy.samples.len);
+}
+
+test "Kakadu RESTART streams with truncated blocks decode as Kakadu decodes them" {
+    const allocator = std.testing.allocator;
+    // `Cmodes=RESTART` terminates the codeword after every coding pass, and
+    // a rate target leaves most blocks a prefix of their passes. The decoder
+    // for that style used to require every pass of a block, so it refused
+    // these two streams with InvalidBlock, as it did every rate-limited or
+    // irreversible RESTART stream from Kakadu. The references are Kakadu
+    // 8.4.1's own decodes: the reversible stream must match them sample for
+    // sample, with all three layers and with the first alone; the 9/7 one,
+    // which also resets contexts and uses causal contexts, predictable
+    // termination, and segmentation symbols, within one LSB.
+    const Case = struct {
+        stream: []const u8,
+        style: u8,
+        layers: u16,
+        peak: u16,
+        references: [3][]const u8,
+    };
+    const reversible = @embedFile("testdata/kakadu-restart-truncated-53.j2c");
+    const cases = [_]Case{
+        .{ .stream = reversible, .style = 0x04, .layers = 0, .peak = 0, .references = .{
+            @embedFile("testdata/kakadu-restart-truncated-53-c0.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-53-c1.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-53-c2.pgx"),
+        } },
+        .{ .stream = reversible, .style = 0x04, .layers = 1, .peak = 0, .references = .{
+            @embedFile("testdata/kakadu-restart-truncated-53-layer1-c0.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-53-layer1-c1.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-53-layer1-c2.pgx"),
+        } },
+        .{ .stream = @embedFile("testdata/kakadu-restart-truncated-97.j2c"), .style = 0x3e, .layers = 0, .peak = 1, .references = .{
+            @embedFile("testdata/kakadu-restart-truncated-97-c0.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-97-c1.pgx"),
+            @embedFile("testdata/kakadu-restart-truncated-97-c2.pgx"),
+        } },
+    };
+    for (cases) |case| {
+        const cod = findMarker(case.stream, codestream.markerValue("cod")).?;
+        try std.testing.expectEqual(case.style, case.stream[cod + 12]);
+
+        for ([_]u8{ 1, 8 }) |threads| {
+            const options = codestream.DecodeOptions{ .threads = threads, .quality_layer_limit = case.layers };
+            // The planar entry point takes three components under ICT only
+            // as interleaved RGB, which is decoded below.
+            if (case.peak == 0) {
+                var planar = try codestream.decodeLosslessPlanarWithOptions(allocator, case.stream, options);
+                defer planar.deinit();
+                try std.testing.expectEqual(@as(usize, 3), planar.planes.len);
+                for (planar.planes, case.references) |plane, reference| {
+                    const difference = try compareUnsigned8Pgx(plane, reference);
+                    try std.testing.expect(difference.peak <= case.peak);
+                }
+            }
+
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, case.stream, options, .{});
+            defer native.deinit();
+            for (native.planes, case.references) |plane, reference| {
+                const narrowed = try allocator.alloc(u16, plane.samples.len);
+                defer allocator.free(narrowed);
+                for (plane.samples, narrowed) |sample, *out| out.* = @intCast(sample);
+                const difference = try compareUnsigned8Pgx(narrowed, reference);
+                try std.testing.expect(difference.peak <= case.peak);
+            }
+
+            var interleaved = try codestream.decodeLosslessTemporaryWithOptions(allocator, case.stream, options);
+            defer interleaved.deinit();
+            const component_plane = try allocator.alloc(u16, interleaved.samples.len / 3);
+            defer allocator.free(component_plane);
+            for (case.references, 0..) |reference, component| {
+                for (component_plane, 0..) |*out, pixel| out.* = interleaved.samples[pixel * 3 + component];
+                const difference = try compareUnsigned8Pgx(component_plane, reference);
+                try std.testing.expect(difference.peak <= case.peak);
+            }
+        }
+    }
 }
 
 test "combined resolution/layer/component tile-part divisions decode" {

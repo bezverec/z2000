@@ -4237,8 +4237,9 @@ pub fn decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed(
         return scratch.coeffs.items;
     }
 
+    // As above: a truncated prefix of the coding passes is legal.
     const expected_passes = expectedCodingPasses(bitplanes);
-    if (pass_count != expected_passes) return EbcotError.InvalidBlock;
+    if (pass_count > expected_passes) return EbcotError.InvalidBlock;
     // One terminated segment per pass.
     if (segment_lengths.len != pass_count) return EbcotError.InvalidBlock;
     var total_bytes: u64 = 0;

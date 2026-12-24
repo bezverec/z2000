@@ -6946,6 +6946,108 @@
       "features": ["ht-block-coder", "jp2-core-container"],
       "expectation": "fail_closed",
       "expected_error": "UnsupportedColorSpace"
+    },
+    {
+      "id": "kakadu-restart-truncated-53",
+      "path": "src/testdata/kakadu-restart-truncated-53.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "native",
+      "sha256": "17bfcaf874229fb28d249091626912cbcd2cd4a8b6fbc0eadbeccfe4bfe5def3",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-97-native-multitile-source.ppm",
+        "version": "8.4.1",
+        "origin": "reversible 5/3 with RCT, a termination on every coding pass (Cmodes=RESTART), and three layers at 2, 6, and 12 bits per pixel, below the 22 of the lossless stream, so code blocks carry a prefix of their coding passes",
+        "license": "project-generated synthetic source and test fixture under the repository license",
+        "redistribution": "source PPM, codestream, and PGX references committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-97-native-multitile-source.ppm -o src/testdata/kakadu-restart-truncated-53.j2c Creversible=yes Cmodes=RESTART Clayers=3 -rate 2,6,12 Clevels=2 Cblk={16,16} -quiet; kdu_expand -i src/testdata/kakadu-restart-truncated-53.j2c -o src/testdata/kakadu-restart-truncated-53-c0.pgx,src/testdata/kakadu-restart-truncated-53-c1.pgx,src/testdata/kakadu-restart-truncated-53-c2.pgx; the same with -layers 1 into the -layer1- names"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand PGX planes, matched sample for sample; src/tests.zig also matches the first layer alone against the -layer1- planes",
+      "features": [
+        "t1-code-block-styles",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-restart-truncated-53-c0.pgx",
+          "sha256": "7ff47fc6f0d2a68b74d5ddcd31eedb8d5c9e631181051d8dc25ca87194bbe48c",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-restart-truncated-53-c1.pgx",
+          "sha256": "242240fc1e38f1a54daea244b23f578314420cb50b35cd214330237f6a9064d1",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-restart-truncated-53-c2.pgx",
+          "sha256": "b93da80fce17fb20fd9c6d166dab847b4f7043f37bfc5440d176e53d607246ac",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
+    },
+    {
+      "id": "kakadu-restart-truncated-97",
+      "path": "src/testdata/kakadu-restart-truncated-97.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "native",
+      "sha256": "28dcaf2b0dc8b61cf78c80dd213143a87b2c64f5020feed20f6caf9fcf975acf",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-97-native-multitile-source.ppm",
+        "version": "8.4.1",
+        "origin": "irreversible 9/7 with ICT, a termination on every coding pass together with context reset, causal contexts, predictable termination, and segmentation symbols (code-block style 0x3e), two layers at 4 and 10 bits per pixel, so code blocks carry a prefix of their coding passes",
+        "license": "project-generated synthetic source and test fixture under the repository license",
+        "redistribution": "source PPM, codestream, and PGX references committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-97-native-multitile-source.ppm -o src/testdata/kakadu-restart-truncated-97.j2c Cmodes=RESTART|RESET|CAUSAL|ERTERM|SEGMARK Clayers=2 -rate 4,10 Clevels=2 Cblk={16,16} -quiet; kdu_expand -i src/testdata/kakadu-restart-truncated-97.j2c -o src/testdata/kakadu-restart-truncated-97-c0.pgx,src/testdata/kakadu-restart-truncated-97-c1.pgx,src/testdata/kakadu-restart-truncated-97-c2.pgx"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand PGX planes; native peak error <= 1 and MSE <= 0.12 per component (measured 155, 101, and 192 of 1920 samples one LSB away)",
+      "features": [
+        "t1-code-block-styles",
+        "irreversible-97"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-restart-truncated-97-c0.pgx",
+          "sha256": "d7b365632e6dc64f7680cc6143be1393da8cc17c236cb5c4e69d86d8002febd9",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.12
+        },
+        {
+          "path": "src/testdata/kakadu-restart-truncated-97-c1.pgx",
+          "sha256": "a671d401309049c2de1145fad2662711ba777c0bfb646ce4bf4b983ecbeeda68",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.12
+        },
+        {
+          "path": "src/testdata/kakadu-restart-truncated-97-c2.pgx",
+          "sha256": "15259a2db05bd519812a3c6f94089dcfa05ba24ab80bd9a92c6bef81926f5e7a",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 1,
+          "max_mse": 0.12
+        }
+      ]
     }
   ]
 }

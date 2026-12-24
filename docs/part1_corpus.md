@@ -70,7 +70,9 @@ and three committed Kakadu HT fixtures; then the checkout's 20 JPH files
 (`testfiles_jph`) and committed Kakadu JPH and mixed-coder files, 211
 entries in all: 188 decode passes, 23 expected fail-closed cases, and no
 mismatch with the optional root; 109 passes, 19 fail-closed cases, and 83
-skips without it. The 25
+skips without it. Two Kakadu RESTART fixtures with truncated blocks,
+added on 2026-12-24 with Kakadu's decodes as references, make it 213
+entries and 190 passes (111 without the root). The 25
 lossless transcodes reuse their originals' T.803 references, since z2000
 decodes each exactly as it decodes the original. The 15 B-limited ones,
 which drop coding passes, are pinned by native hashes, checked when they

@@ -5,6 +5,51 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Truncated Blocks Under RESTART Decode (0.3.0 line)
+
+- A code-block coded with a termination on every coding pass (COD style
+  bit 0x04: Kakadu's `Cmodes=RESTART`, `-M 4` in OpenJPEG and Grok) was
+  decoded only when it carried every pass down to its last bit-plane.
+  Rate allocation leaves most blocks a prefix of their passes, and Kakadu
+  drops passes of irreversible blocks even without a rate, so every such
+  stream but an unconstrained lossless one failed with `InvalidBlock`:
+  `kdu_compress Cmodes=RESTART -rate 2`, with or without
+  `Creversible=yes`, `Qstep=0.002` alone, with RESET, CAUSAL, ERTERM, or
+  SEGMARK added, `opj_compress -M 4 -r 20`, `grk_compress -M 4 -r 20`.
+  The bypass decoders got this fix on 2026-08-18; the decoder for
+  termination without bypass kept the check for the whole count
+  (`decodeCodeBlockPayloadTerminatedIsoMqScratchWithStyleProfiledBorrowed`).
+  Only a pass count past the block's last bit-plane is malformed now; the
+  count still has to equal the number of signalled segments, and their
+  lengths the block's bytes. z2000's own writer was not affected: it
+  refuses more than one layer under `--terminate-all` and keeps every
+  pass in the one.
+- Against Kakadu 8.4.1's decode: 1,536 decodes of 336 Kakadu streams
+  (eight style combinations with RESTART, six of them without BYPASS; 5/3
+  at one rate, with four layers ending lossless, and with three truncated
+  layers; 9/7 at one rate, with five layers, and by `Qstep` with one and
+  three layers; one tile, 256-sample tiles with packet lengths, precincts
+  with SOP and EPH, and 300x211 tiles off the origin with 64x4 blocks;
+  8-bit RGB, 8-bit and 16-bit gray), each whole, at every layer prefix,
+  and at two reductions. Every 5/3 decode equals Kakadu's sample for
+  sample, layer prefixes included; every 9/7 one is within one LSB.
+  Eight OpenJPEG 2.5.4 and Grok 22.1.1 streams (`-M 4`, `-M 60`, `-M 62`
+  at rates, layered, tiled), all refused before, decode as
+  `opj_decompress` and `grk_decompress` decode them: exactly for 5/3,
+  within one LSB for 9/7.
+- Two committed Kakadu fixtures with Kakadu's decodes as references:
+  `kakadu-restart-truncated-53` (RCT, three layers, matched exactly, and
+  its first layer alone too) and `kakadu-restart-truncated-97` (ICT with
+  RESET, CAUSAL, ERTERM, and SEGMARK, within one LSB), through the
+  native and the interleaved decode, and the planar one for the
+  reversible stream, on one and eight threads. A new block-level test
+  decodes every pass prefix of 60 random blocks in five styles, more
+  than 4,000 prefixes, and requires what the same passes of a continuous
+  codeword decode to. Both tests fail with the old check. 3,000 corrupted RESTART streams in ReleaseSafe (raw and
+  JP2, one and four threads, layer limits, reductions) end in a decode
+  or an error, none in a crash. The corpus holds 213 entries: 190 decode
+  passes, 23 expected rejections.
+
 ### Packet Headers Cost Less On Every Request (0.3.0 line)
 
 - Four changes to the stage every decode pays before its first block,
