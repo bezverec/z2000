@@ -687,8 +687,14 @@ Primary public functions:
   the requested rectangle's offset inside it; the second cuts that rectangle
   out of the converted window. The bounded sampled sYCC-to-sRGB CLI path uses
   them, so `--tile-index` and `--region` return exactly the corresponding crop
-  of a full conversion. Reduced conversion is not reachable from the current
-  front ends and stays fail-closed.
+  of a full conversion. With `resolution_reduction` the alignment is done on
+  the reduced grid, where the reduced planes are an image of their own:
+  `source` stays in full-size coordinates, `origin_x`/`origin_y` give the
+  window's origin on the reduced grid, which is the image origin
+  `color.syccToSrgb` has to be given, and the offsets and size are in decoded
+  samples. A reduced conversion of the whole image takes
+  `reducedReferenceCoordinate(image_origin, reduction)` as its origin. So
+  `--reduce` composes with `--tile-index` and `--region` on an sYCC JP2.
   `DecodeOptions.rgb8_raster` points at an `Rgb8Raster` with room requested
   before (`prefix_len`) and after (`suffix_len`) the pixels. Where it applies
   (a single-tile, full-resolution, uncropped interleaved RGB decode of 8-bit

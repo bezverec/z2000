@@ -382,6 +382,16 @@ here so they are not rediscovered as new.
 - **Grok 20.4.19 misdecodes the five-component JPH `file10`** (components 0
   to 2 off by up to 255), which Kakadu and z2000 decode exactly as its
   published `reference_jph` images (`file10_b12`).
+- Reduced sYCC (2026-12-25, OpenJPEG 2.5.4 `opj_decompress -r N`, 21
+  Kakadu JP2 files of 61x47 at seven image origins in 4:2:0, 4:2:2, and
+  4:4:4): OpenJPEG takes the chroma phase of a reduced image from the
+  parity of the full-size origin, which it keeps while the component
+  planes shrink. z2000 takes it from the origin on the reduced grid.
+  Where the two parities agree the outputs are the same but for one to
+  three pixels one code value apart in one channel (rounding, at full
+  size too); where they differ OpenJPEG's chroma is one reduced sample
+  off. Grok 22.1.1 writes such a file as YCbCr without converting it, at
+  any reduction, so it is no RGB reference here.
 - Neither renders the sYCC 4:2:0 JPH `file3` to RGB: `kdu_expand -o x.tif`
   writes only the Y component (with a colour space warning) and
   `grk_decompress` an unconverted YCbCr TIFF. Grok also renders the palette

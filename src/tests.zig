@@ -39381,93 +39381,136 @@ test "chroma-aligned selection converts sampled sYCC like the full conversion" {
     });
     defer allocator.free(encoded);
 
-    const sycc_sampling = color.SyccSampling{
-        .image_origin_x = image_origin_x,
-        .image_origin_y = image_origin_y,
-        .chroma_x = 2,
-        .chroma_y = 2,
-    };
-    var full_planes = try codestream.decodeLosslessPlanar(allocator, encoded);
-    defer full_planes.deinit();
-    var full_rgb = try color.syccToSrgb(allocator, full_planes, sycc_sampling);
-    defer full_rgb.deinit();
-    try std.testing.expectEqual(@as(usize, width), full_rgb.width);
-
     try std.testing.expectEqual(
         @as(?codestream.ChromaAlignedSelection, null),
         try codestream.chromaAlignedSelection(allocator, encoded, .{}, 2, 2),
     );
+    try std.testing.expectEqual(
+        @as(?codestream.ChromaAlignedSelection, null),
+        try codestream.chromaAlignedSelection(allocator, encoded, .{ .resolution_reduction = 2 }, 2, 2),
+    );
+    try std.testing.expectError(
+        codestream.CodestreamError.InvalidCodestream,
+        codestream.chromaAlignedSelection(allocator, encoded, .{ .resolution_reduction = 3 }, 2, 2),
+    );
 
     const image_x1 = image_origin_x + width;
     const image_y1 = image_origin_y + height;
-    const selectors = 4 + 12;
-    for (0..selectors) |index| {
-        var options = codestream.DecodeOptions{};
-        var rect: tile_grid.Rect = undefined;
-        if (index < 4) {
-            // Both chroma parities on each axis, against an odd image origin.
-            rect = .{
-                .x0 = image_origin_x + @as(u32, @intCast(index % 2)),
-                .y0 = image_origin_y + @as(u32, @intCast(index / 2)),
-                .x1 = image_origin_x + @as(u32, @intCast(index % 2)) + 25,
-                .y1 = image_origin_y + @as(u32, @intCast(index / 2)) + 21,
-            };
-            options.reference_region = .{
-                .x0 = rect.x0,
-                .y0 = rect.y0,
-                .width = rect.x1 - rect.x0,
-                .height = rect.y1 - rect.y0,
-            };
-        } else {
-            const tile_index: u32 = @intCast(index - 4);
-            const column = tile_index % 3;
-            const row = tile_index / 3;
-            rect = .{
-                .x0 = @max(tile_origin_x + column * tile_width, image_origin_x),
-                .y0 = @max(row * tile_height, image_origin_y),
-                .x1 = @min(tile_origin_x + (column + 1) * tile_width, image_x1),
-                .y1 = @min((row + 1) * tile_height, image_y1),
-            };
-            options.tile_index = tile_index;
-        }
+    // A reduced decode is an image on the reduced grid, where a coordinate
+    // is the reference one divided by 2^N and rounded up: the conversion
+    // takes its chroma phase from the origin there, and a selection is
+    // aligned there. Reduced conversion used to be refused.
+    const region_starts = [_][2]u32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 }, .{ 2, 3 }, .{ 7, 2 }, .{ 9, 10 }, .{ 13, 5 } };
+    for ([_]u8{ 0, 1, 2 }) |reduction| {
+        const reduce = struct {
+            fn coordinate(value: u32, levels: u8) u32 {
+                return (value + (@as(u32, 1) << @as(u5, @intCast(levels))) - 1) >> @as(u5, @intCast(levels));
+            }
+        }.coordinate;
+        const reduced_origin_x = reduce(image_origin_x, reduction);
+        const reduced_origin_y = reduce(image_origin_y, reduction);
+        try std.testing.expectEqual(reduced_origin_x, codestream.reducedReferenceCoordinate(image_origin_x, reduction));
 
-        const selection = (try codestream.chromaAlignedSelection(allocator, encoded, options, 2, 2)).?;
-        // The window starts on a chroma boundary unless it is clamped to the
-        // image origin, where the real edge phase already applies.
-        try std.testing.expect(selection.source.x0 == image_origin_x or selection.source.x0 % 2 == 0);
-        try std.testing.expect(selection.source.y0 == image_origin_y or selection.source.y0 % 2 == 0);
-        try std.testing.expectEqual(rect.x0 - selection.source.x0, selection.offset_x);
-        try std.testing.expectEqual(rect.y0 - selection.source.y0, selection.offset_y);
-
-        var window_options = options;
-        window_options.tile_index = null;
-        window_options.reference_region = selection.source;
-        var window_planes = try codestream.decodeLosslessPlanarWithOptions(
-            allocator,
-            encoded,
-            window_options,
-        );
-        defer window_planes.deinit();
-        var converted = try color.syccToSrgb(allocator, window_planes, .{
-            .image_origin_x = selection.source.x0,
-            .image_origin_y = selection.source.y0,
+        var full_planes = try codestream.decodeLosslessPlanarWithOptions(allocator, encoded, .{ .resolution_reduction = reduction });
+        defer full_planes.deinit();
+        var full_rgb = try color.syccToSrgb(allocator, full_planes, .{
+            .image_origin_x = reduced_origin_x,
+            .image_origin_y = reduced_origin_y,
             .chroma_x = 2,
             .chroma_y = 2,
         });
-        defer converted.deinit();
-        var cropped = try codestream.cropConvertedChromaAlignedSelection(allocator, converted, selection);
-        defer cropped.deinit();
+        defer full_rgb.deinit();
+        try std.testing.expectEqual(@as(usize, reduce(image_x1, reduction) - reduced_origin_x), full_rgb.width);
+        try std.testing.expectEqual(@as(usize, reduce(image_y1, reduction) - reduced_origin_y), full_rgb.height);
 
-        var expected = try tile_grid.extractRgbTile(allocator, full_rgb, .{
-            .x0 = rect.x0 - image_origin_x,
-            .y0 = rect.y0 - image_origin_y,
-            .x1 = rect.x1 - image_origin_x,
-            .y1 = rect.y1 - image_origin_y,
-        });
-        defer expected.deinit();
-        try std.testing.expectEqual(expected.width, cropped.width);
-        try std.testing.expectEqual(expected.height, cropped.height);
-        try std.testing.expectEqualSlices(u16, expected.samples, cropped.samples);
+        const selectors = region_starts.len + 12;
+        for (0..selectors) |index| {
+            var options = codestream.DecodeOptions{ .resolution_reduction = reduction };
+            var rect: tile_grid.Rect = undefined;
+            if (index < region_starts.len) {
+                // Both chroma parities on each axis, against an odd image
+                // origin, at full size and on the reduced grids.
+                rect = .{
+                    .x0 = image_origin_x + region_starts[index][0],
+                    .y0 = image_origin_y + region_starts[index][1],
+                    .x1 = image_origin_x + region_starts[index][0] + 25,
+                    .y1 = image_origin_y + region_starts[index][1] + 21,
+                };
+                options.reference_region = .{
+                    .x0 = rect.x0,
+                    .y0 = rect.y0,
+                    .width = rect.x1 - rect.x0,
+                    .height = rect.y1 - rect.y0,
+                };
+            } else {
+                const tile_index: u32 = @intCast(index - region_starts.len);
+                const column = tile_index % 3;
+                const row = tile_index / 3;
+                rect = .{
+                    .x0 = @max(tile_origin_x + column * tile_width, image_origin_x),
+                    .y0 = @max(row * tile_height, image_origin_y),
+                    .x1 = @min(tile_origin_x + (column + 1) * tile_width, image_x1),
+                    .y1 = @min((row + 1) * tile_height, image_y1),
+                };
+                options.tile_index = tile_index;
+            }
+            const reduced = tile_grid.Rect{
+                .x0 = reduce(rect.x0, reduction),
+                .y0 = reduce(rect.y0, reduction),
+                .x1 = reduce(rect.x1, reduction),
+                .y1 = reduce(rect.y1, reduction),
+            };
+
+            const selection = (try codestream.chromaAlignedSelection(allocator, encoded, options, 2, 2)).?;
+            // The window starts on a chroma boundary unless it is clamped to
+            // the image origin, where the real edge phase already applies.
+            try std.testing.expect(selection.origin_x == reduced_origin_x or selection.origin_x % 2 == 0);
+            try std.testing.expect(selection.origin_y == reduced_origin_y or selection.origin_y % 2 == 0);
+            try std.testing.expectEqual(reduced.x0 - selection.origin_x, selection.offset_x);
+            try std.testing.expectEqual(reduced.y0 - selection.origin_y, selection.offset_y);
+            // The decode window is given at full size, inside the image and
+            // not after the request, and reduces to the aligned origin.
+            try std.testing.expect(selection.source.x0 >= image_origin_x and selection.source.x0 <= rect.x0);
+            try std.testing.expect(selection.source.y0 >= image_origin_y and selection.source.y0 <= rect.y0);
+            try std.testing.expectEqual(selection.origin_x, reduce(selection.source.x0, reduction));
+            try std.testing.expectEqual(selection.origin_y, reduce(selection.source.y0, reduction));
+            try std.testing.expectEqual(rect.x1, selection.source.x0 + selection.source.width);
+            try std.testing.expectEqual(rect.y1, selection.source.y0 + selection.source.height);
+            if (reduction == 0) {
+                try std.testing.expectEqual(selection.source.x0, selection.origin_x);
+                try std.testing.expectEqual(selection.source.y0, selection.origin_y);
+            }
+
+            var window_options = options;
+            window_options.tile_index = null;
+            window_options.reference_region = selection.source;
+            var window_planes = try codestream.decodeLosslessPlanarWithOptions(
+                allocator,
+                encoded,
+                window_options,
+            );
+            defer window_planes.deinit();
+            var converted = try color.syccToSrgb(allocator, window_planes, .{
+                .image_origin_x = selection.origin_x,
+                .image_origin_y = selection.origin_y,
+                .chroma_x = 2,
+                .chroma_y = 2,
+            });
+            defer converted.deinit();
+            var cropped = try codestream.cropConvertedChromaAlignedSelection(allocator, converted, selection);
+            defer cropped.deinit();
+
+            var expected = try tile_grid.extractRgbTile(allocator, full_rgb, .{
+                .x0 = reduced.x0 - reduced_origin_x,
+                .y0 = reduced.y0 - reduced_origin_y,
+                .x1 = reduced.x1 - reduced_origin_x,
+                .y1 = reduced.y1 - reduced_origin_y,
+            });
+            defer expected.deinit();
+            try std.testing.expectEqual(expected.width, cropped.width);
+            try std.testing.expectEqual(expected.height, cropped.height);
+            try std.testing.expectEqualSlices(u16, expected.samples, cropped.samples);
+        }
     }
 }
 
@@ -41320,14 +41363,86 @@ test "JP2-to-TIFF conversion at a resolution reduction writes the reduced librar
         );
     }
 
-    // sYCC conversion places chroma by the full-size grid and has no reduced
-    // form yet: the request is refused, sub-sampled or not.
-    inline for (.{ "testdata/kakadu-sycc420.jp2", "testdata/kakadu-sycc444.jp2" }) |name| {
-        const sycc = @embedFile(name);
-        _ = try convert.jp2ToTiff(io, allocator, sycc, path, .{ .threads = 1 }, false, false);
+    // A reduced sYCC conversion used to be refused: chroma was placed by
+    // the full-size grid only. The reduced planes are an image on the
+    // reduced grid, converted with their origin there, and a region or tile
+    // is the matching part of that image.
+    const Sycc = struct { bytes: []const u8, chroma: [2]u8, levels: u8 };
+    const sycc_files = [_]Sycc{
+        .{ .bytes = @embedFile("testdata/kakadu-sycc420.jp2"), .chroma = .{ 2, 2 }, .levels = 1 },
+        .{ .bytes = @embedFile("testdata/kakadu-sycc420-origin.jp2"), .chroma = .{ 2, 2 }, .levels = 1 },
+        .{ .bytes = @embedFile("testdata/kakadu-sycc422.jp2"), .chroma = .{ 2, 1 }, .levels = 1 },
+        .{ .bytes = @embedFile("testdata/kakadu-sycc444.jp2"), .chroma = .{ 1, 1 }, .levels = 1 },
+    };
+    for (sycc_files) |file| {
+        const info = try jp2.parseInfo(allocator, file.bytes);
+        const j2k = try jp2.extractParsedCodestream(file.bytes);
+        for (0..@as(usize, file.levels) + 1) |level| {
+            const reduction: u8 = @intCast(level);
+            const origin_x = codestream.reducedReferenceCoordinate(info.image_origin_x, reduction);
+            const origin_y = codestream.reducedReferenceCoordinate(info.image_origin_y, reduction);
+            var planes = try codestream.decodeLosslessPlanarWithOptions(allocator, j2k, .{ .resolution_reduction = reduction });
+            defer planes.deinit();
+            var expected = try color.syccToSrgb(allocator, planes, .{
+                .image_origin_x = origin_x,
+                .image_origin_y = origin_y,
+                .chroma_x = file.chroma[0],
+                .chroma_y = file.chroma[1],
+            });
+            defer expected.deinit();
+            const end_x = codestream.reducedReferenceCoordinate(info.image_origin_x + info.width, reduction);
+            const end_y = codestream.reducedReferenceCoordinate(info.image_origin_y + info.height, reduction);
+            try std.testing.expectEqual(@as(usize, end_x - origin_x), expected.width);
+            try std.testing.expectEqual(@as(usize, end_y - origin_y), expected.height);
+
+            const whole = try convert.jp2ToTiff(io, allocator, file.bytes, path, .{ .threads = 1, .resolution_reduction = reduction }, false, false);
+            try std.testing.expectEqual(expected.width, whole.width);
+            try std.testing.expectEqual(expected.height, whole.height);
+            {
+                var reparsed = try tiff.read(io, allocator, path);
+                defer reparsed.deinit();
+                try std.testing.expectEqualSlices(u16, expected.samples, reparsed.rgb.samples);
+            }
+
+            // Every region of the image that starts one column and one row
+            // in, and each of its widths and heights from there.
+            if (info.width < 3 or info.height < 3) continue;
+            for (1..3) |start| {
+                const region = codestream.DecodeRegion{
+                    .x0 = info.image_origin_x + @as(u32, @intCast(start)),
+                    .y0 = info.image_origin_y + @as(u32, @intCast(start)),
+                    .width = info.width - @as(u32, @intCast(start)),
+                    .height = info.height - @as(u32, @intCast(start)),
+                };
+                const x0 = codestream.reducedReferenceCoordinate(region.x0, reduction);
+                const y0 = codestream.reducedReferenceCoordinate(region.y0, reduction);
+                if (x0 == end_x or y0 == end_y) continue;
+                const part = try convert.jp2ToTiff(
+                    io,
+                    allocator,
+                    file.bytes,
+                    path,
+                    .{ .threads = 1, .resolution_reduction = reduction, .reference_region = region },
+                    false,
+                    false,
+                );
+                try std.testing.expectEqual(@as(usize, end_x - x0), part.width);
+                try std.testing.expectEqual(@as(usize, end_y - y0), part.height);
+                var crop = try tile_grid.extractRgbTile(allocator, expected, .{
+                    .x0 = x0 - origin_x,
+                    .y0 = y0 - origin_y,
+                    .x1 = end_x - origin_x,
+                    .y1 = end_y - origin_y,
+                });
+                defer crop.deinit();
+                var reparsed = try tiff.read(io, allocator, path);
+                defer reparsed.deinit();
+                try std.testing.expectEqualSlices(u16, crop.samples, reparsed.rgb.samples);
+            }
+        }
         try std.testing.expectError(
-            codestream.CodestreamError.UnsupportedPayload,
-            convert.jp2ToTiff(io, allocator, sycc, path, .{ .threads = 1, .resolution_reduction = 1 }, false, false),
+            codestream.CodestreamError.InvalidCodestream,
+            convert.jp2ToTiff(io, allocator, file.bytes, path, .{ .threads = 1, .resolution_reduction = file.levels + 1 }, false, false),
         );
     }
 }

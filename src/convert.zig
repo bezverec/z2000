@@ -383,8 +383,8 @@ fn jp2ToTiffParsed(
                         try codestream.decodeLosslessPlanarWithOptions(allocator, j2k, window_options);
                     defer window_planes.deinit();
                     var converted = try color.syccToSrgb(allocator, window_planes, .{
-                        .image_origin_x = selection.source.x0,
-                        .image_origin_y = selection.source.y0,
+                        .image_origin_x = selection.origin_x,
+                        .image_origin_y = selection.origin_y,
                         .chroma_x = chroma_sampling[0],
                         .chroma_y = chroma_sampling[1],
                     });
@@ -407,9 +407,11 @@ fn jp2ToTiffParsed(
                 else
                     try codestream.decodeLosslessPlanarWithOptions(allocator, j2k, options);
                 defer planes.deinit();
+                // A reduced decode is an image on the reduced grid: its
+                // origin there sets the chroma phase.
                 break :rgb .{ .rgb = try color.syccToSrgb(allocator, planes, .{
-                    .image_origin_x = info.image_origin_x,
-                    .image_origin_y = info.image_origin_y,
+                    .image_origin_x = codestream.reducedReferenceCoordinate(info.image_origin_x, options.resolution_reduction),
+                    .image_origin_y = codestream.reducedReferenceCoordinate(info.image_origin_y, options.resolution_reduction),
                     .chroma_x = chroma_sampling[0],
                     .chroma_y = chroma_sampling[1],
                 }) };

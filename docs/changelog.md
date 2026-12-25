@@ -5,6 +5,43 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Reduced sYCC Image Is Converted (0.3.0 line)
+
+- `decode-temp-jp2 --reduce N` on an sYCC JP2 was refused
+  (`UnsupportedPayload`): the conversion placed chroma by the full-size
+  grid only. The reduced planes are an image of their own on the reduced
+  grid, where a coordinate is the reference one divided by 2^N and
+  rounded up and a reduced chroma sample is again every second reduced
+  column or row; their sizes are exactly those of an image whose origin
+  is the reduced one. They are now converted with that origin.
+- `--region` and `--tile-index` compose with it.
+  `codestream.chromaAlignedSelection` aligns the window on the reduced
+  grid and reports its origin there (`origin_x`, `origin_y`, new fields;
+  offsets and size are in decoded samples), and
+  `codestream.reducedReferenceCoordinate` gives the origin of a reduced
+  whole image. At full size nothing changes.
+- More reductions than the codestream has levels, a tile that does not
+  exist, and a region outside the image are refused with
+  `InvalidCodestream` on such a file as on any other; they were
+  `UnsupportedPayload` with a reduction.
+- Against OpenJPEG 2.5.4 on 21 Kakadu sYCC JP2 files (61x47, 4:2:0,
+  4:2:2, and 4:4:4, seven image origins) at reductions 1 to 3, 63
+  conversions: the sizes agree in all. In 47 the images are the same but
+  for at most three pixels one code value apart in one channel, as at
+  full size. In the other 16 the reduced origin's parity differs from
+  the full-size origin's on an axis with sub-sampled chroma: OpenJPEG
+  keeps the full-size parity there and its chroma is one reduced sample
+  off (`docs/reference_tools.md`). Grok 22.1.1 writes such files
+  unconverted.
+- Nothing else changed: `decode-temp-jp2` on 106 JP2 and JPH files in
+  nine views each, 954 runs against the previous build, differs in the
+  100 runs that reduce an sYCC file and in no other.
+- Tests: the chroma-aligned selection test runs at reductions 0 to 2
+  (eight regions and twelve tiles each, against the crop of the reduced
+  whole conversion); the reduced conversion test converts the four sYCC
+  fixtures whole and by region at every level and compares with the
+  library decode, in place of the refusal it used to expect.
+
 ### Decoded Planes Carry The Reference Grid's Size For Every Layout (0.3.0 line)
 
 - `SamplePlanes.width` and `height` are the size of the request on the

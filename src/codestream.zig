@@ -7312,13 +7312,31 @@ fn decodeLosslessPlanarUpsampledWithOptionsMeasured(
 /// where the real edge phase applies — makes the converted window agree with
 /// the full conversion, and `offset_x`/`offset_y` locate the requested
 /// rectangle inside it.
+///
+/// With a resolution reduction the decoded window lies on the reduced grid,
+/// where a sample's coordinate is its reference coordinate divided by 2^N
+/// and rounded up, and a reduced chroma sample is again every `chroma_x`-th
+/// reduced column: the reduced planes have the geometry of a smaller image
+/// whose origin is the reduced one. So the alignment is done there.
+/// `source` stays in full-size coordinates, as `DecodeOptions` takes it;
+/// `origin_x`/`origin_y`, the offsets, and the size are in decoded samples.
 pub const ChromaAlignedSelection = struct {
     source: DecodeRegion,
+    /// Where the decoded window starts on the decode's grid: the image
+    /// origin the conversion has to be given.
+    origin_x: u32,
+    origin_y: u32,
     offset_x: u32,
     offset_y: u32,
     width: u32,
     height: u32,
 };
+
+/// A reference-grid coordinate at `reduction` discarded resolution levels:
+/// the image origin a conversion of a reduced whole-image decode needs.
+pub fn reducedReferenceCoordinate(value: u32, reduction: u8) u32 {
+    return reducedGridCoordinate(value, reduction);
+}
 
 /// Resolves `tile_index`/`reference_region` to a chroma-aligned decode window,
 /// or null when the caller selected the complete image.
@@ -7330,26 +7348,51 @@ pub fn chromaAlignedSelection(
     chroma_y: u8,
 ) !?ChromaAlignedSelection {
     if (chroma_x == 0 or chroma_y == 0) return CodestreamError.InvalidCodestream;
-    // Reduced conversion would have to align in reduced coordinates and is not
-    // reachable from the current conversion front ends.
-    if (options.resolution_reduction != 0) return CodestreamError.UnsupportedPayload;
     var header = try readStrictCodestreamMetadata(allocator, bytes);
     defer header.deinit();
+    const reduction = options.resolution_reduction;
+    if (reduction > header.levels) return CodestreamError.InvalidCodestream;
     const image_rect = try strictImageReferenceRect(header);
     const requested = try upsampledSelectionRect(header, image_rect, options) orelse return null;
-    const source_x0 = @max(image_rect.x0, requested.x0 - (requested.x0 % chroma_x));
-    const source_y0 = @max(image_rect.y0, requested.y0 - (requested.y0 % chroma_y));
+    const reduced = reducedReferenceRect(requested, reduction);
+    // Nothing of the request is on the reduced grid.
+    if (reduced.x1 <= reduced.x0 or reduced.y1 <= reduced.y0) return CodestreamError.InvalidCodestream;
+    const x = chromaAlignedStart(image_rect.x0, requested.x0, chroma_x, reduction);
+    const y = chromaAlignedStart(image_rect.y0, requested.y0, chroma_y, reduction);
     return .{
         .source = .{
-            .x0 = source_x0,
-            .y0 = source_y0,
-            .width = requested.x1 - source_x0,
-            .height = requested.y1 - source_y0,
+            .x0 = x.source,
+            .y0 = y.source,
+            .width = requested.x1 - x.source,
+            .height = requested.y1 - y.source,
         },
-        .offset_x = requested.x0 - source_x0,
-        .offset_y = requested.y0 - source_y0,
-        .width = requested.x1 - requested.x0,
-        .height = requested.y1 - requested.y0,
+        .origin_x = x.origin,
+        .origin_y = y.origin,
+        .offset_x = reduced.x0 - x.origin,
+        .offset_y = reduced.y0 - y.origin,
+        .width = reduced.x1 - reduced.x0,
+        .height = reduced.y1 - reduced.y0,
+    };
+}
+
+/// One axis of `chromaAlignedSelection`: `origin` is the requested start on
+/// the reduced grid, moved down to a chroma boundary and not before the
+/// image's reduced origin, and `source` a full-size coordinate, not after the
+/// requested one and not before the image's, that reduces to it.
+fn chromaAlignedStart(image_start: u32, requested_start: u32, chroma: u8, reduction: u8) struct { source: u32, origin: u32 } {
+    const image_reduced = reducedGridCoordinate(image_start, reduction);
+    const requested_reduced = reducedGridCoordinate(requested_start, reduction);
+    const origin = @max(image_reduced, requested_reduced - requested_reduced % chroma);
+    return .{
+        .source = if (origin == requested_reduced)
+            requested_start
+        else if (origin == image_reduced)
+            image_start
+        else
+            // Between the two reduced coordinates, so the full-size one is
+            // between the image's start and the requested one.
+            origin << @as(u5, @intCast(reduction)),
+        .origin = origin,
     };
 }
 

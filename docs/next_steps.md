@@ -1290,11 +1290,9 @@ What is left, in the order of expected gain:
   4 ms, so nothing more is to be had there.
 - `decode-temp-jp2` takes `--reduce N` since 2026-12-24, so these
   requests can be made and timed (`--timings`) from the command line;
-  the timings above came from an in-process harness. Still refused
-  there: a reduced decode of an sYCC JP2 (`UnsupportedPayload`), whose
-  conversion places chroma by the full-size grid
-  (`codestream.chromaAlignedSelection`); the same file's components
-  decode reduced through `j2k-to-zraw`.
+  the timings above came from an in-process harness. A reduced decode
+  of an sYCC JP2 was refused there until 2026-12-25; it is converted on
+  the reduced grid now (see the changelog).
 
 Noted here on 2026-12-23 as a gap and withdrawn on 2026-12-24:
 `kdu_makeppm -ppt` output of a multi-layer RPCL stream with PLT, SOP,
