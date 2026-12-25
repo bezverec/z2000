@@ -7275,6 +7275,109 @@
           "max_mse": 0
         }
       ]
+    },
+    {
+      "id": "kakadu-uniform-sampled-rct",
+      "path": "src/testdata/kakadu-uniform-sampled-rct.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "planar",
+      "sha256": "43ad0a149bc529e2a9dc2ca8185ad09cca8aaf018efa23c64ab64aa33bb4c1df",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-uniform-sampled-rct-c0..c2.pgx planes",
+        "version": "8.4.1",
+        "origin": "reversible 5/3 with RCT over three 10x8 planes all sub-sampled 2x2, a 21x17 image at reference origin (1,1) in one tile: the first sample of every component is at reference (2,2), one column and one row inside the image",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source planes (the PGX references), codestream committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-uniform-sampled-rct-c0.pgx,src/testdata/kakadu-uniform-sampled-rct-c1.pgx,src/testdata/kakadu-uniform-sampled-rct-c2.pgx -o src/testdata/kakadu-uniform-sampled-rct.j2c Ssize={18,22} Sorigin={1,1} Ssampling={2,2},{2,2},{2,2} Creversible=yes Cycc=yes Clevels=2 -num_threads 0 -quiet"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand and Grok 22.1.1 grk_decompress decode the stream back to the committed source planes, matched sample for sample",
+      "features": [
+        "siz-subsampled-components",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c0.pgx",
+          "sha256": "3ad79aa3408c40b2cd0b28819f6d0ff07eac2a679c5666f4c88f00b3515a6f7a",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c1.pgx",
+          "sha256": "28c783cfe8eb050ae10ca5101c1cbe6c90e17e299420361e9a6b0c78b0ca45ff",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c2.pgx",
+          "sha256": "22c55864610ec1c974cde76bff5fda32407ad1bf4d2ca0f37a7a57f6b67cffb0",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
+    },
+    {
+      "id": "kakadu-uniform-sampled-rct-tiles",
+      "path": "src/testdata/kakadu-uniform-sampled-rct-tiles.j2c",
+      "availability": "committed",
+      "format": "j2k",
+      "decoder": "planar",
+      "sha256": "ee34c11adf154ed4399bfa433c5ca7c2b4875ee954da1fc1ec41b9b1578e216e",
+      "source": {
+        "producer": "Kakadu 8.4.1 from the committed kakadu-uniform-sampled-rct-c0..c2.pgx planes",
+        "version": "8.4.1",
+        "origin": "the planes and geometry of kakadu-uniform-sampled-rct in six tiles of 12x8 from the image origin",
+        "license": "project-generated synthetic test fixture under the repository license",
+        "redistribution": "source planes (the PGX references), codestream committed; Kakadu application not redistributed",
+        "command": "kdu_compress -i src/testdata/kakadu-uniform-sampled-rct-c0.pgx,src/testdata/kakadu-uniform-sampled-rct-c1.pgx,src/testdata/kakadu-uniform-sampled-rct-c2.pgx -o src/testdata/kakadu-uniform-sampled-rct-tiles.j2c Ssize={18,22} Sorigin={1,1} Ssampling={2,2},{2,2},{2,2} Stiles={8,12} Creversible=yes Cycc=yes Clevels=2 -num_threads 0 -quiet"
+      },
+      "oracle": "Kakadu 8.4.1 kdu_expand and Grok 22.1.1 grk_decompress decode the stream back to the committed source planes, matched sample for sample",
+      "features": [
+        "siz-subsampled-components",
+        "tiles-and-tile-parts",
+        "reversible-53"
+      ],
+      "expectation": "decode_pass",
+      "references": [
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c0.pgx",
+          "sha256": "3ad79aa3408c40b2cd0b28819f6d0ff07eac2a679c5666f4c88f00b3515a6f7a",
+          "format": "pgx",
+          "component": 0,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c1.pgx",
+          "sha256": "28c783cfe8eb050ae10ca5101c1cbe6c90e17e299420361e9a6b0c78b0ca45ff",
+          "format": "pgx",
+          "component": 1,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        },
+        {
+          "path": "src/testdata/kakadu-uniform-sampled-rct-c2.pgx",
+          "sha256": "22c55864610ec1c974cde76bff5fda32407ad1bf4d2ca0f37a7a57f6b67cffb0",
+          "format": "pgx",
+          "component": 2,
+          "resolution_reduction": 0,
+          "max_peak_error": 0,
+          "max_mse": 0
+        }
+      ]
     }
   ]
 }

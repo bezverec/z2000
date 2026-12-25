@@ -7420,6 +7420,15 @@ fn upsampledSelectionRect(
 /// sample left of and above the requested rectangle. `ceil((x - k*2^r)/2^r)`
 /// equals `ceil(x/2^r) - k`, so scaling the margin by the reduction factor
 /// widens the reduced window by exactly `XRsiz-1` samples.
+///
+/// At the image's left or top edge there may be no such sample: a component
+/// sampled every second column of an image that starts at an odd column has
+/// its first sample one column in, and the whole-image replication gives the
+/// columns before it that first sample. The window then reaches right or
+/// down far enough to hold it, so a rectangle that lies before the first
+/// sample of a component decodes to the same values as the crop of the whole
+/// image. A component with no sample in the image at this resolution leaves
+/// nothing to replicate and the request is refused.
 fn upsampledSourceRect(
     header: TemporaryHeader,
     image_rect: tile_grid.Rect,
@@ -7438,12 +7447,27 @@ fn upsampledSourceRect(
     const scale = @as(u64, 1) << @as(u6, @intCast(@min(reduction, 32)));
     const scaled_x = std.math.cast(u32, margin_x * scale) orelse std.math.maxInt(u32);
     const scaled_y = std.math.cast(u32, margin_y * scale) orelse std.math.maxInt(u32);
-    return .{
+    var source = tile_grid.Rect{
         .x0 = @max(image_rect.x0, requested.x0 -| scaled_x),
         .y0 = @max(image_rect.y0, requested.y0 -| scaled_y),
         .x1 = requested.x1,
         .y1 = requested.y1,
     };
+    const reduced_image = reducedReferenceRect(image_rect, reduction);
+    for (0..header.component_count) |component| {
+        const xrsiz = header.component_xrsiz[component];
+        const yrsiz = header.component_yrsiz[component];
+        // The reduced reference position just past the component's first
+        // sample in the image: a window that ends there holds that sample.
+        const past_first_x = @as(u64, ceilDivU32(reduced_image.x0, xrsiz)) * xrsiz + 1;
+        const past_first_y = @as(u64, ceilDivU32(reduced_image.y0, yrsiz)) * yrsiz + 1;
+        if (past_first_x > reduced_image.x1 or past_first_y > reduced_image.y1) {
+            return CodestreamError.InvalidCodestream;
+        }
+        source.x1 = @max(source.x1, @as(u32, @intCast(@min(@as(u64, image_rect.x1), past_first_x * scale))));
+        source.y1 = @max(source.y1, @as(u32, @intCast(@min(@as(u64, image_rect.y1), past_first_y * scale))));
+    }
+    return source;
 }
 
 /// Replicates `native`, decoded over `source_rect`, onto the reference grid
@@ -7468,11 +7492,10 @@ fn upsamplePlanarNearestToReferenceGrid(
     }
     const output_width = @as(usize, output_rect.x1 - output_rect.x0);
     const output_height = @as(usize, output_rect.y1 - output_rect.y0);
-    if (native.width != @as(usize, source_rect.x1 - source_rect.x0) or
-        native.height != @as(usize, source_rect.y1 - source_rect.y0))
-    {
-        return CodestreamError.InvalidCodestream;
-    }
+    // `native.width` and `native.height` are not compared with the source
+    // window: three components of one sampling under the RCT carry their own
+    // size there and not the reference grid's. Each component's size is
+    // checked against its part of the window below.
 
     const component_depths = try allocator.alloc(u8, header.component_count);
     defer allocator.free(component_depths);

@@ -1326,6 +1326,17 @@ returning it is a possible later step, not a gap. The writer also still
 refuses a tile grid that leaves a tile-component empty (item 7), and no
 encoder takes planes with an empty component.
 
+The up-sampled decode, the one path that answered such windows before,
+had two refusals of its own, closed the same day: every request on
+three components of one sampling under the RCT (T.803 `p0_10`), and a
+window before a component's first sample at an image edge that is not on
+that component's grid (see the changelog). What it still refuses is an
+image in which a component has no sample at the requested reduction.
+Open next to it: a failed streaming `decode-temp-jp2` leaves a partial
+TIFF behind, and `SamplePlanes.width`/`height` of the sampled-RCT profile
+are the component's and not the reference grid's, a historical shape
+that callers have to know.
+
 Seen on the way and closed on 2026-12-25: the decoder treated a
 reversible sample outside its component's range in two ways. A whole
 decode refused the stream (`InvalidCodestream`, `SampleOutOfRange` on

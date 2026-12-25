@@ -620,7 +620,16 @@ Primary public functions:
   by the reduction factor, clamped to the image, because nearest-neighbour
   replication reads `floor(reference/XRsiz)` and stays anchored to absolute
   coordinates. Reduction commutes with the component ceil-div, so replication
-  runs unchanged in reduced coordinates.
+  runs unchanged in reduced coordinates. Reference positions before a
+  component's first sample (the first column of an image that starts at an
+  odd column, for a component sampled every second one) take that first
+  sample, in a window as in the whole image: the source window reaches right
+  or down to hold it. Three components of one sampling under the RCT
+  (T.803 `p0_10`) are expanded like any others, although their
+  per-component decode carries the component size as `width`/`height`.
+  A component with no sample in the image at the requested reduction leaves
+  nothing to replicate, and the up-sampled decode refuses it
+  (`InvalidCodestream`) where the per-component decodes return it empty.
 - `decodeLosslessPlanarUpsampledToSink(allocator, bytes, options, sink)` /
   `decodeLosslessPlanarUpsampledToSinkProfiled(...)` — push-based upsampled
   output over the same bounded profile and selectors. `sink` is a pointer whose
@@ -737,8 +746,8 @@ Primary public functions:
   `decodeLosslessPlanarUpsampledWithOptionsProfiled(...)` — decodes the same
   bounded planar profile and expands every component to the full SIZ reference
   grid by nearest-neighbour replication anchored to absolute image origin;
-  no colour transform is implied. This full-grid helper currently requires
-  `resolution_reduction == 0`
+  no colour transform is implied. `resolution_reduction`, a region, and a
+  tile are taken as described under the selectors above
 - `decodeLosslessPlanarToSink(allocator, bytes, options, sink)` /
   `decodeLosslessPlanarToSinkProfiled(allocator, bytes, options, sink, timings)`
   — push-based output over the same bounded profile, selectors, and strict

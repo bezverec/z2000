@@ -31671,6 +31671,330 @@ test "planes with an empty component are written or refused, never misread" {
     try std.testing.expectError(codestream.NativeSampleError.InvalidLayout, half_planes.validateSamples());
 }
 
+const UpsampledWindowTally = struct {
+    decoded: usize = 0,
+    /// Requests that lie before the first sample of some component, so that
+    /// the request and the samples left of and above it hold none of it.
+    before_first_sample: usize = 0,
+    refused: usize = 0,
+};
+
+/// Decodes windows, tiles, and reductions of `encoded` through the
+/// up-sampled decode and its band sink and checks each against the
+/// replication of the whole per-component decode: reference position X
+/// takes the component sample floor(X / XRsiz), or the component's first
+/// sample when X lies before it.
+fn expectUpsampledWindowsForTest(
+    allocator: std.mem.Allocator,
+    encoded: []const u8,
+    /// x0, y0, x1, y1 of the image on the reference grid.
+    image_rect: [4]u32,
+    sampling: []const codestream.ComponentSampling,
+    max_reduction: u8,
+    /// Tile width and height and the tile partition origin, or null for one tile.
+    tiling: ?[4]u32,
+) !UpsampledWindowTally {
+    const Request = struct { options: codestream.DecodeOptions, rect: [4]u32 };
+    var requests: std.ArrayList(Request) = .empty;
+    defer requests.deinit(allocator);
+    const x0 = image_rect[0];
+    const y0 = image_rect[1];
+    const x1 = image_rect[2];
+    const y1 = image_rect[3];
+    try requests.append(allocator, .{ .options = .{}, .rect = image_rect });
+    const Shape = struct { dx: u32, dy: u32, width: u32, height: u32 };
+    var shapes: std.ArrayList(Shape) = .empty;
+    defer shapes.deinit(allocator);
+    for (0..4) |dy| {
+        for (0..4) |dx| try shapes.append(allocator, .{ .dx = @intCast(dx), .dy = @intCast(dy), .width = 1, .height = 1 });
+    }
+    for (0..3) |d| {
+        const offset: u32 = @intCast(d);
+        try shapes.append(allocator, .{ .dx = offset, .dy = 0, .width = 1, .height = y1 - y0 });
+        try shapes.append(allocator, .{ .dx = 0, .dy = offset, .width = x1 - x0, .height = 1 });
+        try shapes.append(allocator, .{ .dx = offset, .dy = offset, .width = 2, .height = 3 });
+        try shapes.append(allocator, .{ .dx = offset, .dy = 2 * offset, .width = 7, .height = 5 });
+    }
+    try shapes.append(allocator, .{ .dx = x1 - x0 - 1, .dy = y1 - y0 - 1, .width = 1, .height = 1 });
+    for (shapes.items) |shape| {
+        if (shape.dx >= x1 - x0 or shape.dy >= y1 - y0) continue;
+        const width = @min(shape.width, x1 - x0 - shape.dx);
+        const height = @min(shape.height, y1 - y0 - shape.dy);
+        try requests.append(allocator, .{
+            .options = .{ .reference_region = .{ .x0 = x0 + shape.dx, .y0 = y0 + shape.dy, .width = width, .height = height } },
+            .rect = .{ x0 + shape.dx, y0 + shape.dy, x0 + shape.dx + width, y0 + shape.dy + height },
+        });
+    }
+    if (tiling) |tiles| {
+        const columns = ceilDivForEmptyTest(x1 - tiles[2], tiles[0]);
+        const rows = ceilDivForEmptyTest(y1 - tiles[3], tiles[1]);
+        for (0..rows) |row| {
+            for (0..columns) |column| {
+                const tile_x0 = tiles[2] + @as(u32, @intCast(column)) * tiles[0];
+                const tile_y0 = tiles[3] + @as(u32, @intCast(row)) * tiles[1];
+                try requests.append(allocator, .{
+                    .options = .{ .tile_index = @intCast(row * columns + column) },
+                    .rect = .{ @max(tile_x0, x0), @max(tile_y0, y0), @min(tile_x0 + tiles[0], x1), @min(tile_y0 + tiles[1], y1) },
+                });
+            }
+        }
+    } else {
+        try requests.append(allocator, .{ .options = .{ .tile_index = 0 }, .rect = image_rect });
+    }
+
+    var tally = UpsampledWindowTally{};
+    var reduction: u8 = 0;
+    while (reduction <= max_reduction) : (reduction += 1) {
+        const image_x0 = reducedForEmptyTest(x0, reduction);
+        const image_y0 = reducedForEmptyTest(y0, reduction);
+        // The whole image on its own component grids, the source of the
+        // replication. A component with no sample at this resolution leaves
+        // nothing to replicate.
+        var whole = codestream.decodeLosslessPlanarWithOptions(
+            allocator,
+            encoded,
+            .{ .threads = 1, .resolution_reduction = reduction },
+        ) catch |err| {
+            try std.testing.expectEqual(codestream.CodestreamError.InvalidCodestream, err);
+            try std.testing.expectError(
+                codestream.CodestreamError.InvalidCodestream,
+                codestream.decodeLosslessPlanarUpsampledWithOptions(allocator, encoded, .{ .resolution_reduction = reduction }),
+            );
+            tally.refused += 1;
+            continue;
+        };
+        defer whole.deinit();
+        try std.testing.expectEqual(sampling.len, whole.planes.len);
+
+        for (requests.items, 0..) |request, request_index| {
+            var options = request.options;
+            options.resolution_reduction = reduction;
+            options.threads = if (request_index % 3 == 0) 4 else 1;
+            const left = reducedForEmptyTest(request.rect[0], reduction);
+            const top = reducedForEmptyTest(request.rect[1], reduction);
+            const right = reducedForEmptyTest(request.rect[2], reduction);
+            const bottom = reducedForEmptyTest(request.rect[3], reduction);
+            if (right <= left or bottom <= top or whole.hasEmptyComponent()) {
+                try std.testing.expectError(
+                    codestream.CodestreamError.InvalidCodestream,
+                    codestream.decodeLosslessPlanarUpsampledWithOptions(allocator, encoded, options),
+                );
+                var refused_sink = ReassemblingBandSink{ .allocator = allocator };
+                defer refused_sink.deinit();
+                try std.testing.expectError(
+                    codestream.CodestreamError.InvalidCodestream,
+                    codestream.decodeLosslessPlanarUpsampledToSink(allocator, encoded, options, &refused_sink),
+                );
+                tally.refused += 1;
+                continue;
+            }
+            const width: usize = right - left;
+            const height: usize = bottom - top;
+
+            var upsampled = try codestream.decodeLosslessPlanarUpsampledWithOptions(allocator, encoded, options);
+            defer upsampled.deinit();
+            try std.testing.expectEqual(width, upsampled.width);
+            try std.testing.expectEqual(height, upsampled.height);
+            try std.testing.expectEqual(sampling.len, upsampled.planes.len);
+            var before_first = false;
+            for (sampling, upsampled.planes, whole.planes, 0..) |factor, plane, whole_plane, component| {
+                try std.testing.expectEqual(@as(?[2]usize, .{ width, height }), upsampled.componentDimensions(component));
+                try std.testing.expectEqual(whole.componentBitDepth(component), upsampled.componentBitDepth(component));
+                const dimensions = whole.componentDimensions(component).?;
+                const first_x = ceilDivForEmptyTest(image_x0, factor.xrsiz);
+                const first_y = ceilDivForEmptyTest(image_y0, factor.yrsiz);
+                // The request and the samples left of and above it hold no
+                // sample of the component: the decode has to reach for the
+                // component's first one.
+                const source_left = @max(image_x0, left -| (factor.xrsiz - 1));
+                const source_top = @max(image_y0, top -| (factor.yrsiz - 1));
+                if (ceilDivForEmptyTest(source_left, factor.xrsiz) >= ceilDivForEmptyTest(right, factor.xrsiz) or
+                    ceilDivForEmptyTest(source_top, factor.yrsiz) >= ceilDivForEmptyTest(bottom, factor.yrsiz))
+                {
+                    before_first = true;
+                }
+                for (0..height) |row| {
+                    const component_y = (top + @as(u32, @intCast(row))) / factor.yrsiz;
+                    const source_y: usize = if (component_y <= first_y) 0 else component_y - first_y;
+                    try std.testing.expect(source_y < dimensions[1]);
+                    for (0..width) |column| {
+                        const component_x = (left + @as(u32, @intCast(column))) / factor.xrsiz;
+                        const source_x: usize = if (component_x <= first_x) 0 else component_x - first_x;
+                        try std.testing.expect(source_x < dimensions[0]);
+                        try std.testing.expectEqual(
+                            whole_plane[source_y * dimensions[0] + source_x],
+                            plane[row * width + column],
+                        );
+                    }
+                }
+            }
+            tally.decoded += 1;
+            if (before_first) tally.before_first_sample += 1;
+
+            var sink = ReassemblingBandSink{ .allocator = allocator };
+            defer sink.deinit();
+            try codestream.decodeLosslessPlanarUpsampledToSink(allocator, encoded, options, &sink);
+            try sink.expectMatches(upsampled);
+        }
+    }
+    return tally;
+}
+
+test "an up-sampled window before a component's first sample is the crop of the whole image" {
+    const allocator = std.testing.allocator;
+    // A component sampled every second column of an image that starts at an
+    // odd column has its first sample one column in, and the up-sampled
+    // image gives the columns before it that first sample. A window of
+    // those columns alone, or of the rows above the first sampled row, was
+    // refused with InvalidCodestream: the decode took the window and the
+    // samples left of and above it, which held none of the component.
+    const s420 = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+    };
+    const first_sampled = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+    };
+    const mixed = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 1 },
+        .{ .xrsiz = 3, .yrsiz = 4 },
+    };
+    const sampled_gray = [_]codestream.ComponentSampling{.{ .xrsiz = 2, .yrsiz = 2 }};
+    const Case = struct {
+        sampling: []const codestream.ComponentSampling,
+        origin: [2]u32,
+        size: [2]u32,
+        levels: u8,
+        tiling: ?[4]u32 = null,
+        /// Whether some window lies before a component's first sample.
+        before_first_sample: bool = true,
+    };
+    const cases = [_]Case{
+        // The image starts on a sample of every component: no such window.
+        .{ .sampling = &s420, .origin = .{ 0, 0 }, .size = .{ 23, 19 }, .levels = 2, .before_first_sample = false },
+        .{ .sampling = &s420, .origin = .{ 3, 5 }, .size = .{ 22, 17 }, .levels = 2 },
+        .{ .sampling = &s420, .origin = .{ 3, 5 }, .size = .{ 22, 17 }, .levels = 2, .tiling = .{ 7, 5, 3, 5 } },
+        .{ .sampling = &first_sampled, .origin = .{ 1, 1 }, .size = .{ 21, 18 }, .levels = 2 },
+        .{ .sampling = &first_sampled, .origin = .{ 1, 1 }, .size = .{ 21, 18 }, .levels = 2, .tiling = .{ 8, 6, 0, 0 } },
+        .{ .sampling = &mixed, .origin = .{ 5, 2 }, .size = .{ 20, 19 }, .levels = 2, .tiling = .{ 9, 10, 1, 1 } },
+        .{ .sampling = &sampled_gray, .origin = .{ 1, 1 }, .size = .{ 20, 18 }, .levels = 2 },
+        .{ .sampling = &sampled_gray, .origin = .{ 1, 1 }, .size = .{ 20, 18 }, .levels = 2, .tiling = .{ 8, 8, 0, 0 } },
+        // Chroma has one sample at reduction 1 and none at reduction 2,
+        // where nothing is left to replicate and the decode is refused.
+        .{ .sampling = &s420, .origin = .{ 2, 2 }, .size = .{ 6, 6 }, .levels = 3 },
+    };
+    for (cases) |case| {
+        var planes = try sampledEncodeTestPlanesAtOrigin(
+            allocator,
+            case.size[0],
+            case.size[1],
+            case.origin[0],
+            case.origin[1],
+            case.sampling,
+        );
+        defer planes.deinit();
+        var options = codestream.LosslessOptions{
+            .levels = case.levels,
+            .mct = .none,
+            .image_origin_x = case.origin[0],
+            .image_origin_y = case.origin[1],
+            .block_width = 8,
+            .block_height = 8,
+            .tile_part_divisions = null,
+        };
+        if (case.tiling) |tiles| {
+            options.tile_width = tiles[0];
+            options.tile_height = tiles[1];
+            options.tile_origin_x = tiles[2];
+            options.tile_origin_y = tiles[3];
+        }
+        const encoded = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, planes, case.sampling, options);
+        defer allocator.free(encoded);
+        const tally = try expectUpsampledWindowsForTest(
+            allocator,
+            encoded,
+            .{ case.origin[0], case.origin[1], case.origin[0] + case.size[0], case.origin[1] + case.size[1] },
+            case.sampling,
+            case.levels,
+            case.tiling,
+        );
+        try std.testing.expect(tally.decoded > 0);
+        try std.testing.expectEqual(case.before_first_sample, tally.before_first_sample > 0);
+    }
+}
+
+test "three components of one sampling under the RCT decode up-sampled" {
+    const allocator = std.testing.allocator;
+    // Kakadu streams of a 21x17 image at (1,1) whose three components are
+    // all sampled 2x2 and joined by the RCT, in one tile and in six of 12x8
+    // from the image origin. The
+    // per-component decode returns three 10x8 planes and carries that size
+    // as the image's; the up-sampled decode compared it with the reference
+    // grid and refused every request, the whole image too (T.803 p0_10 is
+    // such a stream).
+    const sampling = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+    };
+    const sources = [_][]const u8{
+        @embedFile("testdata/kakadu-uniform-sampled-rct-c0.pgx"),
+        @embedFile("testdata/kakadu-uniform-sampled-rct-c1.pgx"),
+        @embedFile("testdata/kakadu-uniform-sampled-rct-c2.pgx"),
+    };
+    const Fixture = struct { bytes: []const u8, tiling: ?[4]u32 };
+    const fixtures = [_]Fixture{
+        .{ .bytes = @embedFile("testdata/kakadu-uniform-sampled-rct.j2c"), .tiling = null },
+        .{ .bytes = @embedFile("testdata/kakadu-uniform-sampled-rct-tiles.j2c"), .tiling = .{ 12, 8, 1, 1 } },
+    };
+    for (fixtures) |fixture| {
+        var planes = try codestream.decodeLosslessPlanar(allocator, fixture.bytes);
+        defer planes.deinit();
+        try std.testing.expectEqual(@as(usize, 3), planes.planes.len);
+        for (planes.planes, sources, 0..) |plane, source, component| {
+            try std.testing.expectEqual(@as(?[2]usize, .{ 10, 8 }), planes.componentDimensions(component));
+            const header_end = std.mem.indexOfScalar(u8, source, '\n').?;
+            try std.testing.expectEqualStrings("PG ML 8 10 8", source[0..header_end]);
+            const samples = source[header_end + 1 ..];
+            try std.testing.expectEqual(plane.len, samples.len);
+            for (plane, samples) |decoded, expected| try std.testing.expectEqual(@as(u16, expected), decoded);
+        }
+
+        var upsampled = try codestream.decodeLosslessPlanarUpsampled(allocator, fixture.bytes);
+        defer upsampled.deinit();
+        try std.testing.expectEqual(@as(usize, 21), upsampled.width);
+        try std.testing.expectEqual(@as(usize, 17), upsampled.height);
+        // Reference (1,1) lies before the first sample, which is at (2,2):
+        // the first row and column repeat it, and each sample then covers
+        // two columns and two rows.
+        for (upsampled.planes, planes.planes) |plane, source| {
+            try std.testing.expectEqual(source[0], plane[0]);
+            try std.testing.expectEqual(source[0], plane[1]);
+            try std.testing.expectEqual(source[0], plane[2]);
+            try std.testing.expectEqual(source[1], plane[3]);
+            try std.testing.expectEqual(source[0], plane[21]);
+            try std.testing.expectEqual(source[0], plane[2 * 21 + 2]);
+            try std.testing.expectEqual(source[10], plane[3 * 21 + 1]);
+            try std.testing.expectEqual(source[7 * 10 + 9], plane[16 * 21 + 20]);
+        }
+
+        const tally = try expectUpsampledWindowsForTest(
+            allocator,
+            fixture.bytes,
+            .{ 1, 1, 22, 18 },
+            &sampling,
+            2,
+            fixture.tiling,
+        );
+        try std.testing.expect(tally.decoded > 0);
+        try std.testing.expect(tally.before_first_sample > 0);
+    }
+}
+
 test "a tile with no samples needs no tile-part" {
     const allocator = std.testing.allocator;
     // One 9x3 component sub-sampled 2x2 on an 18x6 reference grid, in tiles

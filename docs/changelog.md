@@ -5,6 +5,73 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### The Up-Sampled Decode Takes Every Valid Request (0.3.0 line)
+
+- `decodeLosslessPlanarUpsampled*` and its band sink, which put every
+  component on the reference grid by nearest-neighbour replication (the
+  path `decode-temp-jp2` takes for a sub-sampled three-component JP2),
+  refused two kinds of valid request with `InvalidCodestream` that the
+  per-component decodes answer.
+- Three components of one sampling joined by the RCT, the layout of T.803
+  `p0_10`: every request was refused, the whole image included. The
+  per-component decode of that layout carries the component size as the
+  planes' `width`/`height`, and the replication compared it with the
+  reference grid. It now checks each component's size against that
+  component's part of the window only.
+- A window before a component's first sample. A component sampled every
+  second column of an image that starts at an odd column has its first
+  sample one column in, and the whole up-sampled image gives the columns
+  before it that first sample. A window of those columns alone (or of the
+  rows above the first sampled row, or the same one resolution down) took
+  the window and the samples left of and above it, found none of the
+  component, and failed. The source window now also reaches right and
+  down to the component's first sample, so the window is the crop of the
+  whole image there too.
+- Still refused: a request with nothing on the reduced reference grid,
+  and an image in which a component has no sample at the requested
+  reduction, where there is nothing to replicate (the per-component
+  decodes return that component empty).
+- Found while checking the previous entry, where the up-sampled decode was
+  the one path that refused the whole image of a Kakadu stream the others
+  decoded.
+- Checked against an independent replication of the whole per-component
+  decode, through both entry points. The 38 Kakadu streams of the
+  previous entry, 11,628 results over windows, tiles, and reductions:
+  7,194 decode and equal the replication, 882 of them newly (442 on the
+  two RCT streams, 440 at image edges of 13 streams), 6,312 are identical
+  to the previous build, every refusal that remains is one of the two
+  above or a layout the planar decode does not take. The 55 sub-sampled
+  streams already in the test sets, 13,900 results: 9,474 equal the
+  replication, 702 newly (234 on `p0_10`), 8,772 identical. On the 511
+  streams of the regression sets, 7,665 requests through ten entry
+  points: 30 differ, all on `p0_10` and its HT transcode and all an
+  up-sampled refusal that now decodes; 49,552 decoded results are
+  identical.
+- `decode-temp-jp2` on 11 Kakadu JP2 files (4:2:0, 4:2:2, 4:1:0, a
+  sub-sampled first component, uniform 2x2 with RCT, odd origins, tiles,
+  16 bits, 9/7), 957 runs with small regions and reductions against the
+  previous build: 406 identical files, 277 identical refusals of empty
+  reduced windows, 274 requests written where they were refused, and
+  each of the 680 files written is the crop of the whole decode at the
+  same reduction.
+- Fuzz in ReleaseSafe: 4,400 mutated sub-sampled streams with small
+  windows, tiles, and reductions through all entry points, 9,888 decodes
+  with samples, 34,112 errors, no crash or hang.
+- Two Kakadu fixtures, `kakadu-uniform-sampled-rct` (one tile) and
+  `kakadu-uniform-sampled-rct-tiles` (six), a 21x17 image at (1,1) of
+  three 2x2-sampled planes under the RCT, with the source planes as
+  references; Kakadu 8.4.1 and Grok 22.1.1 decode both back to them.
+  Corpus: 219 entries, 197 passes, 22 fail-closed cases.
+- Tests: `an up-sampled window before a component's first sample is the
+  crop of the whole image` (nine encoded layouts) and `three components
+  of one sampling under the RCT decode up-sampled` (the fixtures), every
+  small window and tile at every reduction through the decode and the
+  band sink against the replication.
+- Noticed and left: when `decode-temp-jp2` fails on a streaming TIFF path
+  after the output was opened, a 140-byte partial file stays behind. The
+  274 requests above did that before this change; a decode that fails
+  later for another reason still does.
+
 ### A Component With No Sample In The Request Is Returned Empty (0.3.0 line)
 
 - A region, a tile, or a reduction of a valid sub-sampled image can hold
