@@ -5,6 +5,61 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Codestream Opened Once Answers Many Requests (0.3.0 line)
+
+- New: `codestream.OpenedCodestream`. `open(allocator, bytes)` reads and
+  checks the codestream; `decodeRgb(allocator, options)` then answers
+  any number of region, tile, reduction, and layer requests, each as
+  `decodeLosslessTemporaryWithOptions` would. That call checks the whole
+  codestream every time, the packet headers of every tile included,
+  which was most of a small request. The rule that nothing is decoded
+  from a codestream that was not checked whole stays; the check moves to
+  `open`.
+- A request on an opened codestream does not read the tiles it does not
+  select, and in the tiles it does select passes over the packets that
+  hold nothing it keeps (precincts outside the window, resolutions above
+  the reduction, layers past the limit). It locates no packets again in
+  a single-tile stream and parses no main header or tile-part index.
+- One call against an opened codestream, 3539x5120 RGB, four threads,
+  the least of five interleaved medians of fifteen requests, in ms (the
+  catalog stage in brackets); the one call includes taking the
+  codestream out of the JP2 file each time:
+
+  | stream | 512 window, reduction 2 | 128 window, full size | whole, reduction 3 | open |
+  |---|---|---|---|---|
+  | one 9/7 tile | 10.7 (3.7) to 8.0 (1.3) | 10.8 (3.7) to 9.1 (2.1) | 19.4 (3.6) to 16.1 (1.2) | 3.6 |
+  | one lossless tile | 12.2 (4.5) to 9.2 (1.5) | 18.0 (6.6) to 13.1 (2.5) | 20.7 (4.2) to 17.2 (1.2) | 5.3 |
+  | Grok's 1024-sample tiles | 6.4 (3.5) to 3.2 (0.4) | 5.8 (3.9) to 2.0 (0.4) | 34.5 (8.8) to 32.5 (7.4) | 3.7 |
+  | Kakadu's twelve-layer tiles | 12.7 (8.4) to 3.2 (0.4) | 9.9 (6.6) to 2.5 (0.3) | 37.7 (9.7) to 31.2 (5.2) | 7.5 |
+  | lossless 4096-sample tiles | 15.5 (5.9) to 11.0 (3.1) | 17.3 (5.9) to 13.2 (3.2) | 24.7 (6.1) to 21.1 (4.1) | 6.3 |
+
+  Opening costs about one catalog stage of the one call. The host is
+  noisy: the block stage, which the change does not touch, moves these
+  totals by a millisecond or two between runs; the catalog stage is
+  steady.
+- The same answers: 145 fixtures and 3,146 damaged copies of them (bit
+  flips, runs of zeros, truncation), 113,256 requests (whole image,
+  reductions, layer limits, tiles, regions, with one and four threads),
+  each put to the one call and twice to one opened codestream. 11,732
+  decode to the same samples, the rest are refused by both, and where
+  the opened codestream opens and both refuse, the error is the same.
+  No request was answered by one and refused by the other. The five
+  large streams above, five tiled files, and two damaged copies of each,
+  936 requests, agree the same way.
+- Requests do not change an opened codestream: threads may share one.
+  `bytes` is borrowed and must not change while it is open. A stream
+  with the private BP8 sidecar takes the one call's path at every
+  request, checks included.
+- Only the interleaved RGB decode has this form. The planar and native
+  decodes and the command line, which answers one request per process,
+  are unchanged; `decodeLosslessTemporaryWithOptions` reads and accepts
+  what it did (the fixture and corpus results are the same).
+- Tests: `an opened codestream answers requests as the one call does`
+  (eight streams from 1 to 1,024 tiles, 41 requests each put twice;
+  damage in the last tile's bytes found at `open` where the one call
+  finds it at a request for the first tile; four threads on one opened
+  codestream; the sidecar form).
+
 ### Terminate-All Is Written Across Quality Layers (0.3.0 line)
 
 - `--terminate-all` with `--layers N` or several `--rates` was refused

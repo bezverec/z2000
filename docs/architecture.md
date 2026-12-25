@@ -296,6 +296,20 @@ through `checkStrictPlanarProfile`, `checkStrictRgbProfile`, and
 BP8 sidecar shortcut through `legacyTemporaryRgbImage`. A single-tile stream
 reports one region, so the contract is total across tile layouts.
 
+Every one of those calls validates the whole codestream: the stateful T2 walk
+visits the packet headers of every tile, selected or not. `OpenedCodestream`
+keeps that rule and moves the walk to `open`, for callers that put many
+requests to one codestream. It holds the parsed header and either the
+multi-tile context (tile-part spans, per-tile coding) or the single tile's
+packet catalog, and its RGB requests run the same loops with two things
+switched off: `decodeStrictMultiTileImageToSinkWithContext` does not read a
+tile the window leaves out, and a catalog marked `headers_checked` lets
+`assembleStrictCatalogEntry` pass over a packet none of whose code-blocks the
+request keeps, or whose layer is past the request's last. A precinct is
+passed over in all its layers or read from its first, so the tag trees and
+`Lblock` state of what is read are complete. What the request decodes is
+checked as before; what it does not decode was checked at `open`.
+
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
 `floor(reference/XRsiz)`, which for a subsampled component sits one sample

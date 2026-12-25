@@ -3857,6 +3857,11 @@ pub const StrictPacketCatalog = struct {
     /// code-block data its packets carry. Reading those headers again finds
     /// what the first reading did.
     parsed_payload_bytes: ?u64 = null,
+    /// Set for a codestream that was opened (`OpenedCodestream`): every
+    /// packet header here has been read and found sound, so a walk that
+    /// keeps the data of some code-blocks only may pass over the packets
+    /// that hold none of it without reading their headers.
+    headers_checked: bool = false,
 
     pub fn deinit(self: *StrictPacketCatalog) void {
         if (self.entries.len > 0) self.allocator.free(self.entries);
@@ -3901,6 +3906,9 @@ pub const StrictPacketHeaderAudit = struct {
     absent_packets: u64 = 0,
     geometry_empty_packets: u64 = 0,
     header_decoded_packets: u64 = 0,
+    /// Packets of an opened codestream whose headers a request did not
+    /// read again: they hold nothing the request keeps.
+    skipped_packets: u64 = 0,
     header_bytes: u64 = 0,
     payload_bytes: u64 = 0,
     retained_payload_bytes: u64 = 0,
@@ -3916,6 +3924,7 @@ pub const StrictPacketHeaderAudit = struct {
         self.absent_packets += other.absent_packets;
         self.geometry_empty_packets += other.geometry_empty_packets;
         self.header_decoded_packets += other.header_decoded_packets;
+        self.skipped_packets += other.skipped_packets;
         self.header_bytes += other.header_bytes;
         self.payload_bytes += other.payload_bytes;
         self.retained_payload_bytes += other.retained_payload_bytes;
@@ -5593,6 +5602,190 @@ fn assembleSingleTileCodestream(
     return out.toOwnedSlice(allocator);
 }
 
+/// A codestream read and checked once, for any number of interleaved RGB
+/// decode requests.
+///
+/// `decodeLosslessTemporaryWithOptions` checks the whole codestream on every
+/// call: it reads the packet headers of every tile, also of those a region
+/// or tile selection leaves out, which is nearly all a small request costs.
+/// `open` does that once. A request then reads the tiles it selects only,
+/// and accepts and returns what the one call would: the two differ in when
+/// a damaged codestream is refused, at `open` instead of at each request.
+///
+/// `bytes` is borrowed and must outlive the opened codestream. Requests do
+/// not change it, so several threads may decode from one at a time, each
+/// with an allocator of its own or a thread-safe one.
+pub const OpenedCodestream = struct {
+    bytes: []const u8,
+    state: State,
+
+    const State = union(enum) {
+        /// A stream with the private sidecar: every request takes the one
+        /// call's path, checks included.
+        one_call,
+        single_tile: SingleTile,
+        tiles: Tiles,
+    };
+
+    const SingleTile = struct {
+        header: TemporaryHeader,
+        /// Where every packet is; its headers were read at `open`.
+        catalog: StrictPacketCatalog,
+    };
+
+    const Tiles = struct {
+        header: TemporaryHeader,
+        context: StrictMultiTileContext,
+        /// The fewest decomposition levels of any tile: a reduction beyond
+        /// them is refused whichever tiles the request selects.
+        fewest_levels: u8,
+    };
+
+    pub fn open(allocator: std.mem.Allocator, bytes: []const u8) !OpenedCodestream {
+        if (try temporaryPayloadFromComments(allocator, bytes)) |payload| {
+            allocator.free(payload);
+            return .{ .bytes = bytes, .state = .one_call };
+        }
+        var header = try readStrictCodestreamMetadata(allocator, bytes);
+        errdefer header.deinit();
+        try checkStrictRgbProfile(header, .{});
+        if (header.tile_width != 0 or header.tile_height != 0) {
+            var context = try readStrictMultiTileContext(allocator, bytes, header);
+            errdefer context.deinit();
+            const fewest_levels = try checkStrictMultiTilePacketHeaders(allocator, bytes, header, context);
+            return .{ .bytes = bytes, .state = .{ .tiles = .{
+                .header = header,
+                .context = context,
+                .fewest_levels = fewest_levels,
+            } } };
+        }
+        var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1);
+        errdefer catalog.deinit();
+        _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, header, catalog, 0, 0);
+        catalog.headers_checked = true;
+        return .{ .bytes = bytes, .state = .{ .single_tile = .{ .header = header, .catalog = catalog } } };
+    }
+
+    pub fn deinit(self: *OpenedCodestream) void {
+        switch (self.state) {
+            .one_call => {},
+            .single_tile => |*single| {
+                single.catalog.deinit();
+                single.header.deinit();
+            },
+            .tiles => |*tiles| {
+                tiles.context.deinit();
+                tiles.header.deinit();
+            },
+        }
+        self.* = undefined;
+    }
+
+    /// What `decodeLosslessTemporaryWithOptions` returns for these options.
+    pub fn decodeRgb(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+    ) !image.RgbImage {
+        return self.decodeRgbMeasured(allocator, options, null);
+    }
+
+    pub fn decodeRgbProfiled(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+        timings: *DecodeTimings,
+    ) !image.RgbImage {
+        timings.* = .{};
+        return self.decodeRgbMeasured(allocator, options, timings);
+    }
+
+    fn decodeRgbMeasured(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+        timings: ?*DecodeTimings,
+    ) !image.RgbImage {
+        const total_start = monotonicNs();
+        defer {
+            if (timings) |t| t.total_ns = elapsedNs(total_start);
+        }
+        if (options.threads == 0) return CodestreamError.InvalidCodestream;
+        switch (self.state) {
+            .one_call => return decodeLosslessTemporaryWithOptionsMeasured(allocator, self.bytes, options, timings),
+            .single_tile => |single| {
+                try checkStrictRgbProfile(single.header, options);
+                return decodeStrictSingleTileImageMeasured(allocator, self.bytes, single.header, options, timings, single.catalog);
+            },
+            .tiles => |tiles| {
+                try checkStrictRgbProfile(tiles.header, options);
+                // What the one call finds in a tile it does not select.
+                if (options.resolution_reduction > tiles.fewest_levels or
+                    options.quality_layer_limit > tiles.header.layers)
+                {
+                    return CodestreamError.InvalidCodestream;
+                }
+                var assembling = AssemblingRgbTileSink{ .allocator = allocator };
+                errdefer assembling.deinit();
+                try decodeStrictMultiTileImageToSinkWithContext(
+                    allocator,
+                    self.bytes,
+                    tiles.header,
+                    tiles.context,
+                    true,
+                    options,
+                    timings,
+                    &assembling,
+                );
+                return assembling.take();
+            },
+        }
+    }
+};
+
+/// Reads the packet headers of every tile, as a decode does for the tiles it
+/// does not select, and returns the fewest decomposition levels a tile has.
+fn checkStrictMultiTilePacketHeaders(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    header: TemporaryHeader,
+    context: StrictMultiTileContext,
+) !u8 {
+    var fewest_levels: u8 = std.math.maxInt(u8);
+    var tile_index: u32 = 0;
+    while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
+        const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
+        const tile_header = try context.tileHeader(header, tile);
+        const tile_plan = temporaryPacketPlan(tile_header);
+        var effective_poc_records: std.ArrayList(poc.Record) = .empty;
+        defer effective_poc_records.deinit(allocator);
+        const tile_poc_records = try context.appendEffectivePocRecords(
+            allocator,
+            tile_index,
+            &effective_poc_records,
+        );
+        var catalog = try readStrictMultiTilePacketCatalogForTile(
+            allocator,
+            bytes,
+            context.spans.items,
+            @intCast(tile_index),
+            tile_header,
+            tile_plan,
+            header.layers,
+            header.progression,
+            tile_poc_records,
+            context.main_header.packet_markers,
+            if (context.main_header.plm_lengths) |lengths| lengths else null,
+            if (context.main_header.ppm_headers) |headers| headers else null,
+            true,
+        );
+        defer catalog.deinit();
+        _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, tile_header, catalog, 0, 0);
+        fewest_levels = @min(fewest_levels, tile_header.levels);
+    }
+    return fewest_levels;
+}
+
 pub fn decodeLosslessTemporary(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -5693,7 +5886,7 @@ fn decodeLosslessTemporaryToSinkMeasured(
         return decodeStrictMultiTileImageToSink(allocator, bytes, header, options, timings, sink);
     }
 
-    var decoded = try decodeStrictSingleTileImageMeasured(allocator, bytes, header, options, timings);
+    var decoded = try decodeStrictSingleTileImageMeasured(allocator, bytes, header, options, timings, null);
     defer decoded.deinit();
     const window = (try strictSingleTileReferenceRect(header, options)) orelse
         try strictImageReferenceRect(header);
@@ -6722,6 +6915,7 @@ fn decodeStrictSingleTileNative(
         requested_region,
         null,
         options.threads,
+        null,
     );
     defer catalog.deinit();
     if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
@@ -8000,6 +8194,7 @@ fn decodeStrictSingleTilePlanarMeasured(
         requested_region,
         timings,
         options.threads,
+        null,
     );
     defer catalog.deinit();
     // A component with no samples at this resolution is set aside, as in a
@@ -8525,7 +8720,7 @@ fn decodeLosslessTemporaryWithOptionsMeasured(
     if (header.tile_width != 0 or header.tile_height != 0) {
         return decodeStrictMultiTileImageMeasured(allocator, bytes, header, options, timings);
     }
-    return decodeStrictSingleTileImageMeasured(allocator, bytes, header, options, timings);
+    return decodeStrictSingleTileImageMeasured(allocator, bytes, header, options, timings, null);
 }
 
 /// The private BP8 COM sidecar shortcut, shared by the whole-raster and sink
@@ -8567,12 +8762,15 @@ fn checkStrictRgbProfile(header: TemporaryHeader, options: DecodeOptions) !void 
     if (headerHasMixedComponentTransforms(header)) return CodestreamError.UnsupportedPayload;
 }
 
+/// `opened_catalog` is the packet catalog of an `OpenedCodestream`, which
+/// found the packets once; without it they are found here.
 fn decodeStrictSingleTileImageMeasured(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     options: DecodeOptions,
     timings: ?*DecodeTimings,
+    opened_catalog: ?StrictPacketCatalog,
 ) !image.RgbImage {
     const requested_region = try strictSingleTileReferenceRect(header, options);
     if (options.tile_index) |selected| {
@@ -8589,6 +8787,7 @@ fn decodeStrictSingleTileImageMeasured(
         requested_region,
         timings,
         options.threads,
+        opened_catalog,
     );
     defer strict_catalog.deinit();
     if (requested_region) |requested| {
@@ -8915,7 +9114,7 @@ fn readStrictPacketBlockCatalogWithHeader(
     bytes: []const u8,
     header: TemporaryHeader,
 ) !StrictPacketBlockCatalog {
-    return readStrictPacketBlockCatalogWithHeaderProfiled(allocator, bytes, header, 0, 0, null, null, 1);
+    return readStrictPacketBlockCatalogWithHeaderProfiled(allocator, bytes, header, 0, 0, null, null, 1, null);
 }
 
 fn readStrictPacketBlockCatalogWithHeaderProfiled(
@@ -8927,10 +9126,15 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
     region: ?tile_grid.Rect,
     timings: ?*DecodeTimings,
     threads: u8,
+    opened_catalog: ?StrictPacketCatalog,
 ) !StrictPacketBlockCatalog {
     const scan_start = monotonicNs();
-    var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, threads);
-    defer catalog.deinit();
+    var scanned: StrictPacketCatalog = .{};
+    defer scanned.deinit();
+    const catalog = opened_catalog orelse found: {
+        scanned = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, threads);
+        break :found scanned;
+    };
     if (timings) |t| {
         if (catalog.owns_packet_bytes) {
             t.packet_catalog_input_bytes_materialized += @intCast(catalog.packet_bytes.len);
@@ -12190,8 +12394,8 @@ fn assembleStrictPacketCatalogHeadersThreaded(
         }
     }
     if (audit.packets != header.packet_count) return CodestreamError.InvalidCodestream;
-    if (audit.present_packets + audit.absent_packets != audit.packets) return CodestreamError.InvalidCodestream;
-    if (audit.header_decoded_packets != audit.packets) return CodestreamError.InvalidCodestream;
+    if (audit.present_packets + audit.absent_packets + audit.skipped_packets != audit.packets) return CodestreamError.InvalidCodestream;
+    if (audit.header_decoded_packets + audit.skipped_packets != audit.packets) return CodestreamError.InvalidCodestream;
     return assemblies;
 }
 
@@ -12228,8 +12432,23 @@ fn assembleStrictCatalogEntry(
     const geometry = try geometries.geometryFor(entry.packet.component);
     const local_packet = try geometry.localPacket(entry.packet);
     const selected = try geometry.rpcl_index.indexesFor(local_packet.resolution, local_packet.precinct_index, 0);
-    const packet_view = try catalog.packetView(entry);
     audit.packets += 1;
+    if (catalog.headers_checked and retain_payloads and selected.len != 0) {
+        // The header was read when the codestream was opened. A precinct
+        // none of whose code-blocks this request keeps is passed over in
+        // every layer, so its coding state is never missed; a layer past
+        // the request's last is the end of what the request reads of its
+        // precinct.
+        const keeps_block = entry.packet.layer < retained_layer_count and for (selected) |block_index| {
+            if (block_index >= assemblies[entry.packet.component].blocks.len) return CodestreamError.InvalidCodestream;
+            if (assemblies[entry.packet.component].blocks[block_index].payload_retained) break true;
+        } else false;
+        if (!keeps_block) {
+            audit.skipped_packets += 1;
+            return;
+        }
+    }
+    const packet_view = try catalog.packetView(entry);
     const active_groups = if (state.persistent_precinct_state)
         try state.stateful_groups.?.groupsFor(entry.packet)
     else if (entry.packet.layer == 0) blk: {
@@ -15853,6 +16072,17 @@ const StrictMultiTileContext = struct {
     /// The per-tile header view that lets the unchanged single-tile strict
     /// chain decode one tile: tile dims plus the tile's own packet plan.
     fn tileHeader(self: StrictMultiTileContext, header: TemporaryHeader, tile: tile_grid.Tile) !TemporaryHeader {
+        return self.tileHeaderWith(self.allocator, header, tile);
+    }
+
+    /// `tileHeader` with the caller's allocator for its scratch, so that
+    /// requests on one opened codestream do not share the context's.
+    fn tileHeaderWith(
+        self: StrictMultiTileContext,
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        tile: tile_grid.Tile,
+    ) !TemporaryHeader {
         const tile_width = @as(usize, tile.rect.width());
         const tile_height = @as(usize, tile.rect.height());
         const tile_index = std.math.cast(usize, tile.index) orelse return CodestreamError.InvalidCodestream;
@@ -15897,7 +16127,7 @@ const StrictMultiTileContext = struct {
         for (tile_header.component_coding) |coding| max_levels = @max(max_levels, coding.levels);
         tile_header.levels = max_levels;
         const tile_plan = try makeAggregatePacketPlanForTile(
-            self.allocator,
+            allocator,
             tile,
             tile_header.levels,
             tile_header.component_count,
@@ -17365,6 +17595,22 @@ fn decodeStrictMultiTileImageToSink(
 ) !void {
     var context = try readStrictMultiTileContext(allocator, bytes, header);
     defer context.deinit();
+    return decodeStrictMultiTileImageToSinkWithContext(allocator, bytes, header, context, false, options, timings, sink);
+}
+
+/// `tiles_checked` says the packet headers of every tile were read when the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread.
+fn decodeStrictMultiTileImageToSinkWithContext(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    header: TemporaryHeader,
+    context: StrictMultiTileContext,
+    tiles_checked: bool,
+    options: DecodeOptions,
+    timings: ?*DecodeTimings,
+    sink: anytype,
+) !void {
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
 
@@ -17407,7 +17653,9 @@ fn decodeStrictMultiTileImageToSink(
     var tile_index: u32 = 0;
     while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
-        const tile_header = try context.tileHeader(header, tile);
+        const tile_selected = window.includes(tile_index, tile.rect);
+        if (!tile_selected and tiles_checked) continue;
+        const tile_header = try context.tileHeaderWith(allocator, header, tile);
         const tile_plan = temporaryPacketPlan(tile_header);
         var effective_poc_records: std.ArrayList(poc.Record) = .empty;
         defer effective_poc_records.deinit(allocator);
@@ -17434,10 +17682,11 @@ fn decodeStrictMultiTileImageToSink(
             true,
         );
         defer catalog.deinit();
+        catalog.headers_checked = tiles_checked;
         const header_start = monotonicNs();
         if (timings) |t| t.packet_catalog_scan_ns += header_start - catalog_start;
 
-        if (!window.includes(tile_index, tile.rect)) {
+        if (!tile_selected) {
             const discarded = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
                 tile_header,

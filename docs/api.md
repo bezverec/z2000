@@ -826,6 +826,23 @@ Primary public functions:
   applicable and saturated to the declared unsigned precision. Common-grid
   multi-tile RCT/5/3 and ICT/9/7 are reconstructed independently per tile and
   copied directly into their reduced absolute grid bounds
+- `OpenedCodestream.open(allocator, bytes)`, then
+  `opened.decodeRgb(allocator, options)` /
+  `opened.decodeRgbProfiled(allocator, options, timings)` any number of
+  times, and `opened.deinit()` — the interleaved RGB decode for many
+  requests on one codestream. `decodeLosslessTemporaryWithOptions` checks
+  the whole codestream on every call, the packet headers of every tile
+  included, which is most of what a small region or tile request costs.
+  `open` does that once and keeps the tile-part index (or, for a single
+  tile, where its packets are). A request then reads only the tiles it
+  selects, and of them only the packets that hold something it keeps, and
+  returns what the one call returns for the same options, or refuses with
+  the same error. A damaged codestream is refused by `open`. `bytes` is
+  borrowed: it must outlive the opened codestream and not change. Requests
+  do not change an opened codestream, so threads may share one, each with
+  its own or a thread-safe allocator. For a JP2 or JPH file, open
+  `jp2.extractCodestream(allocator, file)`. A stream with the private BP8
+  sidecar is decoded, and checked, per request as by the one call
 - `decodeLosslessTemporaryToSink(allocator, bytes, options, sink)` /
   `decodeLosslessTemporaryToSinkProfiled(allocator, bytes, options, sink, timings)`
   — push-based interleaved RGB output over the same bounded profile, selectors,

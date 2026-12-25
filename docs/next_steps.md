@@ -1257,7 +1257,20 @@ on the single 9/7 tile (139 ms and 1,275 MiB before).
 
 What is left, in the order of expected gain:
 
-- The packet headers of every tile are still read on every request: 4.4
+- Since 2026-12-25 a caller with many requests opens the codestream once
+  (`codestream.OpenedCodestream`, see the changelog): the walk over every
+  tile's packet headers happens at `open`, a request reads the tiles it
+  selects and the packets it keeps. On the five files below the catalog
+  stage of a 512-square window at reduction 2 went from 3.5 to 8.4 ms
+  down to 0.4 to 3.1 ms. What an opened request still pays there: the
+  selected tile's packets are located again on every request (2.4 ms on
+  a lossless 4096-sample tile with precincts; the tile catalogs are not
+  kept), and the assembly of a tile is set up for every code-block of
+  the tile, kept or not; 1.3 to 2.5 ms of the stage is left on a single
+  tile. Only the RGB decode has an opened form; the one call, and with
+  it the command line, is as described next.
+- The packet headers of every tile are still read on every request of
+  the one call: 4.4
   to 8.5 ms of a request is this stage (4.4 ms on a single 9/7 tile,
   6 ms on a single lossless tile, 4.4 and 8.5 ms on Grok's and Kakadu's
   1024-sample tiles, 7 ms on lossless 4096-sample tiles with precincts),
