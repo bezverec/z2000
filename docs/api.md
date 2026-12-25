@@ -590,6 +590,11 @@ Primary public functions:
   (`interleaveRgb`, `syccToSrgb`, the TIFF writers) and the encoders
   refuse planes with an empty component. Uniform sampled RCT decode is additionally
   supported when all three transformed components share sampling and precision.
+  `SamplePlanes.width` and `height` are the size of the request on the
+  reference grid (the whole image, a tile, or a region, at the requested
+  reduction) for every layout; a component's own size comes from
+  `componentDimensions(component)`. Until 2026-12-25 three components of one
+  sampling under the RCT carried the first component's size there instead.
   A bounded no-MCT RPCL decode profile may select 5/3 or 9/7 per component
   through matching COC/QCC at single-tile scope, including component-local
   levels, precincts, and block geometry. Multi-tile planar decode may likewise

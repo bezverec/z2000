@@ -31934,10 +31934,10 @@ test "three components of one sampling under the RCT decode up-sampled" {
     // Kakadu streams of a 21x17 image at (1,1) whose three components are
     // all sampled 2x2 and joined by the RCT, in one tile and in six of 12x8
     // from the image origin. The
-    // per-component decode returns three 10x8 planes and carries that size
-    // as the image's; the up-sampled decode compared it with the reference
-    // grid and refused every request, the whole image too (T.803 p0_10 is
-    // such a stream).
+    // per-component decode returns three 10x8 planes and carried that size
+    // as the image's then; the up-sampled decode compared it with the
+    // reference grid and refused every request, the whole image too (T.803
+    // p0_10 is such a stream).
     const sampling = [_]codestream.ComponentSampling{
         .{ .xrsiz = 2, .yrsiz = 2 },
         .{ .xrsiz = 2, .yrsiz = 2 },
@@ -31957,6 +31957,8 @@ test "three components of one sampling under the RCT decode up-sampled" {
         var planes = try codestream.decodeLosslessPlanar(allocator, fixture.bytes);
         defer planes.deinit();
         try std.testing.expectEqual(@as(usize, 3), planes.planes.len);
+        try std.testing.expectEqual(@as(usize, 21), planes.width);
+        try std.testing.expectEqual(@as(usize, 17), planes.height);
         for (planes.planes, sources, 0..) |plane, source, component| {
             try std.testing.expectEqual(@as(?[2]usize, .{ 10, 8 }), planes.componentDimensions(component));
             const header_end = std.mem.indexOfScalar(u8, source, '\n').?;
@@ -31994,6 +31996,52 @@ test "three components of one sampling under the RCT decode up-sampled" {
         );
         try std.testing.expect(tally.decoded > 0);
         try std.testing.expect(tally.before_first_sample > 0);
+    }
+}
+
+test "decoded planes carry the size of the request on the reference grid" {
+    const allocator = std.testing.allocator;
+    // `SamplePlanes.width` and `height` are the requested window on the
+    // reference grid, at the requested reduction, and each component's own
+    // size is in `componentDimensions`. Three components of one sampling
+    // joined by the RCT were the exception: their planes came back with the
+    // first component's size as the carrier's, from the decode of output
+    // components in one tile and from both decodes in several, so a caller
+    // could not tell 10x8 samples of a 21x17 image from a 10x8 image. The
+    // streams are those of the test above: reference grid [1,22) by [1,18),
+    // components [1,11) by [1,9), in one tile and in tiles of 12x8.
+    const Fixture = struct { bytes: []const u8, tile0: [2]usize, tile0_component: [2]usize };
+    const fixtures = [_]Fixture{
+        .{ .bytes = @embedFile("testdata/kakadu-uniform-sampled-rct.j2c"), .tile0 = .{ 21, 17 }, .tile0_component = .{ 10, 8 } },
+        // The first tile is [1,13) by [1,9): component [1,7) by [1,5).
+        .{ .bytes = @embedFile("testdata/kakadu-uniform-sampled-rct-tiles.j2c"), .tile0 = .{ 12, 8 }, .tile0_component = .{ 6, 4 } },
+    };
+    const View = struct { options: codestream.DecodeOptions, carrier: [2]usize, component: [2]usize };
+    for (fixtures) |fixture| {
+        const views = [_]View{
+            .{ .options = .{}, .carrier = .{ 21, 17 }, .component = .{ 10, 8 } },
+            // Halved, the grid is [1,11) by [1,9) and the components are
+            // [1,6) by [1,5).
+            .{ .options = .{ .resolution_reduction = 1 }, .carrier = .{ 10, 8 }, .component = .{ 5, 4 } },
+            // [4,13) by [3,11) holds component columns [2,7) and rows [2,6).
+            .{ .options = .{ .reference_region = .{ .x0 = 4, .y0 = 3, .width = 9, .height = 8 } }, .carrier = .{ 9, 8 }, .component = .{ 5, 4 } },
+            .{ .options = .{ .tile_index = 0 }, .carrier = fixture.tile0, .component = fixture.tile0_component },
+        };
+        for (views) |view| {
+            const decodes = [_]anyerror!color.SamplePlanes{
+                codestream.decodeLosslessPlanarWithOptions(allocator, fixture.bytes, view.options),
+                codestream.decodeLosslessCodestreamComponentsWithOptions(allocator, fixture.bytes, view.options),
+            };
+            for (decodes) |decode| {
+                var planes = try decode;
+                defer planes.deinit();
+                try std.testing.expectEqual(view.carrier[0], planes.width);
+                try std.testing.expectEqual(view.carrier[1], planes.height);
+                for (0..3) |component| {
+                    try std.testing.expectEqual(@as(?[2]usize, view.component), planes.componentDimensions(component));
+                }
+            }
+        }
     }
 }
 

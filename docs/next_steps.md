@@ -1336,10 +1336,10 @@ A failed streaming `decode-temp-jp2` left a partial TIFF behind, in
 place of whatever had the output's name; the streaming writers now write
 under a temporary name and rename when the image is complete, and the
 outputs written in one call (the whole-raster TIFF writers, the
-encoders' files, PGX, ZRAW) go the same way. Open next to it:
-`SamplePlanes.width`/`height` of the sampled-RCT profile are the
-component's and not the reference grid's, a historical shape that
-callers have to know.
+encoders' files, PGX, ZRAW) go the same way. `SamplePlanes.width`/`height`
+of three components of one sampling under the RCT were the first
+component's and not the reference grid's, a historical shape that callers
+had to know; they are the reference grid's now, as everywhere else.
 
 Seen on the way and closed on 2026-12-25: the decoder treated a
 reversible sample outside its component's range in two ways. A whole

@@ -7492,10 +7492,9 @@ fn upsamplePlanarNearestToReferenceGrid(
     }
     const output_width = @as(usize, output_rect.x1 - output_rect.x0);
     const output_height = @as(usize, output_rect.y1 - output_rect.y0);
-    // `native.width` and `native.height` are not compared with the source
-    // window: three components of one sampling under the RCT carry their own
-    // size there and not the reference grid's. Each component's size is
-    // checked against its part of the window below.
+    // Each component's size is checked against its part of the source
+    // window below; `native.width` and `native.height`, the window's own
+    // size, are not needed for that.
 
     const component_depths = try allocator.alloc(u8, header.component_count);
     defer allocator.free(component_depths);
@@ -8420,9 +8419,14 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         {
             return CodestreamError.UnsupportedPayload;
         }
+        // The transform works on planes of the components' own size; the
+        // carrier is the reference grid's, as for every other layout.
         transformed.width = decoded_component_widths[0];
         transformed.height = decoded_component_heights[0];
-        return color.inverseRctPlanarSaturated(allocator, transformed);
+        var output = try color.inverseRctPlanarSaturated(allocator, transformed);
+        output.width = decoded_width;
+        output.height = decoded_height;
+        return output;
     }
 
     var output_bit_depths: [max_codestream_components]u8 = @splat(0);
@@ -16135,24 +16139,15 @@ fn cropStrictSamplePlanesToReferenceRect(
         }
     }
 
-    // The planar carrier reports either reference-grid or component-0
-    // dimensions depending on the decoded layout; keep the same convention.
-    const reference_source_width = try reducedGridLength(image_rect.x0, image_rect.width(), reduction);
-    const reference_source_height = try reducedGridLength(image_rect.y0, image_rect.height(), reduction);
-    const first_dimensions = source.componentDimensions(0) orelse
+    // The carrier is the reference grid's window, of the source and of the
+    // crop.
+    if (source.width != try reducedGridLength(image_rect.x0, image_rect.width(), reduction) or
+        source.height != try reducedGridLength(image_rect.y0, image_rect.height(), reduction))
+    {
         return CodestreamError.InvalidCodestream;
-    const output_width = if (source.width == reference_source_width)
-        try reducedGridLength(requested.x0, requested.width(), reduction)
-    else if (source.width == first_dimensions[0])
-        component_widths[0]
-    else
-        return CodestreamError.InvalidCodestream;
-    const output_height = if (source.height == reference_source_height)
-        try reducedGridLength(requested.y0, requested.height(), reduction)
-    else if (source.height == first_dimensions[1])
-        component_heights[0]
-    else
-        return CodestreamError.InvalidCodestream;
+    }
+    const output_width = try reducedGridLength(requested.x0, requested.width(), reduction);
+    const output_height = try reducedGridLength(requested.y0, requested.height(), reduction);
 
     var cropped = try color.SamplePlanes.initWithComponentLayouts(
         allocator,
@@ -16381,12 +16376,7 @@ fn decodeStrictMultiTilePlanarMeasured(
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
 ) !color.SamplePlanes {
-    const sampled_rct = header.component_count == 3 and header.mct == .rct and
-        headerHasUniformComponentSampling(header);
-    var assembling = AssemblingPlanarTileSink{
-        .allocator = allocator,
-        .raster_extent = if (sampled_rct) .first_component else .reference_grid,
-    };
+    var assembling = AssemblingPlanarTileSink{ .allocator = allocator };
     errdefer assembling.deinit();
     try decodeStrictMultiTilePlanarToSink(
         allocator,
@@ -16405,10 +16395,6 @@ fn decodeStrictMultiTilePlanarMeasured(
 /// exactly what the assembling loop did before the sink contract existed.
 const AssemblingPlanarTileSink = struct {
     allocator: std.mem.Allocator,
-    /// `SamplePlanes.width/height` historically carry the first component's
-    /// dimensions on the sampled RCT profile and the reference-grid window
-    /// everywhere else. The sink reproduces that instead of exposing it.
-    raster_extent: enum { reference_grid, first_component },
     planes: ?color.SamplePlanes = null,
     origin_x: [color.max_components]u32 = @splat(0),
     origin_y: [color.max_components]u32 = @splat(0),
@@ -16430,14 +16416,8 @@ const AssemblingPlanarTileSink = struct {
         const count = info.components.len;
         self.planes = try color.SamplePlanes.initWithComponentLayouts(
             self.allocator,
-            switch (self.raster_extent) {
-                .reference_grid => info.width,
-                .first_component => widths[0],
-            },
-            switch (self.raster_extent) {
-                .reference_grid => info.height,
-                .first_component => heights[0],
-            },
+            info.width,
+            info.height,
             depths[0..count],
             widths[0..count],
             heights[0..count],

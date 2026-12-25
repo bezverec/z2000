@@ -5,6 +5,35 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Decoded Planes Carry The Reference Grid's Size For Every Layout (0.3.0 line)
+
+- `SamplePlanes.width` and `height` are the size of the request on the
+  reference grid, and a component's own size is in
+  `componentDimensions`. Three components of one sampling joined by the
+  RCT (T.803 `p0_10` is such a stream) were the exception:
+  `decodeLosslessPlanar` returned them with the first component's size
+  as the carrier's, in one tile and in several, and
+  `decodeLosslessCodestreamComponentsWithOptions` did so in several tiles
+  and not in one. A caller could not tell a 10x8 image from 10x8 samples
+  of a 21x17 one, and the same stream without the RCT answered
+  differently.
+- The carrier is now the reference grid's window in every case: the whole
+  image, a tile, or a region, at the requested reduction. The planes, the
+  per-component sizes, and the up-sampled decode are unchanged.
+- **API change for library callers**: code that read `planes.width` or
+  `height` as the plane size of such a stream has to use
+  `componentDimensions(0)`. Nothing in the repository depended on it.
+- Command-line output is unchanged. `decode-temp-jp2`, `j2k-to-zraw`, and
+  `j2k-to-pgx` on 181 files (the committed streams, the T.803 profile 0
+  and 1 codestreams, five tiled images, and eight new Kakadu streams of
+  one 2x2, 2x1, or 3x3 sampling with and without the RCT), each whole,
+  reduced, by tile, by region, and by layer, 4,221 runs against the
+  previous build: the same status, message, and bytes in every one.
+- Tests: `decoded planes carry the size of the request on the reference
+  grid` checks both decodes on the two `kakadu-uniform-sampled-rct`
+  fixtures for the whole image, a reduction, a region, and a tile; the
+  existing test of those fixtures checks the whole image's 21x17.
+
 ### The Sampling Profiler Names Who Asked For A Copy (0.3.0 line)
 
 - A sample inside `memcpy`, `memset`, or the allocator names the routine
