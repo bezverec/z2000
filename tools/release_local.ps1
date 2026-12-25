@@ -4,8 +4,9 @@ Builds, verifies, and packages a z2000 release locally, as v0.2.0-rc.2 was.
 
 .DESCRIPTION
 Runs on Windows with Zig 0.17, Git, and Docker Desktop (whose Linux VM runs
-RISC-V binaries through binfmt QEMU), plus the GitHub CLI for -MacosRunId and
--CreateDraft. From a clean, pushed checkout whose VERSION and
+RISC-V binaries through binfmt QEMU; without such a handler, -RiscvQemuUser
+installs qemu-riscv64 in the container instead), plus the GitHub CLI for
+-MacosRunId and -CreateDraft. From a clean, pushed checkout whose VERSION and
 docs/releases/<tag>.md match the tag, it:
 
   1. runs the native Debug and ReleaseFast tests and the Part 1 corpus,
@@ -43,6 +44,9 @@ param(
     [switch]$SkipMacos,
     [switch]$SkipGates,
     [switch]$SkipRiscvTests,
+    # Run the RISC-V binaries with qemu-riscv64 installed in each container
+    # (apk), for a Docker VM without a riscv64 binfmt handler.
+    [switch]$RiscvQemuUser,
     [switch]$CreateDraft,
     # For trying the script from a local commit; refused with -CreateDraft.
     [switch]$AllowUnpushed
@@ -74,6 +78,15 @@ function Get-ContainerOutput([string[]]$Mounts, [string]$Script) {
     foreach ($mount in $Mounts) { $dockerArgs += @("-v", $mount) }
     $dockerArgs += @($DockerImage, "sh", "-c", $Script)
     return Get-NativeOutput "docker" $dockerArgs
+}
+
+# How a container runs a platform's binary: directly, or for RISC-V under
+# -RiscvQemuUser through the emulator installed first.
+function Get-PlatformRun([string]$Platform, [string]$Command) {
+    if ($RiscvQemuUser -and $Platform -eq "linux-riscv64") {
+        return "apk add --no-cache -q qemu-riscv64 >/dev/null 2>&1 && qemu-riscv64 $Command"
+    }
+    return $Command
 }
 
 function Assert-Equal([string]$Expected, [string]$Actual, [string]$Label) {
@@ -166,7 +179,7 @@ foreach ($entry in $linuxTargets) {
     # The suite writes temporary files under .zig-cache relative to the
     # working directory, so it runs inside the checkout.
     Invoke-Container "$($entry.Platform) ReleaseFast tests in $DockerImage" @($repoMount, $workMount) `
-        "cd /w && /o/tests-$($entry.Platform)/bin/z2000-tests"
+        ("cd /w && " + (Get-PlatformRun $entry.Platform "/o/tests-$($entry.Platform)/bin/z2000-tests"))
 }
 
 # --- Release binaries --------------------------------------------------------
@@ -188,10 +201,10 @@ foreach ($name in @("z2000.exe", "z2k.exe")) {
 foreach ($platform in @("linux-x86_64", "linux-riscv64")) {
     foreach ($name in @("z2000", "z2k")) {
         try {
-            $reported = Get-ContainerOutput @($workMount) "/o/build-$platform/bin/$name --version"
+            $reported = Get-ContainerOutput @($workMount) (Get-PlatformRun $platform "/o/build-$platform/bin/$name --version")
         } catch {
             if ($platform -eq "linux-riscv64") {
-                throw "the RISC-V binary did not run in $DockerImage; the Docker VM needs a riscv64 binfmt handler (for example 'docker run --privileged --rm tonistiigi/binfmt --install riscv64'): $_"
+                throw "the RISC-V binary did not run in $DockerImage; the Docker VM needs a riscv64 binfmt handler (for example 'docker run --privileged --rm tonistiigi/binfmt --install riscv64'), or pass -RiscvQemuUser: $_"
             }
             throw
         }
@@ -208,7 +221,7 @@ Invoke-NativeChecked "windows-x86_64 smoke conversion" (Join-Path $windowsBin "z
 )
 foreach ($platform in @("linux-x86_64", "linux-riscv64")) {
     Invoke-Container "$platform smoke conversion" @($repoMount, $workMount) `
-        "/o/build-$platform/bin/z2000 /w/$fixture /o/smoke/$platform.jp2 --threads 1"
+        (Get-PlatformRun $platform "/o/build-$platform/bin/z2000 /w/$fixture /o/smoke/$platform.jp2 --threads 1")
 }
 $smokeHashes = Get-ChildItem -LiteralPath $smoke -Filter *.jp2 | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
 if (@($smokeHashes | Sort-Object -Unique).Count -ne 1) { throw "platforms disagree on the smoke conversion: $($smokeHashes -join ', ')" }

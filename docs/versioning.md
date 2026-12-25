@@ -140,7 +140,8 @@ ReleaseFast tests and the Part 1 corpus, with `--require-optional` when
 `Z2000_PART4_ROOT` points at the T.803 checkout (it warns otherwise); runs the ReleaseFast suite for
 x86_64-linux-musl and, under the Docker VM's binfmt QEMU, riscv64-linux-musl
 in a Linux container (`zig build test-bin` installs the suite without
-running it); builds the Windows, Linux x86-64, and RISC-V binaries with the
+running it; `-RiscvQemuUser` installs `qemu-riscv64` in the container and
+runs the RISC-V binaries through it, for a Docker VM without the handler); builds the Windows, Linux x86-64, and RISC-V binaries with the
 release flags and checks both CLI names' versions; requires every platform
 to convert one fixture to identical bytes; takes the macOS archive from a
 hosted `Release` run (`-MacosRunId`) or a file (`-MacosArchive`) and checks
