@@ -551,6 +551,10 @@ pub const TileSinkRegion = struct {
 };
 
 /// Absolute reduced component-grid extent of one complete output component.
+/// A component with no sample in the requested window at this resolution (a
+/// window narrower than its sampling step can lie between two of its
+/// samples) has `width` and `height` zero together; `x0` and `y0` are then
+/// where its first sample at or after the window's origin would be.
 pub const TileSinkComponentLayout = struct {
     x0: u32,
     y0: u32,
@@ -561,9 +565,11 @@ pub const TileSinkComponentLayout = struct {
 
 /// Complete output geometry, reported once before the first tile so a sink can
 /// size its own storage. `x0/y0/width/height` describe the requested reduced
-/// reference-grid window; each component layout is that window's own ceil-div
-/// intersection. `tiles_selected` is exactly the number of `writeTile` calls
-/// that will follow, and `tiles_total` is the complete SIZ tile grid.
+/// reference-grid window, which is never empty; each component layout is that
+/// window's own ceil-div intersection, which can be (see
+/// `TileSinkComponentLayout`). `tiles_selected` is exactly the number of
+/// `writeTile` calls that will follow, and `tiles_total` is the complete SIZ
+/// tile grid.
 pub const TileSinkInfo = struct {
     x0: u32,
     y0: u32,
@@ -5782,6 +5788,14 @@ fn decodeLosslessGrayWithOptionsMeasured(
 /// Planar strict decode for bounded single-tile reversible 5/3 streams. MCT
 /// none supports 1..4 independent components; MCT=1 supports four-component
 /// RGB+alpha by applying inverse RCT to the first three planes only.
+///
+/// With a region, a tile, or a resolution reduction in the options, the
+/// planes are those of the request, each component on its own grid. A
+/// component with no sample in it is returned empty, 0 by 0
+/// (`SamplePlanes.componentIsEmpty`): a region one reference column wide lies
+/// between two columns of a component sampled every second one. A request
+/// with nothing on the reduced reference grid is refused, as an empty region
+/// is.
 pub fn decodeLosslessPlanar(allocator: std.mem.Allocator, bytes: []const u8) !color.SamplePlanes {
     return decodeLosslessPlanarWithOptions(allocator, bytes, .{});
 }
@@ -5870,7 +5884,6 @@ fn decodeLosslessPlanarToSinkMeasured(
             .output_components,
             timings,
             sink,
-            .refused,
         );
     }
 
@@ -5970,6 +5983,10 @@ pub fn decodeLosslessNative(
     return decodeLosslessNativeWithOptions(allocator, bytes, .{}, limits);
 }
 
+/// As `decodeLosslessNative`, for a region, a tile, or a reduced resolution.
+/// A component with no sample in the request is returned with an empty
+/// layout and no samples (`NativeComponentLayout.isEmpty`); a request with
+/// nothing on the reduced reference grid is refused, as an empty region is.
 pub fn decodeLosslessNativeWithOptions(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -6003,11 +6020,12 @@ pub fn decodeLosslessNativeWithOptions(
 /// `i64` samples on the way out, so windows are materialized per tile rather
 /// than borrowed from a tile raster; the buffers are tile-sized, so peak memory
 /// still scales with one tile. That conversion is where the declared sample
-/// range is enforced — an exact decode fails closed on an out-of-range sample
-/// and a reduced or layer-limited decode clamps — so every emitted window
-/// carries the same guarantee `NativeSamplePlanes.validateSamples` gives the
-/// whole-plane shape. A single-tile stream has one tile by definition and is
-/// reported as one region.
+/// range is enforced, by clamping to it on every decode, so every emitted
+/// window carries the same guarantee `NativeSamplePlanes.validateSamples`
+/// gives the whole-plane shape. A component with no sample in the request is
+/// reported empty (`NativeComponentLayout.isEmpty`), in `begin` and in every
+/// region. A single-tile stream has one tile by definition and is reported as
+/// one region.
 pub fn decodeLosslessNativeToSink(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -6707,52 +6725,75 @@ fn decodeStrictSingleTileNative(
     );
     defer catalog.deinit();
     if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
-    if (requested_region) |requested| {
-        try restrictStrictPacketBlockCatalogToRegion(
-            &catalog,
-            header,
-            header.levels,
-            componentCodingSliceForHeader(header),
+    // A component with no samples at this resolution is set aside, as in a
+    // tile of many: the image is decoded without it and its plane is empty.
+    var selection = try StrictTileComponentSelection.init(
+        allocator,
+        header,
+        &catalog,
+        options.resolution_reduction,
+    );
+    defer selection.deinit();
+    const kept_header = selection.header;
+    const kept_catalog = selection.keptCatalog();
+    if (!selection.isEmpty()) {
+        if (requested_region) |requested| {
+            try restrictStrictPacketBlockCatalogToRegion(
+                kept_catalog,
+                kept_header,
+                kept_header.levels,
+                componentCodingSliceForHeader(kept_header),
+                options.resolution_reduction,
+                requested,
+                kept_header.component_xrsiz[0..kept_header.component_count],
+                kept_header.component_yrsiz[0..kept_header.component_count],
+            );
+        }
+        try compactStrictPacketBlockCatalogForReductionWithComponentCoding(
+            kept_catalog,
+            kept_header.levels,
+            componentCodingSliceForHeader(kept_header),
             options.resolution_reduction,
-            requested,
-            header.component_xrsiz[0..header.component_count],
-            header.component_yrsiz[0..header.component_count],
+            null,
         );
     }
-    try compactStrictPacketBlockCatalogForReductionWithComponentCoding(
-        &catalog,
-        header.levels,
-        componentCodingSliceForHeader(header),
-        options.resolution_reduction,
-        null,
-    );
 
     var max_component_dimension: usize = 0;
-    for (0..header.component_count) |component| {
-        max_component_dimension = @max(max_component_dimension, catalog.component_widths[component]);
-        max_component_dimension = @max(max_component_dimension, catalog.component_heights[component]);
+    for (0..kept_header.component_count) |component| {
+        max_component_dimension = @max(max_component_dimension, kept_catalog.component_widths[component]);
+        max_component_dimension = @max(max_component_dimension, kept_catalog.component_heights[component]);
     }
-    if (max_component_dimension == 0) return CodestreamError.InvalidCodestream;
-    var workspace = try wavelet_int.Workspace.init(allocator, max_component_dimension);
+    if (max_component_dimension == 0 and !selection.isEmpty()) return CodestreamError.InvalidCodestream;
+    var workspace = try wavelet_int.Workspace.init(allocator, @max(1, max_component_dimension));
     defer workspace.deinit();
 
-    const rct_components = try reconstructNativeTransformedComponents(allocator, header, catalog, options, &workspace);
+    const rct_components = if (selection.isEmpty())
+        null
+    else
+        try reconstructNativeTransformedComponents(allocator, kept_header, kept_catalog.*, options, &workspace);
     defer if (rct_components) |planes| for (planes) |plane| plane.plane.deinit(allocator);
 
     for (0..header.component_count) |component| {
-        const component_width = catalog.component_widths[component];
-        const component_height = catalog.component_heights[component];
         const plane_layout = output.planes[component].layout;
         if (plane_layout.precision != componentBitDepthForHeader(header, component) or
             plane_layout.signed != header.component_signed[component])
         {
             return CodestreamError.InvalidCodestream;
         }
-        const from_rct = rct_components != null and component < 3;
+        const kept_component = selection.keptIndex(component) orelse {
+            // No sample of this component is left at this resolution.
+            if (!plane_layout.isEmpty()) return CodestreamError.InvalidCodestream;
+            continue;
+        };
+        const from_rct = rct_components != null and kept_component < 3;
+        // The requested region holds no sample of this component.
+        if (plane_layout.isEmpty() and !from_rct) continue;
+        const component_width = kept_catalog.component_widths[kept_component];
+        const component_height = kept_catalog.component_heights[kept_component];
         const reconstructed = if (from_rct)
-            rct_components.?[component]
+            rct_components.?[kept_component]
         else
-            try reconstructNativeComponent(allocator, header, catalog, component, options, &workspace);
+            try reconstructNativeComponent(allocator, kept_header, kept_catalog.*, kept_component, options, &workspace);
         defer if (!from_rct) reconstructed.plane.deinit(allocator);
         const inverse = reconstructed.inverse;
         // The reconstruction occupies the top-left `inverse.shape` of the
@@ -6769,14 +6810,15 @@ fn decodeStrictSingleTileNative(
         {
             return CodestreamError.InvalidCodestream;
         }
+        if (plane_layout.isEmpty()) continue;
         // The complete tile is still reconstructed; a selected reference region
         // only narrows the retained output window on the reduced component grid.
         const reduced_source_x0 = reducedGridCoordinate(
-            catalog.component_x0[component],
+            kept_catalog.component_x0[kept_component],
             options.resolution_reduction,
         );
         const reduced_source_y0 = reducedGridCoordinate(
-            catalog.component_y0[component],
+            kept_catalog.component_y0[kept_component],
             options.resolution_reduction,
         );
         if (plane_layout.x0 < reduced_source_x0 or plane_layout.y0 < reduced_source_y0) {
@@ -7016,7 +7058,7 @@ fn decodeLosslessPlanarUpsampledToSinkMeasured(
 /// consumers such as a strip-oriented image writer that cannot place a tile.
 /// Output stays on the native component grids, so a subsampled component's
 /// window is its own ceil-div intersection of the band and can be shorter than
-/// the band itself, exactly as it is for the tile sink.
+/// the band itself, or empty, exactly as it is for the tile sink.
 ///
 /// Each band is decoded through the unchanged whole-image planar path with the
 /// band as its `reference_region`, so a band is exactly the corresponding crop
@@ -7075,19 +7117,24 @@ fn decodeLosslessPlanarBandsToSinkMeasured(
         const yrsiz = header.component_yrsiz[component];
         const component_x0 = ceilDivU32(requested.x0, xrsiz);
         const component_y0 = ceilDivU32(requested.y0, yrsiz);
+        const component_width = try reducedGridSpan(
+            component_x0,
+            @as(usize, ceilDivU32(requested.x1, xrsiz) - component_x0),
+            reduction,
+        );
+        const component_height = try reducedGridSpan(
+            component_y0,
+            @as(usize, ceilDivU32(requested.y1, yrsiz) - component_y0),
+            reduction,
+        );
+        // A component with no sample in the requested rectangle at this
+        // resolution has both extents zero, here and in every band.
+        const component_empty = component_width == 0 or component_height == 0;
         layouts[component] = .{
             .x0 = reducedGridCoordinate(component_x0, reduction),
             .y0 = reducedGridCoordinate(component_y0, reduction),
-            .width = try reducedGridLength(
-                component_x0,
-                @as(usize, ceilDivU32(requested.x1, xrsiz) - component_x0),
-                reduction,
-            ),
-            .height = try reducedGridLength(
-                component_y0,
-                @as(usize, ceilDivU32(requested.y1, yrsiz) - component_y0),
-                reduction,
-            ),
+            .width = if (component_empty) 0 else component_width,
+            .height = if (component_empty) 0 else component_height,
             .bit_depth = componentBitDepthForHeader(header, component),
         };
     }
@@ -7116,58 +7163,8 @@ fn decodeLosslessPlanarBandsToSinkMeasured(
         const reduced_band = reducedReferenceRect(band, reduction);
         // A band is as high as its tile row, and a row lower than a
         // component's sub-sampling step can lie between two of that
-        // component's sample rows. The band then has a window with no samples
-        // for it, which the planes of a whole decode cannot hold.
-        var band_has_empty_component = false;
-        for (0..header.component_count) |component| {
-            const xrsiz = header.component_xrsiz[component];
-            const yrsiz = header.component_yrsiz[component];
-            const component_x0 = ceilDivU32(band.x0, xrsiz);
-            const component_y0 = ceilDivU32(band.y0, yrsiz);
-            if (try reducedGridSpan(component_x0, ceilDivU32(band.x1, xrsiz) - component_x0, reduction) == 0 or
-                try reducedGridSpan(component_y0, ceilDivU32(band.y1, yrsiz) - component_y0, reduction) == 0)
-            {
-                band_has_empty_component = true;
-            }
-        }
-        if (band_has_empty_component and (header.tile_width != 0 or header.tile_height != 0)) {
-            if (band_options.threads == 0) return CodestreamError.InvalidCodestream;
-            try checkStrictPlanarProfile(header, band_options, .output_components);
-            var collected = BandWindowSink{ .allocator = allocator };
-            defer collected.deinit();
-            try decodeStrictMultiTilePlanarToSink(
-                allocator,
-                bytes,
-                header,
-                band_options,
-                .output_components,
-                timings,
-                &collected,
-                .allowed,
-            );
-            if (collected.planes.len != header.component_count) return CodestreamError.InvalidCodestream;
-            for (collected.layouts, collected.planes, components) |layout, plane, *component| {
-                component.* = .{
-                    .x0 = layout.x0,
-                    .y0 = layout.y0,
-                    .width = layout.width,
-                    .height = layout.height,
-                    .stride = layout.width,
-                    .bit_depth = layout.bit_depth,
-                    .samples = plane,
-                };
-            }
-            try sink.writeBand(.{
-                .band_index = band_index,
-                .x0 = reduced_band.x0,
-                .y0 = reduced_band.y0,
-                .width = @as(usize, reduced_band.x1 - reduced_band.x0),
-                .height = @as(usize, reduced_band.y1 - reduced_band.y0),
-                .components = components,
-            });
-            continue;
-        }
-
+        // component's sample rows. The band then has no samples of it, and
+        // its plane and window are empty.
         var planes = try decodeLosslessPlanarWithOptionsMeasured(
             allocator,
             bytes,
@@ -7208,52 +7205,6 @@ fn decodeLosslessPlanarBandsToSinkMeasured(
         });
     }
 }
-
-/// The tiles of one band, for a band in which a component may have no
-/// samples: each component's window in a buffer of its own, which a window
-/// with no samples leaves empty.
-const BandWindowSink = struct {
-    allocator: std.mem.Allocator,
-    layouts: []TileSinkComponentLayout = &.{},
-    planes: [][]u16 = &.{},
-    allocated: usize = 0,
-
-    fn begin(self: *BandWindowSink, info: TileSinkInfo) !void {
-        if (self.layouts.len != 0 or info.components.len == 0) return CodestreamError.InvalidCodestream;
-        self.layouts = try self.allocator.dupe(TileSinkComponentLayout, info.components);
-        self.planes = try self.allocator.alloc([]u16, info.components.len);
-        while (self.allocated < self.planes.len) : (self.allocated += 1) {
-            const layout = self.layouts[self.allocated];
-            self.planes[self.allocated] = try self.allocator.alloc(u16, try std.math.mul(usize, layout.width, layout.height));
-        }
-    }
-
-    fn writeTile(self: *BandWindowSink, region: TileSinkRegion) !void {
-        if (region.components.len != self.planes.len) return CodestreamError.InvalidCodestream;
-        for (region.components, self.layouts, self.planes) |component, layout, plane| {
-            if (component.width == 0 or component.height == 0) continue;
-            if (component.x0 < layout.x0 or component.y0 < layout.y0) return CodestreamError.InvalidCodestream;
-            const destination_x = @as(usize, component.x0 - layout.x0);
-            const destination_y = @as(usize, component.y0 - layout.y0);
-            if (destination_x + component.width > layout.width or destination_y + component.height > layout.height) {
-                return CodestreamError.InvalidCodestream;
-            }
-            for (0..component.height) |row| {
-                @memcpy(
-                    plane[(destination_y + row) * layout.width + destination_x ..][0..component.width],
-                    component.row(row),
-                );
-            }
-        }
-    }
-
-    fn deinit(self: *BandWindowSink) void {
-        for (self.planes[0..self.allocated]) |plane| self.allocator.free(plane);
-        if (self.planes.len != 0) self.allocator.free(self.planes);
-        if (self.layouts.len != 0) self.allocator.free(self.layouts);
-        self.* = undefined;
-    }
-};
 
 /// Splits the requested reference rectangle into bands that never divide a SIZ
 /// tile row, so a band decodes whole tiles and can widen its source window the
@@ -7986,34 +7937,63 @@ fn decodeStrictSingleTilePlanarMeasured(
         options.threads,
     );
     defer catalog.deinit();
-    if (requested_region) |requested| {
-        try restrictStrictPacketBlockCatalogToRegion(
-            &catalog,
-            header,
-            header.levels,
-            componentCodingSliceForHeader(header),
-            options.resolution_reduction,
-            requested,
-            header.component_xrsiz[0..header.component_count],
-            header.component_yrsiz[0..header.component_count],
-        );
-    }
-    try compactStrictPacketBlockCatalogForReductionWithComponentCoding(
-        &catalog,
-        header.levels,
-        componentCodingSliceForHeader(header),
-        options.resolution_reduction,
-        timings,
-    );
-    if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
-    var decoded = try decodeStrictPlanarFromBlockCatalogMeasured(
+    // A component with no samples at this resolution is set aside, as in a
+    // tile of many: the image is decoded without it and it comes out empty.
+    if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
+    var selection = try StrictTileComponentSelection.init(
         allocator,
         header,
-        catalog,
-        options,
-        output_mode,
-        timings,
+        &catalog,
+        options.resolution_reduction,
     );
+    defer selection.deinit();
+    const kept_header = selection.header;
+    const kept_catalog = selection.keptCatalog();
+    if (!selection.isEmpty()) {
+        if (requested_region) |requested| {
+            try restrictStrictPacketBlockCatalogToRegion(
+                kept_catalog,
+                kept_header,
+                kept_header.levels,
+                componentCodingSliceForHeader(kept_header),
+                options.resolution_reduction,
+                requested,
+                kept_header.component_xrsiz[0..kept_header.component_count],
+                kept_header.component_yrsiz[0..kept_header.component_count],
+            );
+        }
+        try compactStrictPacketBlockCatalogForReductionWithComponentCoding(
+            kept_catalog,
+            kept_header.levels,
+            componentCodingSliceForHeader(kept_header),
+            options.resolution_reduction,
+            timings,
+        );
+    }
+    if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
+    var kept_planes: ?color.SamplePlanes = if (selection.isEmpty())
+        null
+    else
+        try decodeStrictPlanarFromBlockCatalogMeasured(
+            allocator,
+            kept_header,
+            kept_catalog.*,
+            options,
+            output_mode,
+            timings,
+        );
+    var decoded = if (selection.kept_count == header.component_count)
+        kept_planes.?
+    else decoded: {
+        defer if (kept_planes) |*planes| planes.deinit();
+        break :decoded try strictSamplePlanesWithEmptyComponents(
+            allocator,
+            header,
+            selection,
+            kept_planes,
+            options.resolution_reduction,
+        );
+    };
     if (requested_region) |requested| {
         defer decoded.deinit();
         recordStrictSingleTileDecodeWindow(timings);
@@ -8027,6 +8007,48 @@ fn decodeStrictSingleTilePlanarMeasured(
         );
     }
     return decoded;
+}
+
+/// The planes of every component of a single-tile image, from the planes of
+/// the components that have samples at this resolution (`kept`, as
+/// `selection` numbers them). A component the selection set aside is empty.
+fn strictSamplePlanesWithEmptyComponents(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    selection: StrictTileComponentSelection,
+    kept: ?color.SamplePlanes,
+    reduction: u8,
+) !color.SamplePlanes {
+    const count: usize = header.component_count;
+    if (count == 0 or count > color.max_components) return CodestreamError.InvalidCodestream;
+    var depths: [color.max_components]u8 = @splat(0);
+    var widths: [color.max_components]usize = @splat(0);
+    var heights: [color.max_components]usize = @splat(0);
+    for (0..count) |component| {
+        depths[component] = componentBitDepthForHeader(header, component);
+        const kept_index = selection.keptIndex(component) orelse continue;
+        const planes = kept orelse return CodestreamError.InvalidCodestream;
+        const dimensions = planes.componentDimensions(kept_index) orelse
+            return CodestreamError.InvalidCodestream;
+        widths[component] = dimensions[0];
+        heights[component] = dimensions[1];
+    }
+    var output = try color.SamplePlanes.initWithComponentLayouts(
+        allocator,
+        try reducedGridLength(header.reference_x0, header.width, reduction),
+        try reducedGridLength(header.reference_y0, header.height, reduction),
+        depths[0..count],
+        widths[0..count],
+        heights[0..count],
+    );
+    errdefer output.deinit();
+    for (0..count) |component| {
+        const kept_index = selection.keptIndex(component) orelse continue;
+        const source = kept.?.planes[kept_index];
+        if (source.len != output.planes[component].len) return CodestreamError.InvalidCodestream;
+        @memcpy(output.planes[component], source);
+    }
+    return output;
 }
 
 fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
@@ -10719,13 +10741,13 @@ fn reduceNativeCodestreamLayout(layout: *NativeCodestreamLayout, reduction: u8) 
         const reduced_y0 = reducedGridCoordinate(component.y0, reduction);
         const reduced_x1 = reducedGridCoordinate(x1, reduction);
         const reduced_y1 = reducedGridCoordinate(y1, reduction);
-        if (reduced_x1 <= reduced_x0 or reduced_y1 <= reduced_y0) {
-            return CodestreamError.InvalidCodestream;
-        }
         component.x0 = reduced_x0;
         component.y0 = reduced_y0;
-        component.width = reduced_x1 - reduced_x0;
-        component.height = reduced_y1 - reduced_y0;
+        // A component can have no sample left at this resolution while the
+        // reference grid still has some: an empty one (`isEmpty`).
+        const empty = reduced_x1 <= reduced_x0 or reduced_y1 <= reduced_y0;
+        component.width = if (empty) 0 else reduced_x1 - reduced_x0;
+        component.height = if (empty) 0 else reduced_y1 - reduced_y0;
     }
 }
 
@@ -10748,11 +10770,13 @@ fn cropNativeCodestreamLayoutToReferenceRect(
         const y0 = ceilDivU32(rect.y0, component.y_step);
         const x1 = ceilDivU32(rect.x1, component.x_step);
         const y1 = ceilDivU32(rect.y1, component.y_step);
-        if (x1 <= x0 or y1 <= y0) return CodestreamError.InvalidCodestream;
         component.x0 = x0;
         component.y0 = y0;
-        component.width = x1 - x0;
-        component.height = y1 - y0;
+        // A rectangle narrower than the component's sampling step can lie
+        // between two of its samples: an empty component (`isEmpty`).
+        const empty = x1 <= x0 or y1 <= y0;
+        component.width = if (empty) 0 else x1 - x0;
+        component.height = if (empty) 0 else y1 - y0;
     }
 }
 
@@ -15989,7 +16013,9 @@ fn cropStrictRgbImageToReferenceRect(
 
 /// Component-local variant of `cropStrictRgbImageToReferenceRect`. Each plane
 /// keeps its own ceil-div component intersection so nonzero image origins and
-/// subsampling phase survive the crop.
+/// subsampling phase survive the crop. A component with no sample in the
+/// rectangle at this resolution comes out empty, as does one that has none
+/// in `source`.
 fn cropStrictSamplePlanesToReferenceRect(
     allocator: std.mem.Allocator,
     source: color.SamplePlanes,
@@ -16002,6 +16028,8 @@ fn cropStrictSamplePlanesToReferenceRect(
     if (component_count == 0 or component_count != header.component_count) {
         return CodestreamError.InvalidCodestream;
     }
+    // A rectangle with nothing on the reduced reference grid is not a decode.
+    if (reducedReferenceRectIsEmpty(requested, reduction)) return CodestreamError.InvalidCodestream;
     const component_depths = try allocator.alloc(u8, component_count);
     defer allocator.free(component_depths);
     const component_widths = try allocator.alloc(usize, component_count);
@@ -16024,22 +16052,27 @@ fn cropStrictSamplePlanesToReferenceRect(
         const crop_component_y0 = ceilDivU32(requested.y0, yrsiz);
         const crop_component_x1 = ceilDivU32(requested.x1, xrsiz);
         const crop_component_y1 = ceilDivU32(requested.y1, yrsiz);
-        if (crop_component_x1 <= crop_component_x0 or crop_component_y1 <= crop_component_y0 or
+        if (crop_component_x1 < crop_component_x0 or crop_component_y1 < crop_component_y0 or
+            image_component_x1 < image_component_x0 or image_component_y1 < image_component_y0 or
             crop_component_x0 < image_component_x0 or crop_component_y0 < image_component_y0 or
             crop_component_x1 > image_component_x1 or crop_component_y1 > image_component_y1)
         {
             return CodestreamError.InvalidCodestream;
         }
-        const source_component_width = try reducedGridLength(
+        var source_component_width = try reducedGridSpan(
             image_component_x0,
             @as(usize, image_component_x1 - image_component_x0),
             reduction,
         );
-        const source_component_height = try reducedGridLength(
+        var source_component_height = try reducedGridSpan(
             image_component_y0,
             @as(usize, image_component_y1 - image_component_y0),
             reduction,
         );
+        if (source_component_width == 0 or source_component_height == 0) {
+            source_component_width = 0;
+            source_component_height = 0;
+        }
         const dimensions = source.componentDimensions(component) orelse
             return CodestreamError.InvalidCodestream;
         if (dimensions[0] != source_component_width or dimensions[1] != source_component_height or
@@ -16047,17 +16080,27 @@ fn cropStrictSamplePlanesToReferenceRect(
         {
             return CodestreamError.InvalidCodestream;
         }
-        component_depths[component] = source.component_bit_depths[component];
-        component_widths[component] = try reducedGridLength(
+        component_depths[component] = source.componentBitDepth(component) orelse
+            return CodestreamError.InvalidCodestream;
+        component_widths[component] = try reducedGridSpan(
             crop_component_x0,
             @as(usize, crop_component_x1 - crop_component_x0),
             reduction,
         );
-        component_heights[component] = try reducedGridLength(
+        component_heights[component] = try reducedGridSpan(
             crop_component_y0,
             @as(usize, crop_component_y1 - crop_component_y0),
             reduction,
         );
+        // No sample of the component lies in the rectangle at this
+        // resolution: an empty plane, with both extents zero.
+        if (component_widths[component] == 0 or component_heights[component] == 0) {
+            component_widths[component] = 0;
+            component_heights[component] = 0;
+            component_source_x[component] = 0;
+            component_source_y[component] = 0;
+            continue;
+        }
         component_source_x[component] = @as(usize, reducedGridCoordinate(crop_component_x0, reduction) -
             reducedGridCoordinate(image_component_x0, reduction));
         component_source_y[component] = @as(usize, reducedGridCoordinate(crop_component_y0, reduction) -
@@ -16100,6 +16143,7 @@ fn cropStrictSamplePlanesToReferenceRect(
     for (0..component_count) |component| {
         const source_width = source.componentDimensions(component).?[0];
         const width = component_widths[component];
+        if (width == 0) continue;
         for (0..component_heights[component]) |row| {
             const source_start = (component_source_y[component] + row) * source_width +
                 component_source_x[component];
@@ -16329,7 +16373,6 @@ fn decodeStrictMultiTilePlanarMeasured(
         output_mode,
         timings,
         &assembling,
-        .refused,
     );
     return assembling.take();
 }
@@ -16416,11 +16459,6 @@ fn decodeStrictMultiTilePlanarToSink(
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
     sink: anytype,
-    /// Whether the requested window may leave a component with no samples,
-    /// reported to the sink with both extents zero. A request made from
-    /// outside is refused instead; the band decode, whose bands follow the
-    /// tile rows, is the one caller that passes `.allowed`.
-    empty_component_windows: enum { refused, allowed },
 ) !void {
     const sampled_rct = header.component_count == 3 and header.mct == .rct and
         headerHasUniformComponentSampling(header);
@@ -16472,11 +16510,6 @@ fn decodeStrictMultiTilePlanarToSink(
             @as(usize, component_y1 - component_y0),
             options.resolution_reduction,
         );
-        if ((component_widths[component] == 0 or component_heights[component] == 0) and
-            empty_component_windows == .refused)
-        {
-            return CodestreamError.InvalidCodestream;
-        }
     }
     const decoded_width = try reducedGridLength(
         window.reference_rect.x0,
@@ -17148,24 +17181,29 @@ fn decodeStrictMultiTileNativeToSink(
             const destination_y = @as(usize, reduced_overlap_y0 - plane_layout.y0);
             const copy_width = @as(usize, reduced_overlap_x1 - reduced_overlap_x0);
             const copy_height = @as(usize, reduced_overlap_y1 - reduced_overlap_y0);
-            if (source_x + copy_width > tile_width or source_y + copy_height > tile_height or
-                destination_x + copy_width > plane_layout.width or
-                destination_y + copy_height > plane_layout.height)
-            {
-                return CodestreamError.InvalidCodestream;
-            }
             // Subsampling and reduction can collapse a component window while
             // the tile itself still contributes; that stays a legal no-op.
+            // (The whole window's plane is then empty in that direction too,
+            // and is reported with both extents zero.)
             var window_layout = plane_layout;
             window_layout.x0 = reduced_overlap_x0;
             window_layout.y0 = reduced_overlap_y0;
             window_layout.width = copy_width;
             window_layout.height = copy_height;
             if (copy_width == 0 or copy_height == 0) {
+                if (source_x + copy_width > tile_width or source_y + copy_height > tile_height) {
+                    return CodestreamError.InvalidCodestream;
+                }
                 window_layout.width = 0;
                 window_layout.height = 0;
                 _ = try windows.reserve(component, window_layout);
                 continue;
+            }
+            if (source_x + copy_width > tile_width or source_y + copy_height > tile_height or
+                destination_x + copy_width > plane_layout.width or
+                destination_y + copy_height > plane_layout.height)
+            {
+                return CodestreamError.InvalidCodestream;
             }
             const samples = try windows.reserve(component, window_layout);
 

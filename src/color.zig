@@ -101,6 +101,10 @@ pub fn ComponentPlanesOf(comptime Sample: type) type {
             return out;
         }
 
+        /// A component may have no samples, given as both extents zero: the
+        /// decode of a region, a tile, or a reduced resolution that holds
+        /// none of its samples. Its plane is empty and `componentDimensions`
+        /// reports it as 0 by 0.
         pub fn initWithComponentLayouts(
             allocator: std.mem.Allocator,
             width: usize,
@@ -129,7 +133,7 @@ pub fn ComponentPlanesOf(comptime Sample: type) type {
                 const component_width = component_widths[allocated];
                 const component_height = component_heights[allocated];
                 if (component_depth == 0 or component_depth > 16 or
-                    component_width == 0 or component_height == 0)
+                    (component_width == 0) != (component_height == 0))
                 {
                     return ColorError.InvalidImage;
                 }
@@ -159,8 +163,11 @@ pub fn ComponentPlanesOf(comptime Sample: type) type {
             return if (component_depth != 0) component_depth else self.bit_depth;
         }
 
+        /// The component's width and height: its own when it has them, the
+        /// carrier's otherwise, and 0 by 0 for a component with no samples.
         pub fn componentDimensions(self: Self, component: usize) ?[2]usize {
             if (component >= self.planes.len) return null;
+            if (self.planes[component].len == 0) return .{ 0, 0 };
             const component_width = self.component_widths[component];
             const component_height = self.component_heights[component];
             return .{
@@ -171,6 +178,19 @@ pub fn ComponentPlanesOf(comptime Sample: type) type {
 
         pub fn componentCount(self: Self) usize {
             return self.planes.len;
+        }
+
+        /// Whether `component` has no samples (see `initWithComponentLayouts`).
+        pub fn componentIsEmpty(self: Self, component: usize) bool {
+            return component < self.planes.len and self.planes[component].len == 0;
+        }
+
+        /// Whether any component has no samples.
+        pub fn hasEmptyComponent(self: Self) bool {
+            for (self.planes) |plane_slice| {
+                if (plane_slice.len == 0) return true;
+            }
+            return false;
         }
 
         pub fn deinit(self: *Self) void {

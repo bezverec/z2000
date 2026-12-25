@@ -1314,13 +1314,17 @@ closed on 2026-12-24: Kakadu `Cmodes=RESTART` streams with truncated
 blocks, and a tile in which a subsampled component has no samples (a
 34x34 luma plane with 17x17 chroma planes and `Stiles={33,33}`), together
 with a tile-component that a reduction empties and a tile with no samples
-and no tile-part. What stays refused there, on purpose: a region, a
-single tile, or a reduction that leaves a component with no samples in
-the requested window (`InvalidCodestream`), because the returned planes
-cannot hold a component without any; only the band sink receives empty
-windows. Opening that needs a decision on what such a result looks like.
-The writer also still refuses a tile grid that leaves a tile-component
-empty (item 7).
+and no tile-part. A region, a single tile, or a reduction that leaves a
+component with no samples in the requested window was still refused then
+(`InvalidCodestream`), because the returned planes could not hold a
+component without any. Since 2026-12-25 such a component is returned
+empty, 0 by 0, by every decode that returns a plane per component, as
+Kakadu writes it (see the changelog). What stays refused: a request with
+nothing on the reduced reference grid, where every component would be
+empty; Grok refuses it as well and Kakadu writes files of 0 by 0, so
+returning it is a possible later step, not a gap. The writer also still
+refuses a tile grid that leaves a tile-component empty (item 7), and no
+encoder takes planes with an empty component.
 
 Seen on the way and closed on 2026-12-25: the decoder treated a
 reversible sample outside its component's range in two ways. A whole

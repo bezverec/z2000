@@ -9,6 +9,7 @@ const raw_planar_component_size_v2: usize = 32;
 const raw_planar_registration_flag: u16 = 1;
 
 pub const NativeSampleError = error{
+    EmptyComponent,
     InvalidCodestream,
     InvalidLayout,
     ResourceLimitExceeded,
@@ -36,8 +37,20 @@ pub const ComponentLayout = struct {
     registration_x: u16 = 0,
     /// Part 1 CRG vertical registration in 1/65536 of `y_step`.
     registration_y: u16 = 0,
+    /// Zero, with `height`, for a component that has no samples: see `isEmpty`.
     width: usize,
     height: usize,
+
+    /// Whether the component has no samples. The planes of a whole image
+    /// always have some. A decode of a region, a tile, or a reduced
+    /// resolution can hold none of a component's samples: a region one
+    /// reference-grid column wide lies between two columns of a component
+    /// sampled every second one. Such a component is reported with both
+    /// extents zero and no samples; `x0` and `y0` are where its first
+    /// sample at or after the window's origin would be.
+    pub fn isEmpty(self: ComponentLayout) bool {
+        return self.width == 0 and self.height == 0;
+    }
 
     pub fn sampleCount(self: ComponentLayout) !usize {
         return std.math.mul(usize, self.width, self.height) catch
@@ -175,6 +188,8 @@ pub const SamplePlanes = struct {
         if (component >= self.planes.len) return NativeSampleError.InvalidLayout;
         const plane = self.planes[component];
         try validateComponentLayout(plane.layout);
+        // A PGX file of no samples is not one a reader takes.
+        if (plane.layout.isEmpty()) return NativeSampleError.EmptyComponent;
         if (plane.layout.precision > 32) return NativeSampleError.UnsupportedPgxPrecision;
         if (plane.samples.len != try plane.layout.sampleCount()) {
             return NativeSampleError.InvalidLayout;
@@ -228,6 +243,8 @@ pub const SamplePlanes = struct {
     /// Encodes every native component without losing precision, signedness, or
     /// component-local geometry. ZRAW is a z2000 diagnostic interchange format;
     /// all multibyte integers and sample words use canonical big-endian order.
+    /// A component with no samples (`ComponentLayout.isEmpty`) is written as
+    /// its record with both extents zero and no sample words.
     pub fn encodeRawPlanar(self: SamplePlanes, allocator: std.mem.Allocator) ![]u8 {
         if (self.planes.len == 0 or self.planes.len > std.math.maxInt(u16) or
             self.reference_x1 <= self.reference_x0 or self.reference_y1 <= self.reference_y0)
@@ -549,10 +566,12 @@ fn readMainHeaderComponentRegistration(
     return;
 }
 
+/// A component has samples in both directions or in neither
+/// (`ComponentLayout.isEmpty`).
 fn validateComponentLayout(component: ComponentLayout) !void {
     if (component.precision == 0 or component.precision > max_precision or
         component.x_step == 0 or component.y_step == 0 or
-        component.width == 0 or component.height == 0)
+        (component.width == 0) != (component.height == 0))
     {
         return NativeSampleError.InvalidLayout;
     }

@@ -5,6 +5,91 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Component With No Sample In The Request Is Returned Empty (0.3.0 line)
+
+- A region, a tile, or a reduction of a valid sub-sampled image can hold
+  samples of some components and none of another: a region one reference
+  column wide lies between two columns of a component sampled every second
+  one, an edge tile can, and so can the whole image a few resolutions
+  down. The decodes that return a plane per component (planar, native,
+  both tile sinks, and the band decode of a single-tile image) refused
+  such a request with `InvalidCodestream`, although the stream is valid
+  and the up-sampled decode answered it; only the band decode of a tiled
+  image reported the component as an empty window.
+- Every one of them now returns all the components, the one without
+  samples as 0 by 0 with no data and the others as before. Both extents
+  are zero together, never one. `NativeComponentLayout.isEmpty()`,
+  `SamplePlanes.componentIsEmpty(component)`, and
+  `SamplePlanes.hasEmptyComponent()` say so; `componentDimensions` returns
+  `{ 0, 0 }`, and the sink layouts and windows carry zero extents. An
+  empty native layout keeps `x0` and `y0`, where the component's first
+  sample at or after the window's origin would be. This is how Kakadu
+  8.4.1 writes it (a PGX file of 0 by 0); Grok 22.1.1 leaves such a
+  component out of its output and OpenJPEG 2.5.4 fails.
+- What is still refused: a request with nothing on the reduced reference
+  grid (a tile or a region that the reduction empties, more reductions
+  than the image has samples for). There every component is empty, and
+  Grok refuses it too ("has no samples at reduction"), while Kakadu
+  writes files of 0 by 0. A request that has reference-grid positions but
+  no sample of any component, possible only when every component is
+  sub-sampled, returns every component empty.
+- Who has to know: `SamplePlanes` and `NativeSamplePlanes` could not hold
+  a component without samples before, so code that takes them from a
+  windowed decode of a sub-sampled image may now meet one. ZRAW carries it
+  (a component record of zero extents and no sample words, read back the
+  same); a PGX file of no samples is not written, `encodePgx` returns the
+  new `NativeSampleError.EmptyComponent` and `j2k-to-pgx` fails with it
+  before creating the file; the encoders, `interleaveRgb`, `syccToSrgb`,
+  and the TIFF writers refuse such planes as they refuse any plane of the
+  wrong size. Whole-image decodes at full resolution are not affected: an
+  image-level component without samples is still an invalid SIZ.
+- Inside, the single-tile planar and native decodes set such a component
+  aside with the tile-component selection the tiled decode uses since
+  2026-12-24 and decode the rest; the crops and the native layout
+  reduction make a 0 by 0 component instead of failing; the band decode
+  lost its special case and its own sink.
+- Checked against the previous commit through nine entry points. 38 new
+  Kakadu streams (4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:1:0, a sub-sampled first
+  component, mixed and sub-sampled alpha and gray, uniform 2x2 with RCT,
+  image and tile origins, tiles down to 1x1, HT, 16 bits, layers,
+  precincts, 9/7), 8,993 small windows, tiles, and reductions: 19,826
+  decodes identical, every error other than the lifted refusal identical,
+  10,506 newly decoded results each equal to the crop of the whole decode
+  at the same reduction (2,124 of them with every component empty),
+  22,388 requests with nothing on the reduced reference grid still
+  refused, no other difference. The same on the 55 sub-sampled streams
+  already in the test sets, 10,099 requests: 25,731 identical, 14,320
+  newly decoded and equal to the crop, none wrong. On the 511 streams of
+  the regression sets, 7,665 requests with random windows: 20 differ, all
+  of them such a refusal that now decodes, and 44,739 decoded results are
+  identical.
+- Against the references on the 38 streams: whole decodes at every
+  reduction equal Kakadu in 332 components (35 more within 2, all 9/7)
+  and are 0 by 0 in both in 3; Grok window decodes equal in 1,217
+  components (7 within 2), 312 components are empty here and absent
+  there, and both refuse 135 requests. In 4 reductions Kakadu writes
+  every component 0 by 0 where z2000 refuses, and in 46 windows z2000
+  returns every component empty where Grok refuses.
+- The command line, 1,860 runs of `j2k-to-zraw` and `j2k-to-pgx` with
+  small regions, tiles, and reductions on those 93 streams against the
+  previous build: 1,000 identical files and 408 identical errors; 226
+  ZRAW and 83 PGX files are written where the request was refused; 143
+  PGX requests for the empty component now fail with `EmptyComponent`
+  instead of `InvalidCodestream`, without a file. A 3539x5120 lossless
+  RGB image through `j2k-to-zraw` takes the same time whole and as a
+  region (medians of 9 and 25 alternating rounds within the noise).
+- Fuzz in ReleaseSafe: 4,560 mutated sub-sampled streams with small
+  windows, tiles, and reductions through all entry points, 9,612 decodes
+  with samples, 31,428 errors, no crash or hang.
+- Tests: `a window, tile, or reduction with no sample of a component
+  returns that component empty` (eleven encoded layouts and three Kakadu
+  fixtures, every small window and tile at every reduction through
+  planar, native, both tile sinks, and bands against the crop of the
+  whole decode, with the refusals) and `planes with an empty component
+  are written or refused, never misread`; the block of `a tile in which a
+  sub-sampled component has no samples decodes` that pinned the refusal
+  now pins the decode.
+
 ### Reversible Samples Outside The Range Are Clamped Everywhere (0.3.0 line)
 
 - A reversible stream whose complete decode leaves a component's range (an

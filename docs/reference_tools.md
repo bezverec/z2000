@@ -218,6 +218,19 @@ Recorded rather than worked around, so the behaviour stays pinned.
   that sRGB mandates uniform sampling. Those fixtures are committed as raw
   codestreams so all three references can read them. Grok 20.4.12 refuses
   them as well, including a Kakadu-written JP2 whose `colr` says sRGB.
+- **A component with no samples at a reduction.** On a sub-sampled image
+  whose chroma disappears before luma does (4:2:0, 6x6 at origin (2,2),
+  `-reduce 2`), `kdu_expand` 8.4.1 writes a PGX file with a `0 0` header
+  and no samples for that component and the others as usual; when the
+  reduction leaves nothing at all it writes every file so. Grok 22.1.1
+  writes only the components that have samples (its PGX writer fails when
+  the first component is the empty one) and refuses a window with "has no
+  samples at reduction N". OpenJPEG 2.5.4 fails ("Failed to decode
+  component 1"). z2000 follows Kakadu for a component and Grok for the
+  empty request. `grk_decompress -d x0,y0,x1,y1` is relative to the image
+  origin, not to the reference grid; `kdu_expand -region` is fractional
+  and widens the window, so compare windows against Grok and whole
+  reduced decodes against Kakadu.
 - **`kdu_expand` fails when reduction empties an edge tile.** On a stream
   whose tile grid leaves a one-sample edge column, `kdu_expand -reduce 2`
   (and `-reduce 3`) exits 127 without an error message and writes empty

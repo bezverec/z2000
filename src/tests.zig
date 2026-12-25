@@ -31170,24 +31170,36 @@ test "a tile in which a sub-sampled component has no samples decodes" {
         }
     }
 
-    // A request for a window in which a component has no samples is still
-    // refused: the planes of a decode cannot hold a component without any.
-    // That is the bottom-right tile (3), the tile to the right (1) one
-    // resolution down, and a region of reference row 33 alone.
-    const refused = [_]codestream.DecodeOptions{
-        .{ .threads = 1, .tile_index = 3 },
-        .{ .threads = 1, .tile_index = 1, .resolution_reduction = 1 },
-        .{ .threads = 1, .reference_region = .{ .x0 = 0, .y0 = 33, .width = 35, .height = 1 } },
+    // A request for a window in which a component has no samples returns
+    // that component empty, 0 by 0 (it was refused until 2026-12-25). That
+    // is the bottom-right tile (3), the tile to the right (1) one resolution
+    // down, and a region of reference row 33 alone. Luma is its part of the
+    // whole image.
+    const Emptied = struct { options: codestream.DecodeOptions, luma: [2]usize };
+    const emptied = [_]Emptied{
+        .{ .options = .{ .threads = 1, .tile_index = 3 }, .luma = .{ 2, 1 } },
+        .{ .options = .{ .threads = 1, .tile_index = 1, .resolution_reduction = 1 }, .luma = .{ 1, 17 } },
+        .{ .options = .{ .threads = 1, .reference_region = .{ .x0 = 0, .y0 = 33, .width = 35, .height = 1 } }, .luma = .{ 35, 1 } },
     };
-    for (refused) |options| {
-        try std.testing.expectError(
-            codestream.CodestreamError.InvalidCodestream,
-            codestream.decodeLosslessPlanarWithOptions(allocator, reversible, options),
-        );
-        try std.testing.expectError(
-            codestream.CodestreamError.InvalidCodestream,
-            codestream.decodeLosslessNativeWithOptions(allocator, reversible, options, .{}),
-        );
+    for (emptied) |case| {
+        var planes = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, case.options);
+        defer planes.deinit();
+        try std.testing.expectEqual(@as(?[2]usize, case.luma), planes.componentDimensions(0));
+        try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), planes.componentDimensions(1));
+        try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), planes.componentDimensions(2));
+        try std.testing.expectEqual(@as(usize, 0), planes.planes[1].len + planes.planes[2].len);
+        var native = try codestream.decodeLosslessNativeWithOptions(allocator, reversible, case.options, .{});
+        defer native.deinit();
+        try std.testing.expect(native.planes[1].layout.isEmpty() and native.planes[2].layout.isEmpty());
+        try std.testing.expectEqual(planes.planes[0].len, native.planes[0].samples.len);
+        for (planes.planes[0], native.planes[0].samples) |sample, native_sample| {
+            try std.testing.expectEqual(@as(i64, sample), native_sample);
+        }
+    }
+    {
+        var row = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, emptied[2].options);
+        defer row.deinit();
+        try std.testing.expectEqualSlices(u16, whole.planes[0][33 * 35 ..][0..35], row.planes[0]);
     }
     // The tile to the right has its chroma column at full resolution.
     var right = try codestream.decodeLosslessPlanarWithOptions(allocator, reversible, .{ .threads = 1, .tile_index = 1 });
@@ -31226,6 +31238,437 @@ test "a tile without the components of the component transform decodes the rest"
             try std.testing.expectEqual(@as(u16, 0), difference.peak);
         }
     }
+}
+
+fn ceilDivForEmptyTest(value: u32, divisor: u32) u32 {
+    return (value + divisor - 1) / divisor;
+}
+
+fn reducedForEmptyTest(value: u32, reduction: u8) u32 {
+    var reduced = value;
+    for (0..reduction) |_| reduced = (reduced + 1) / 2;
+    return reduced;
+}
+
+const EmptyWindowTally = struct {
+    decoded: usize = 0,
+    with_empty_component: usize = 0,
+    every_component_empty: usize = 0,
+    refused: usize = 0,
+};
+
+/// Decodes windows, tiles, and reductions of `encoded` through every entry
+/// point that returns a plane per component, and checks each against the
+/// crop of the whole decode at the same reduction. A component with no
+/// sample in the request must come out empty (0 by 0), and a request with
+/// nothing on the reduced reference grid must be refused.
+fn expectEmptyComponentWindowsForTest(
+    allocator: std.mem.Allocator,
+    encoded: []const u8,
+    /// x0, y0, x1, y1 of the image on the reference grid.
+    image_rect: [4]u32,
+    sampling: []const codestream.ComponentSampling,
+    max_reduction: u8,
+    /// Tile width and height and the tile partition origin, or null for one tile.
+    tiling: ?[4]u32,
+    /// Whether the planar entry points take the layout; the native ones always must.
+    planar: bool,
+) !EmptyWindowTally {
+    const Request = struct { options: codestream.DecodeOptions, rect: [4]u32 };
+    var requests: std.ArrayList(Request) = .empty;
+    defer requests.deinit(allocator);
+    const x0 = image_rect[0];
+    const y0 = image_rect[1];
+    const x1 = image_rect[2];
+    const y1 = image_rect[3];
+    const Shape = struct { dx: u32, dy: u32, width: u32, height: u32 };
+    var shapes: std.ArrayList(Shape) = .empty;
+    defer shapes.deinit(allocator);
+    for (0..3) |dy| {
+        for (0..3) |dx| try shapes.append(allocator, .{ .dx = @intCast(dx), .dy = @intCast(dy), .width = 1, .height = 1 });
+    }
+    for (0..3) |d| {
+        const offset: u32 = @intCast(d);
+        try shapes.append(allocator, .{ .dx = offset, .dy = 0, .width = 1, .height = y1 - y0 });
+        try shapes.append(allocator, .{ .dx = 0, .dy = offset, .width = x1 - x0, .height = 1 });
+        try shapes.append(allocator, .{ .dx = offset, .dy = offset, .width = 2, .height = 3 });
+    }
+    try shapes.append(allocator, .{ .dx = x1 - x0 - 1, .dy = y1 - y0 - 1, .width = 1, .height = 1 });
+    for (shapes.items) |shape| {
+        if (shape.dx >= x1 - x0 or shape.dy >= y1 - y0) continue;
+        const width = @min(shape.width, x1 - x0 - shape.dx);
+        const height = @min(shape.height, y1 - y0 - shape.dy);
+        try requests.append(allocator, .{
+            .options = .{ .reference_region = .{ .x0 = x0 + shape.dx, .y0 = y0 + shape.dy, .width = width, .height = height } },
+            .rect = .{ x0 + shape.dx, y0 + shape.dy, x0 + shape.dx + width, y0 + shape.dy + height },
+        });
+    }
+    if (tiling) |tiles| {
+        const columns = ceilDivForEmptyTest(x1 - tiles[2], tiles[0]);
+        const rows = ceilDivForEmptyTest(y1 - tiles[3], tiles[1]);
+        for (0..rows) |row| {
+            for (0..columns) |column| {
+                const tile_x0 = tiles[2] + @as(u32, @intCast(column)) * tiles[0];
+                const tile_y0 = tiles[3] + @as(u32, @intCast(row)) * tiles[1];
+                try requests.append(allocator, .{
+                    .options = .{ .tile_index = @intCast(row * columns + column) },
+                    .rect = .{ @max(tile_x0, x0), @max(tile_y0, y0), @min(tile_x0 + tiles[0], x1), @min(tile_y0 + tiles[1], y1) },
+                });
+            }
+        }
+    } else {
+        try requests.append(allocator, .{ .options = .{ .tile_index = 0 }, .rect = image_rect });
+    }
+
+    var tally = EmptyWindowTally{};
+    var reduction: u8 = 0;
+    while (reduction <= max_reduction) : (reduction += 1) {
+        const image_is_empty = reducedForEmptyTest(x1, reduction) <= reducedForEmptyTest(x0, reduction) or
+            reducedForEmptyTest(y1, reduction) <= reducedForEmptyTest(y0, reduction);
+        if (image_is_empty) {
+            try std.testing.expectError(
+                codestream.CodestreamError.InvalidCodestream,
+                codestream.decodeLosslessNativeWithOptions(allocator, encoded, .{ .threads = 1, .resolution_reduction = reduction }, .{}),
+            );
+            tally.refused += 1;
+            continue;
+        }
+        var whole = try codestream.decodeLosslessNativeWithOptions(
+            allocator,
+            encoded,
+            .{ .threads = 1, .resolution_reduction = reduction },
+            .{},
+        );
+        defer whole.deinit();
+        try std.testing.expectEqual(sampling.len, whole.planes.len);
+
+        for (requests.items, 0..) |request, request_index| {
+            var options = request.options;
+            options.resolution_reduction = reduction;
+            options.threads = if (request_index % 3 == 0) 4 else 1;
+            const rect = request.rect;
+            const nothing = reducedForEmptyTest(rect[2], reduction) <= reducedForEmptyTest(rect[0], reduction) or
+                reducedForEmptyTest(rect[3], reduction) <= reducedForEmptyTest(rect[1], reduction);
+            if (nothing) {
+                try std.testing.expectError(
+                    codestream.CodestreamError.InvalidCodestream,
+                    codestream.decodeLosslessNativeWithOptions(allocator, encoded, options, .{}),
+                );
+                if (planar) try std.testing.expectError(
+                    codestream.CodestreamError.InvalidCodestream,
+                    codestream.decodeLosslessPlanarWithOptions(allocator, encoded, options),
+                );
+                tally.refused += 1;
+                continue;
+            }
+
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, encoded, options, .{});
+            defer native.deinit();
+            try native.validateSamples();
+            try std.testing.expectEqual(sampling.len, native.planes.len);
+            try std.testing.expectEqual(reducedForEmptyTest(rect[0], reduction), native.reference_x0);
+            try std.testing.expectEqual(reducedForEmptyTest(rect[1], reduction), native.reference_y0);
+            try std.testing.expectEqual(reducedForEmptyTest(rect[2], reduction), native.reference_x1);
+            try std.testing.expectEqual(reducedForEmptyTest(rect[3], reduction), native.reference_y1);
+            var empty_components: usize = 0;
+            for (sampling, native.planes, whole.planes) |factor, plane, whole_plane| {
+                const left = reducedForEmptyTest(ceilDivForEmptyTest(rect[0], factor.xrsiz), reduction);
+                const top = reducedForEmptyTest(ceilDivForEmptyTest(rect[1], factor.yrsiz), reduction);
+                const right = reducedForEmptyTest(ceilDivForEmptyTest(rect[2], factor.xrsiz), reduction);
+                const bottom = reducedForEmptyTest(ceilDivForEmptyTest(rect[3], factor.yrsiz), reduction);
+                try std.testing.expectEqual(left, plane.layout.x0);
+                try std.testing.expectEqual(top, plane.layout.y0);
+                if (right <= left or bottom <= top) {
+                    // No sample of the component in the request: 0 by 0, not
+                    // a column of no rows.
+                    empty_components += 1;
+                    try std.testing.expect(plane.layout.isEmpty());
+                    try std.testing.expectEqual(@as(usize, 0), plane.layout.width);
+                    try std.testing.expectEqual(@as(usize, 0), plane.layout.height);
+                    try std.testing.expectEqual(@as(usize, 0), plane.samples.len);
+                    continue;
+                }
+                const width: usize = right - left;
+                const height: usize = bottom - top;
+                try std.testing.expect(!plane.layout.isEmpty());
+                try std.testing.expectEqual(width, plane.layout.width);
+                try std.testing.expectEqual(height, plane.layout.height);
+                const source_x: usize = left - whole_plane.layout.x0;
+                const source_y: usize = top - whole_plane.layout.y0;
+                for (0..height) |row| {
+                    try std.testing.expectEqualSlices(
+                        i64,
+                        whole_plane.samples[(source_y + row) * whole_plane.layout.width + source_x ..][0..width],
+                        plane.samples[row * width ..][0..width],
+                    );
+                }
+            }
+            tally.decoded += 1;
+            if (empty_components != 0) tally.with_empty_component += 1;
+            if (empty_components == sampling.len) tally.every_component_empty += 1;
+
+            // The tile sink reports the same planes, an empty component as a
+            // layout and windows of both extents zero.
+            var native_sink = ReassemblingNativeTileSink{ .allocator = allocator };
+            defer native_sink.deinit();
+            try codestream.decodeLosslessNativeToSink(allocator, encoded, options, .{}, &native_sink);
+            try native_sink.expectMatches(native);
+
+            if (!planar) continue;
+            var planes = try codestream.decodeLosslessPlanarWithOptions(allocator, encoded, options);
+            defer planes.deinit();
+            try std.testing.expectEqual(sampling.len, planes.planes.len);
+            try std.testing.expectEqual(empty_components != 0, planes.hasEmptyComponent());
+            for (planes.planes, native.planes, 0..) |plane, native_plane, component| {
+                try std.testing.expectEqual(
+                    @as(?[2]usize, .{ native_plane.layout.width, native_plane.layout.height }),
+                    planes.componentDimensions(component),
+                );
+                try std.testing.expectEqual(native_plane.layout.isEmpty(), planes.componentIsEmpty(component));
+                try std.testing.expectEqual(native_plane.samples.len, plane.len);
+                for (plane, native_plane.samples) |sample, native_sample| {
+                    try std.testing.expectEqual(native_sample, @as(i64, sample));
+                }
+            }
+            var tile_sink = ReassemblingTileSink{ .allocator = allocator };
+            defer tile_sink.deinit();
+            try codestream.decodeLosslessPlanarToSink(allocator, encoded, options, &tile_sink);
+            try tile_sink.expectMatches(planes);
+            var band_sink = ReassemblingBandSink{ .allocator = allocator };
+            defer band_sink.deinit();
+            try codestream.decodeLosslessPlanarBandsToSink(allocator, encoded, options, &band_sink);
+            try band_sink.expectMatches(planes);
+        }
+    }
+    return tally;
+}
+
+test "a window, tile, or reduction with no sample of a component returns that component empty" {
+    const allocator = std.testing.allocator;
+    // A request can hold samples of some components and none of another: a
+    // region one reference column wide lies between two columns of a
+    // component sampled every second one, and so can a tile, a band, or the
+    // whole image a few resolutions down. Every entry point that returns a
+    // plane per component reports such a component as 0 by 0 with no
+    // samples, as Kakadu 8.4.1 writes it, and the others as the crop of the
+    // whole decode. They used to refuse the request with InvalidCodestream
+    // on a single-tile image, on a tiled one, and through the tile sinks,
+    // while the band decode of a tiled image already reported it.
+    const s420 = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+    };
+    const first_sampled = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+    };
+    const mixed = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 1 },
+        .{ .xrsiz = 3, .yrsiz = 4 },
+    };
+    const sampled_gray = [_]codestream.ComponentSampling{.{ .xrsiz = 2, .yrsiz = 2 }};
+    const Case = struct {
+        sampling: []const codestream.ComponentSampling,
+        origin: [2]u32,
+        size: [2]u32,
+        levels: u8,
+        tiling: ?[4]u32 = null,
+        /// Whether some request must leave every component empty.
+        expect_every_empty: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .sampling = &s420, .origin = .{ 0, 0 }, .size = .{ 23, 19 }, .levels = 2 },
+        .{ .sampling = &s420, .origin = .{ 3, 5 }, .size = .{ 22, 17 }, .levels = 2 },
+        .{ .sampling = &s420, .origin = .{ 3, 5 }, .size = .{ 22, 17 }, .levels = 2, .tiling = .{ 7, 5, 3, 5 } },
+        .{ .sampling = &s420, .origin = .{ 0, 0 }, .size = .{ 23, 19 }, .levels = 1, .tiling = .{ 8, 8, 0, 0 } },
+        .{ .sampling = &first_sampled, .origin = .{ 1, 1 }, .size = .{ 21, 18 }, .levels = 2 },
+        .{ .sampling = &first_sampled, .origin = .{ 1, 1 }, .size = .{ 21, 18 }, .levels = 2, .tiling = .{ 8, 6, 0, 0 } },
+        .{ .sampling = &mixed, .origin = .{ 5, 2 }, .size = .{ 20, 19 }, .levels = 2, .tiling = .{ 9, 10, 1, 1 } },
+        .{ .sampling = &sampled_gray, .origin = .{ 1, 1 }, .size = .{ 20, 18 }, .levels = 2, .expect_every_empty = true },
+        .{ .sampling = &sampled_gray, .origin = .{ 1, 1 }, .size = .{ 20, 18 }, .levels = 2, .tiling = .{ 8, 8, 0, 0 }, .expect_every_empty = true },
+        // Chroma has three samples a side at (1..3), one at reduction 1 and
+        // none at reduction 2, where luma still has one: the whole image is
+        // then a request with empty components.
+        .{ .sampling = &s420, .origin = .{ 2, 2 }, .size = .{ 6, 6 }, .levels = 3 },
+        .{ .sampling = &first_sampled, .origin = .{ 2, 2 }, .size = .{ 6, 6 }, .levels = 3 },
+    };
+    var total = EmptyWindowTally{};
+    for (cases) |case| {
+        var planes = try sampledEncodeTestPlanesAtOrigin(
+            allocator,
+            case.size[0],
+            case.size[1],
+            case.origin[0],
+            case.origin[1],
+            case.sampling,
+        );
+        defer planes.deinit();
+        var options = codestream.LosslessOptions{
+            .levels = case.levels,
+            .mct = .none,
+            .image_origin_x = case.origin[0],
+            .image_origin_y = case.origin[1],
+            .block_width = 8,
+            .block_height = 8,
+            .tile_part_divisions = null,
+        };
+        if (case.tiling) |tiles| {
+            options.tile_width = tiles[0];
+            options.tile_height = tiles[1];
+            options.tile_origin_x = tiles[2];
+            options.tile_origin_y = tiles[3];
+        }
+        const encoded = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, planes, case.sampling, options);
+        defer allocator.free(encoded);
+        const tally = try expectEmptyComponentWindowsForTest(
+            allocator,
+            encoded,
+            .{ case.origin[0], case.origin[1], case.origin[0] + case.size[0], case.origin[1] + case.size[1] },
+            case.sampling,
+            case.levels,
+            case.tiling,
+            true,
+        );
+        try std.testing.expect(tally.with_empty_component > 0);
+        try std.testing.expect(tally.refused > 0);
+        try std.testing.expectEqual(case.expect_every_empty, tally.every_component_empty > 0);
+        total.decoded += tally.decoded;
+        total.with_empty_component += tally.with_empty_component;
+        total.every_component_empty += tally.every_component_empty;
+        total.refused += tally.refused;
+    }
+    try std.testing.expect(total.decoded > 4 * total.with_empty_component / 3);
+
+    // Kakadu streams: 5/3 and 9/7 in 33x33 tiles, and an RCT whose three
+    // components are sub-sampled next to a fourth at full resolution, in
+    // tiles of twelve reference columns of one row.
+    const sampled_rct_alpha = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+    };
+    const reversible = try expectEmptyComponentWindowsForTest(
+        allocator,
+        @embedFile("testdata/kakadu-empty-tile-component-53.j2c"),
+        .{ 0, 0, 35, 34 },
+        &s420,
+        2,
+        .{ 33, 33, 0, 0 },
+        true,
+    );
+    try std.testing.expect(reversible.with_empty_component > 0);
+    const irreversible = try expectEmptyComponentWindowsForTest(
+        allocator,
+        @embedFile("testdata/kakadu-empty-tile-component-97.j2c"),
+        .{ 0, 0, 35, 34 },
+        &s420,
+        2,
+        .{ 33, 33, 0, 0 },
+        true,
+    );
+    try std.testing.expect(irreversible.with_empty_component > 0);
+    const transformed = try expectEmptyComponentWindowsForTest(
+        allocator,
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c"),
+        .{ 0, 0, 24, 6 },
+        &sampled_rct_alpha,
+        1,
+        .{ 12, 1, 0, 0 },
+        false,
+    );
+    try std.testing.expect(transformed.with_empty_component > 0);
+}
+
+test "planes with an empty component are written or refused, never misread" {
+    const allocator = std.testing.allocator;
+    const sampling = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+    };
+    var source = try sampledEncodeTestPlanes(allocator, 12, 10, &sampling);
+    defer source.deinit();
+    const encoded = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, source, &sampling, .{
+        .levels = 1,
+        .mct = .none,
+        .tile_part_divisions = null,
+    });
+    defer allocator.free(encoded);
+    const window = codestream.DecodeOptions{
+        .threads = 1,
+        .reference_region = .{ .x0 = 3, .y0 = 5, .width = 1, .height = 1 },
+    };
+
+    // The planar carrier: both extents zero or neither.
+    var planes = try codestream.decodeLosslessPlanarWithOptions(allocator, encoded, window);
+    defer planes.deinit();
+    try std.testing.expectEqual(@as(?[2]usize, .{ 1, 1 }), planes.componentDimensions(0));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), planes.componentDimensions(1));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), planes.componentDimensions(2));
+    try std.testing.expect(planes.hasEmptyComponent());
+    try std.testing.expect(!planes.componentIsEmpty(0) and planes.componentIsEmpty(1) and planes.componentIsEmpty(2));
+    try std.testing.expectEqual(source.planes[0][5 * 12 + 3], planes.planes[0][0]);
+    try std.testing.expectError(
+        color.ColorError.InvalidImage,
+        color.SamplePlanes.initWithComponentLayouts(allocator, 4, 4, &.{ 8, 8 }, &.{ 4, 0 }, &.{ 4, 2 }),
+    );
+    try std.testing.expectError(
+        color.ColorError.InvalidImage,
+        color.SamplePlanes.initWithComponentLayouts(allocator, 4, 4, &.{ 8, 8 }, &.{ 4, 2 }, &.{ 4, 0 }),
+    );
+    // Converters to one raster and the encoder take no such planes.
+    try std.testing.expectError(color.ColorError.InvalidImage, color.interleaveRgb(allocator, planes));
+    try std.testing.expectError(color.ColorError.UnsupportedColorSpace, color.syccToSrgb(allocator, planes, .{ .chroma_x = 2, .chroma_y = 2 }));
+    if (codestream.encodeLosslessSampledPlanarWithOptions(allocator, planes, &sampling, .{ .levels = 0, .mct = .none })) |bytes| {
+        allocator.free(bytes);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    // The native planes: ZRAW carries the empty components and reads them
+    // back, PGX has no file of no samples, and the encoder takes none.
+    var native = try codestream.decodeLosslessNativeWithOptions(allocator, encoded, window, .{});
+    defer native.deinit();
+    try native.validateSamples();
+    try std.testing.expect(!native.planes[0].layout.isEmpty());
+    try std.testing.expect(native.planes[1].layout.isEmpty() and native.planes[2].layout.isEmpty());
+    try std.testing.expectEqual(@as(u32, 2), native.planes[1].layout.x0);
+    try std.testing.expectEqual(@as(u32, 3), native.planes[1].layout.y0);
+    const zraw = try native.encodeRawPlanar(allocator);
+    defer allocator.free(zraw);
+    var reread = try codestream.decodeNativeRawPlanar(allocator, zraw, .{});
+    defer reread.deinit();
+    try std.testing.expectEqual(@as(usize, 3), reread.planes.len);
+    for (native.planes, reread.planes) |plane, read| {
+        try std.testing.expectEqual(plane.layout, read.layout);
+        try std.testing.expectEqualSlices(i64, plane.samples, read.samples);
+    }
+    const pgx = try native.encodePgx(allocator, 0, .most_significant_first);
+    defer allocator.free(pgx);
+    try std.testing.expectError(
+        codestream.NativeSampleError.EmptyComponent,
+        native.encodePgx(allocator, 1, .most_significant_first),
+    );
+    if (codestream.encodeNativeLosslessWithOptions(allocator, reread, .{ .levels = 0, .mct = .none })) |bytes| {
+        allocator.free(bytes);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    // A component of some columns and no rows is not a layout.
+    var half = native.planes[1];
+    half.layout.width = 3;
+    var half_storage = [_]@TypeOf(half){half};
+    const half_planes = codestream.NativeSamplePlanes{
+        .allocator = allocator,
+        .reference_x0 = native.reference_x0,
+        .reference_y0 = native.reference_y0,
+        .reference_x1 = native.reference_x1,
+        .reference_y1 = native.reference_y1,
+        .planes = &half_storage,
+    };
+    try std.testing.expectError(codestream.NativeSampleError.InvalidLayout, half_planes.validateSamples());
 }
 
 test "a tile with no samples needs no tile-part" {
@@ -41071,6 +41514,13 @@ const ReassemblingBandSink = struct {
         for (region.components, 0..) |component, index| {
             const layout = self.layouts[index];
             try std.testing.expectEqual(layout.bit_depth, component.bit_depth);
+            // A band that holds no sample of the component has a window of
+            // both extents zero, which goes nowhere.
+            if (component.width == 0 or component.height == 0) {
+                try std.testing.expectEqual(@as(usize, 0), component.width);
+                try std.testing.expectEqual(@as(usize, 0), component.height);
+                continue;
+            }
             // A subsampled component's window is its own ceil-div intersection
             // of the band, so it is placed on its own grid rather than the
             // reference grid.

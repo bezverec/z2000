@@ -122,7 +122,9 @@ all logical CPUs, the ISO MQ backend, and big-endian `ML` PGX are defaults.
 `--reduce N`, `--threads N`, `--t1-backend`, and
 `--pgx-order ML|LM` are available in explicit, shorthand, and batch forms.
 Invalid component indexes and profiles outside the native contract fail before
-an output file is written. That contract covers reversible 5/3 and, since the
+an output file is written, and so does a component that has no sample in the
+requested region, tile, or reduction (`EmptyComponent`; `j2k-to-zraw` writes
+it as a component of no samples). That contract covers reversible 5/3 and, since the
 native decoder gained an irreversible path, 9/7 without MCT at every
 precision (in f64 above 24 bits), including single-tile streams that mix 5/3
 and 9/7 components;
@@ -423,7 +425,8 @@ Primary public functions:
   sampling step, and CRG registration, with `layout.x0/y0/width/height`
   describing the window on the absolute reduced component grid; a window
   collapsed by subsampling or reduction reports `width` and `height` as zero
-  together. Native decode converts `i32` coefficients into level-shifted,
+  together, in a region and, when the whole request holds no sample of the
+  component, in the layout `begin` reports. Native decode converts `i32` coefficients into level-shifted,
   range-clamped `i64` samples on the way out, so windows are materialized per
   tile rather than borrowed from a tile raster; the buffers are tile-sized. That
   conversion also enforces the declared sample range by clamping to it, on
@@ -436,7 +439,10 @@ Primary public functions:
 - `NativeSamplePlanes.encodeRawPlanar(allocator)` /
   `decodeNativeRawPlanar(allocator, bytes, limits)` — serialize or parse the
   exact ZRAW diagnostic carrier with allocation limits and exact payload-
-  boundary validation
+  boundary validation. An empty component is a record of zero width and
+  height with no sample words, and reads back as one; a record with one
+  zero extent is invalid. `encodePgx` has no file for a component of no
+  samples and returns `NativeSampleError.EmptyComponent`
 - `encodeNativeLosslessWithOptions(allocator, source, options)` — reversible
   encode of `NativeSamplePlanes` in any Part 1 layout, each component signed
   or unsigned with up to `max_wide_encode_precision` (38) bits, without MCT
@@ -541,7 +547,14 @@ Primary public functions:
   components receive no DC shift, while unsigned components receive the
   declared half-range shift.
   Output samples and allocation limits are checked through
-  `NativeSamplePlanes`. Existing planar/gray/JP2/TIFF APIs remain unsigned,
+  `NativeSamplePlanes`. With a region, a tile, or a reduction, a component
+  with no sample in the request (a region narrower than the component's
+  sampling step can lie between two of its samples) is returned with an
+  empty layout, `layout.isEmpty()`: width and height zero together, no
+  samples, and `x0`/`y0` where its first sample at or after the window's
+  origin would be. Until 2026-12-25 such a request was refused. A request
+  with nothing on the reduced reference grid still is
+  (`InvalidCodestream`). Existing planar/gray/JP2/TIFF APIs remain unsigned,
   retain their 1..4-component ceiling, and reject the same signed codestream
   rather than reinterpreting it
 - `decodeLosslessPlanar(allocator, bytes)` /
@@ -553,7 +566,14 @@ Primary public functions:
   exposes each precision through `component_bit_depths`/
   `componentBitDepth(component)`. Bounded subsampled no-MCT streams expose
   variable plane shapes through `component_widths`, `component_heights`, and
-  `componentDimensions(component)`. Uniform sampled RCT decode is additionally
+  `componentDimensions(component)`. A component with no sample in a
+  requested region, tile, or reduction is returned empty: its plane has
+  length zero, `componentDimensions` gives `{ 0, 0 }`, and
+  `componentIsEmpty(component)` / `hasEmptyComponent()` report it (the
+  stored `component_widths` entry is zero too, which elsewhere means the
+  carrier's width, so ask through the methods). Converters to one raster
+  (`interleaveRgb`, `syccToSrgb`, the TIFF writers) and the encoders
+  refuse planes with an empty component. Uniform sampled RCT decode is additionally
   supported when all three transformed components share sampling and precision.
   A bounded no-MCT RPCL decode profile may select 5/3 or 9/7 per component
   through matching COC/QCC at single-tile scope, including component-local
@@ -733,7 +753,8 @@ Primary public functions:
   `TileSinkComponent` carries absolute reduced component coordinates and a
   borrowed strided span, so no copy happens inside the decoder; subsampling or
   reduction may collapse a component window, which is reported with `width` and
-  `height` both zero. Sample spans are released when the callback returns, and
+  `height` both zero, and when the whole request holds no sample of a
+  component its `TileSinkComponentLayout` has both zero as well. Sample spans are released when the callback returns, and
   a sink error aborts the decode and propagates unchanged. On a multi-tile
   stream the decoder never allocates the complete raster, so peak output memory
   is one tile plus whatever the sink retains; a single-tile stream is reported

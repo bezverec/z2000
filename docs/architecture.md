@@ -275,6 +275,16 @@ level-shifted, range-checked `i64` samples on the way out, so its windows are
 materialized per tile into tile-sized buffers instead, and that conversion is
 where the declared sample range is enforced.
 
+A request (region, tile, reduction) can hold no sample of a sub-sampled
+component while it holds samples of others. Such a component is part of the
+result with both extents zero: in the layouts `begin` receives, in every
+tile or band window, and in the planes the assembling sinks return. The
+single-tile decodes get there by setting the component aside with
+`StrictTileComponentSelection`, as a tile of a tiled image does, and adding
+it back empty (`strictSamplePlanesWithEmptyComponents`); the crop and the
+native layout helpers produce it directly. Only a request with nothing on
+the reduced reference grid is refused.
+
 `decodeLosslessPlanarWithOptions`, `decodeLosslessTemporaryWithOptions`, and
 `decodeLosslessNativeWithOptions` are each one sink over their own loop:
 `AssemblingPlanarTileSink`, `AssemblingRgbTileSink`, and
