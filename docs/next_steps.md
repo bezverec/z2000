@@ -1357,10 +1357,11 @@ Seen on the way and left as it is: for one of 600 random geometries
 codestream without EOC. Kakadu, Grok, and OpenJPEG decode it; z2000
 requires the marker and refuses it, as it always has.
 
-The writer still refuses `--terminate-all` with more than one layer
-(`UnsupportedPayload`, "not yet wired"). The decoder now reads such
-streams from Kakadu, OpenJPEG, and Grok at every layer prefix, so the
-writer's side can be opened and checked against it.
+The writer refused `--terminate-all` with more than one layer until
+2026-12-25; it writes them now (see the changelog), checked against the
+decoder that already read such streams from Kakadu, OpenJPEG, and Grok
+at every layer prefix. The sampled planar encoder still takes no
+code-block style at all.
 
 ## Gate For Every Slice
 

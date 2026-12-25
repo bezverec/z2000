@@ -5,6 +5,44 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Terminate-All Is Written Across Quality Layers (0.3.0 line)
+
+- `--terminate-all` with `--layers N` or several `--rates` was refused
+  (`UnsupportedPayload`, "not yet wired"), for the whole image and as one
+  component's style (`--component C:terminate-all`). Under TERMALL every
+  coding pass ends a codeword segment, so a layer may end a code-block's
+  contribution after any pass; the writer already cut layers on the
+  segment table for BYPASS, and the same rule serves here. The refusal is
+  gone, and nothing else in the single-tile writer had to change.
+- The tile pipeline skipped the per-pass distortions of TERMALL blocks,
+  which rate targets over several layers need: `--tile` with
+  `--terminate-all` and `--rates` failed with `InvalidLayer` once the
+  refusal was lifted. It computes them from the block's symbols now, as
+  it does for any block that did not bring them.
+- 131 encodes of 8-bit RGB, 8-bit gray, and 16-bit RGB (TERMALL alone and
+  with BYPASS, RESET, ERTERM, SEGMARK, CAUSAL, and all of them; whole
+  image and tiles; RPCL, LRCP, CPRL with precincts; SOP, EPH, PPM, PPT,
+  resolution tile-parts; 16-sample blocks; 5/3 and 9/7; two to five
+  layers and rate ladders), each decoded at every layer prefix by z2000,
+  Kakadu 8.4.1, OpenJPEG 2.5.4, and Grok 22.1.1: 463 prefixes, all
+  decoded by all four. The 358 reversible ones are identical in all
+  four and the 48 complete reversible decodes equal the source; the 105
+  irreversible ones are within one sample value of Kakadu and Grok and
+  within two of OpenJPEG (16-bit), as 9/7 decodes are.
+- The native encoder (`zraw-to-j2k`) on four T.803 streams with
+  `--terminate-all --layers 4`, with BYPASS in 64-sample tiles, and with
+  one component's `terminate-all`: lossless round trips, and component 0
+  at layer prefixes 1 to 3 equals Kakadu's.
+- Nothing else is written differently: 828 encodes over nine styles
+  (HT among them), eight shapes, four layer settings, and three images
+  against the previous build give 686 files identical byte for byte,
+  4 refusals that stay, and the 138 that were refused and are written.
+- Tests: `terminate-all spans quality layers` (nine cases; every prefix
+  decodes, none further from the source than the one before, the first
+  not complete, the last exact); the per-component test round-trips a
+  component's TERMALL over two and five layers in place of the refusal
+  it used to expect.
+
 ### A Reduced sYCC Image Is Converted (0.3.0 line)
 
 - `decode-temp-jp2 --reduce N` on an sYCC JP2 was refused

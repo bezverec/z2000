@@ -29256,9 +29256,9 @@ fn validateCodingPath(options: LosslessOptions) !void {
         // still advertised it, so fail closed instead of emitting a stream the
         // strict decoder cannot read back.
         if (options.t1_backend != .iso_mq) return CodestreamError.UnsupportedPayload;
-        // Multi-layer terminate_all (a layer including only part of a block's
-        // per-pass segments) is not yet wired; keep it fail-closed until proven.
-        if (options.layers != 1) return CodestreamError.UnsupportedPayload;
+        // Every pass ends a codeword segment, so a layer ends a block's
+        // contribution after any pass: the truncation points are those of
+        // the segment table, as for BYPASS.
     }
     if (options.bypass) {
         // BYPASS requires the ISO MQ backend; quality layers and rates are

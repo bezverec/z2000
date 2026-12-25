@@ -23798,6 +23798,96 @@ test "multi-layer BYPASS codestream roundtrips losslessly (NDK MC style)" {
     try std.testing.expectEqualSlices(u16, samples, rated_decoded.samples);
 }
 
+test "terminate-all spans quality layers" {
+    // The writer refused TERMALL with more than one layer. Every pass ends
+    // a codeword segment there, so a layer may end a block's contribution
+    // after any pass; the layers are cut on the segment table as for BYPASS.
+    const allocator = std.testing.allocator;
+    const width = 61;
+    const height = 47;
+    const samples = try makeMultiTileTestImage(allocator, width, height);
+    defer allocator.free(samples);
+    const rgb = image.RgbImage{
+        .allocator = allocator,
+        .width = width,
+        .height = height,
+        .bit_depth = 8,
+        .samples = samples,
+    };
+
+    const Case = struct {
+        label: []const u8,
+        layers: u16 = 0,
+        rates: []const f64 = &.{},
+        bypass: bool = false,
+        styles: bool = false,
+        tile: u32 = 0,
+        progression: codestream.ProgressionOrder = .rpcl,
+    };
+    const cases = [_]Case{
+        .{ .label = "two layers", .layers = 2 },
+        .{ .label = "five layers", .layers = 5 },
+        .{ .label = "five layers, LRCP", .layers = 5, .progression = .lrcp },
+        .{ .label = "rates", .rates = &.{ 40, 12, 4, 1 } },
+        .{ .label = "bypass", .layers = 4, .bypass = true },
+        .{ .label = "bypass, rates", .rates = &.{ 30, 8, 1 }, .bypass = true },
+        .{ .label = "every style", .layers = 3, .bypass = true, .styles = true },
+        .{ .label = "tiles", .layers = 3, .tile = 24 },
+        .{ .label = "tiles, rates, every style", .rates = &.{ 20, 5, 1 }, .bypass = true, .styles = true, .tile = 24 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("terminate-all layer case failed: {s}\n", .{case.label});
+        var options: codestream.LosslessOptions = if (case.tile != 0) multi_tile_test_options else .{};
+        options.levels = 3;
+        options.terminate_all = true;
+        options.bypass = case.bypass;
+        options.reset_context = case.styles;
+        options.predictable_termination = case.styles;
+        options.segmentation_symbols = case.styles;
+        options.vertical_causal = case.styles;
+        options.progression = case.progression;
+        if (case.tile != 0) {
+            options.tile_width = case.tile;
+            options.tile_height = case.tile;
+        }
+        if (case.rates.len != 0) {
+            @memcpy(options.rates[0..case.rates.len], case.rates);
+            options.rate_count = @intCast(case.rates.len);
+            options.layers = @intCast(case.rates.len);
+        } else {
+            options.layers = case.layers;
+        }
+        const bytes = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(bytes);
+        const cod = findMarker(bytes, codestream.markerValue("cod")) orelse return error.MissingCod;
+        // SPcod code-block style: bit 2 is TERMALL.
+        try std.testing.expect(bytes[cod + 12] & 0x04 != 0);
+        try std.testing.expectEqual(options.layers, std.mem.readInt(u16, bytes[cod + 6 ..][0..2], .big));
+
+        var decoded = try codestream.decodeLosslessTemporary(allocator, bytes);
+        defer decoded.deinit();
+        try std.testing.expectEqualSlices(u16, samples, decoded.samples);
+
+        // Each prefix of the layers decodes, no further from the source than
+        // the one before it, and the first one is not the whole image: the
+        // layers do divide the blocks' passes.
+        var previous: u64 = std.math.maxInt(u64);
+        for (1..@as(usize, options.layers) + 1) |limit| {
+            var prefix = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, .{ .quality_layer_limit = @intCast(limit) });
+            defer prefix.deinit();
+            var distance: u64 = 0;
+            for (samples, prefix.samples) |expected, actual| {
+                const difference: i64 = @as(i64, expected) - @as(i64, actual);
+                distance += @intCast(difference * difference);
+            }
+            try std.testing.expect(distance <= previous);
+            if (limit == 1) try std.testing.expect(distance != 0);
+            if (limit == options.layers) try std.testing.expectEqual(@as(u64, 0), distance);
+            previous = distance;
+        }
+    }
+}
+
 test "BYPASS codestream roundtrips losslessly through strict SOD packets" {
     const allocator = std.testing.allocator;
     const width = 96;
@@ -26302,8 +26392,6 @@ test "unsupported code-block style options fail closed" {
         // the legacy backend must still fail closed (the flag would otherwise be
         // silently dropped while the COD marker advertised it).
         .{ .label = "TERMALL+legacy", .options = .{ .terminate_all = true, .t1_backend = .legacy_mq } },
-        // Multi-layer terminate_all is not yet wired; it must fail closed.
-        .{ .label = "TERMALL+layers", .options = .{ .terminate_all = true, .layers = 2 } },
         // Every RESET/ERTERM style-bit combination (continuous, BYPASS,
         // TERMALL, BYPASS+TERMALL) is wired end-to-end with dedicated
         // roundtrip tests below; only the backend-specific legacy gates
@@ -44983,8 +45071,7 @@ test "wide encoder writes per-component coding as COC and QCC" {
     }
 
     // Fail closed: an override for a missing component, a component named
-    // twice, a block too large, TERMALL across layers, and every encoder
-    // that does not write COC.
+    // twice, a block too large, and every encoder that does not write COC.
     const missing = [_]codestream.ComponentCodingOverride{.{ .component = 5, .levels = 1 }};
     try std.testing.expectError(codestream.CodestreamError.InvalidCodestream, codestream.encodeNativeLosslessWithOptions(allocator, source, .{ .mct = .none, .component_coding = &missing }));
     const twice = [_]codestream.ComponentCodingOverride{ .{ .component = 1, .levels = 1 }, .{ .component = 1, .levels = 2 } };
@@ -44994,8 +45081,30 @@ test "wide encoder writes per-component coding as COC and QCC" {
         allocator.free(bytes);
         return error.TestUnexpectedResult;
     } else |_| {}
-    const layered = [_]codestream.ComponentCodingOverride{.{ .component = 2, .style = .{ .terminate_all = true } }};
-    try std.testing.expectError(codestream.CodestreamError.UnsupportedPayload, codestream.encodeNativeLosslessWithOptions(allocator, source, .{ .mct = .none, .layers = 2, .component_coding = &layered }));
+    // One component's TERMALL across layers, which used to be refused: the
+    // layers cut its blocks between passes, and those of the others inside
+    // their one codeword segment.
+    const layered = [_]codestream.ComponentCodingOverride{
+        .{ .component = 2, .style = .{ .terminate_all = true } },
+        .{ .component = 4, .style = .{ .terminate_all = true, .bypass = true, .segmentation_symbols = true } },
+    };
+    for ([_]codestream.LosslessOptions{
+        .{ .mct = .none, .layers = 2, .component_coding = &layered },
+        .{ .mct = .none, .layers = 5, .component_coding = &layered, .tile_width = 24, .tile_height = 16, .progression = .lrcp },
+    }) |options| {
+        const encoded = try codestream.encodeNativeLosslessWithOptions(allocator, source, options);
+        defer allocator.free(encoded);
+        var decoded = try codestream.decodeLosslessNativeWithOptions(allocator, encoded, .{}, .{});
+        defer decoded.deinit();
+        for (source.planes, decoded.planes) |expected, actual| {
+            try std.testing.expectEqualSlices(i64, expected.samples, actual.samples);
+        }
+        for (1..options.layers) |limit| {
+            var prefix = try codestream.decodeLosslessNativeWithOptions(allocator, encoded, .{ .quality_layer_limit = @intCast(limit) }, .{});
+            defer prefix.deinit();
+            try prefix.validateSamples();
+        }
+    }
 
     const plain = [_]codestream.ComponentCodingOverride{.{ .component = 0, .levels = 2 }};
     var gray: [16 * 16]u16 = undefined;

@@ -1881,7 +1881,7 @@ const PcrdSpan = struct { start: usize, count: usize };
 /// blocks, whose one layer may keep a coarser HT set; a terminate-all
 /// segment keeps its passes.
 fn ratesNeedDistortions(rate_count: u8, layers: u16, style: ebcot.CodeBlockStyle) bool {
-    return rate_count > 0 and (layers > 1 or style.high_throughput) and !style.terminate_all;
+    return rate_count > 0 and (layers > 1 or style.high_throughput);
 }
 
 /// Rate-targeted HT blocks come coded with their lossless set and an

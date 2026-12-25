@@ -330,8 +330,10 @@ Supported public JP2 profiles are still narrow:
 
 Unsupported combinations still fail closed. Examples include tile-part
 division/progression mismatches, JPX features, unsupported component layouts,
-and profile mixes outside the bounded envelope. In multi-tile mode, BYPASS is
-supported with or without TERMALL, across quality layers and rate targets.
+and profile mixes outside the bounded envelope. BYPASS and TERMALL, alone or
+together, are written across quality layers and rate targets in single- and
+multi-tile streams; a layer ends a code-block's contribution on a boundary
+of its codeword segments, which under TERMALL is after any pass.
 The sampled library API combines inline,
 PPT, or PPM headers with complete main- or first-tile-header POC schedules for
 one part per tile; the generic RGB CLI path and broader multipart packed POC

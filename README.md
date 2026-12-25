@@ -550,7 +550,8 @@ Boolean marker and style options also accept a **--no-...** form.
   the final rate (`1` for lossless).
 - **--bypass**: Enable selective arithmetic-coding bypass.
 - **--reset-context**: Reset MQ contexts at coding-pass boundaries.
-- **--terminate-all**: Terminate every coding pass.
+- **--terminate-all**: Terminate every coding pass. With `--layers` or
+  `--rates` a layer may then end a code-block after any pass.
 - **--vertical-causal**: Enable vertical-causal context formation.
 - **--predictable-termination**: Enable ER-TERM predictable termination.
 - **--segmentation-symbols**: Append cleanup-pass segmentation symbols.
