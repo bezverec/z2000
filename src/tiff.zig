@@ -377,6 +377,17 @@ pub fn writeRgbThreaded(io: std.Io, allocator: std.mem.Allocator, rgb: image.Rgb
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
 }
 
+/// Closes and removes an output file that a streaming writer did not
+/// complete: a decode that failed after the first rows, or a write that
+/// failed. What is on disk then has a TIFF header and too few rows, and
+/// nothing after a failed command should look like its result. The writer
+/// created or truncated the file itself, so nothing of another origin is
+/// lost. A failure to remove it is not reported: the error that led here is.
+fn discardUnfinishedFile(io: std.Io, file: std.Io.File, path: []const u8) void {
+    file.close(io);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+}
+
 /// Streaming chunky RGB TIFF writer. The header, IFD, and BitsPerSample array
 /// are emitted from the declared geometry, then complete rows are appended as
 /// they arrive and the optional ICC profile is appended last. Output is
@@ -386,6 +397,8 @@ pub const RgbBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     file: std.Io.File,
+    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
+    path: []const u8,
     layout: RgbLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -418,12 +431,13 @@ pub const RgbBandWriter = struct {
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer file.close(io);
+        errdefer discardUnfinishedFile(io, file, path);
         try file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
             .file = file,
+            .path = path,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -478,12 +492,12 @@ pub const RgbBandWriter = struct {
         self.raster = .empty;
     }
 
-    /// Releases the file handle without completing the image. Safe to call
-    /// after `finish`.
+    /// Safe to call after `finish`. Without it the image is incomplete, and
+    /// the file is closed and removed.
     pub fn deinit(self: *RgbBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            self.file.close(self.io);
+            discardUnfinishedFile(self.io, self.file, self.path);
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;
@@ -673,6 +687,8 @@ pub const GrayBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     file: std.Io.File,
+    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
+    path: []const u8,
     layout: GrayLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -707,12 +723,13 @@ pub const GrayBandWriter = struct {
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer file.close(io);
+        errdefer discardUnfinishedFile(io, file, path);
         try file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
             .file = file,
+            .path = path,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -748,10 +765,12 @@ pub const GrayBandWriter = struct {
         self.raster = .empty;
     }
 
+    /// Safe to call after `finish`. Without it the image is incomplete, and
+    /// the file is closed and removed.
     pub fn deinit(self: *GrayBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            self.file.close(self.io);
+            discardUnfinishedFile(self.io, self.file, self.path);
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;
@@ -958,6 +977,8 @@ pub const AlphaBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     file: std.Io.File,
+    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
+    path: []const u8,
     layout: AlphaLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -996,12 +1017,13 @@ pub const AlphaBandWriter = struct {
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer file.close(io);
+        errdefer discardUnfinishedFile(io, file, path);
         try file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
             .file = file,
+            .path = path,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -1037,10 +1059,12 @@ pub const AlphaBandWriter = struct {
         self.raster = .empty;
     }
 
+    /// Safe to call after `finish`. Without it the image is incomplete, and
+    /// the file is closed and removed.
     pub fn deinit(self: *AlphaBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            self.file.close(self.io);
+            discardUnfinishedFile(self.io, self.file, self.path);
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;

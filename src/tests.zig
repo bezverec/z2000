@@ -41679,6 +41679,239 @@ test "streaming RGB TIFF writer fails closed on an incomplete or overlong raster
     }
 }
 
+fn expectNoFileForTest(io: std.Io, path: []const u8) !void {
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+}
+
+/// Forwards to a band sink and fails at one band, as a decode does that
+/// meets a damaged tile after it delivered the rows of the tiles before it.
+fn FailingBandSinkForTest(comptime Inner: type) type {
+    return struct {
+        inner: *Inner,
+        fail_at_band: usize,
+        bands: usize = 0,
+
+        pub fn begin(self: *@This(), info: codestream.BandSinkInfo) !void {
+            try self.inner.begin(info);
+        }
+
+        pub fn writeBand(self: *@This(), region: codestream.BandSinkRegion) !void {
+            if (self.bands == self.fail_at_band) return error.SinkRejected;
+            self.bands += 1;
+            try self.inner.writeBand(region);
+        }
+    };
+}
+
+test "a streamed TIFF that is not completed is removed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffers: [2][160]u8 = undefined;
+    const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/unfinished.tif", .{directory});
+
+    // A streaming writer creates the file with its header and appends rows
+    // as they come. When the decode behind it failed after that, the header
+    // and the rows so far stayed on disk as the command's output: 140 bytes
+    // of a TIFF that declares an image it does not hold. The writers now
+    // remove the file unless `finish` completed it.
+    const width = 4;
+    const height = 3;
+    const rgb_row = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const gray_row = [_]u16{ 1, 2, 3, 4 };
+    const alpha_row = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const profile = [_]u8{ 1, 2, 3, 4 };
+
+    for ([_]usize{ 0, 1, 2 }) |rows| {
+        {
+            var writer = try tiff.RgbBandWriter.init(io, allocator, path, width, height, 8, &profile);
+            defer writer.deinit();
+            try std.Io.Dir.cwd().access(io, path, .{});
+            for (0..rows) |_| try writer.writeRows(&rgb_row);
+            // Too few rows: `finish` fails and completes nothing.
+            try std.testing.expectError(tiff.TiffError.InvalidTagValue, writer.finish());
+            try std.Io.Dir.cwd().access(io, path, .{});
+        }
+        try expectNoFileForTest(io, path);
+        {
+            var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+            defer writer.deinit();
+            for (0..rows) |_| try writer.writeRows(&gray_row);
+        }
+        try expectNoFileForTest(io, path);
+        {
+            var writer = try tiff.AlphaBandWriter.init(io, allocator, path, width, height, 8, .rgb, .unassociated, false, null);
+            defer writer.deinit();
+            for (0..rows) |_| try writer.writeRows(&alpha_row);
+        }
+        try expectNoFileForTest(io, path);
+    }
+
+    // A completed file stays, whether or not `deinit` follows.
+    {
+        var writer = try tiff.RgbBandWriter.init(io, allocator, path, width, height, 8, &profile);
+        defer writer.deinit();
+        for (0..height) |_| try writer.writeRows(&rgb_row);
+        try writer.finish();
+    }
+    {
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqual(@as(usize, width), reread.rgb.width);
+        try std.testing.expectEqual(@as(usize, height), reread.rgb.height);
+    }
+    {
+        var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+        defer writer.deinit();
+        for (0..height) |_| try writer.writeRows(&gray_row);
+        try writer.finish();
+    }
+    try std.Io.Dir.cwd().access(io, path, .{});
+    {
+        var writer = try tiff.AlphaBandWriter.init(io, allocator, path, width, height, 8, .rgb, .unassociated, false, null);
+        defer writer.deinit();
+        for (0..height) |_| try writer.writeRows(&alpha_row);
+        try writer.finish();
+    }
+    try std.Io.Dir.cwd().access(io, path, .{});
+    // A later conversion to the same path that fails removes what it
+    // truncated: the earlier image is gone either way.
+    {
+        var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+        defer writer.deinit();
+        try writer.writeRows(&gray_row);
+    }
+    try expectNoFileForTest(io, path);
+}
+
+test "a conversion that fails after its first rows leaves no TIFF" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffers: [2][160]u8 = undefined;
+    const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/failed.tif", .{directory});
+
+    // The band sinks, with a decode that stops at the second band of four
+    // tile rows: the first band's rows are in the file by then.
+    {
+        const sampling = [_]codestream.ComponentSampling{
+            .{ .xrsiz = 1, .yrsiz = 1 },
+            .{ .xrsiz = 2, .yrsiz = 2 },
+            .{ .xrsiz = 2, .yrsiz = 2 },
+        };
+        var planes = try sampledEncodeTestPlanes(allocator, 40, 32, &sampling);
+        defer planes.deinit();
+        const encoded = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, planes, &sampling, .{
+            .levels = 1,
+            .mct = .none,
+            .tile_width = 16,
+            .tile_height = 8,
+            .tile_part_divisions = null,
+        });
+        defer allocator.free(encoded);
+        for ([_]usize{ 0, 1, 3 }) |fail_at_band| {
+            var sink = tiff.RgbBandSink{ .io = io, .allocator = allocator, .path = path, .bit_depth = 8 };
+            var failing = FailingBandSinkForTest(tiff.RgbBandSink){ .inner = &sink, .fail_at_band = fail_at_band };
+            try std.testing.expectError(
+                error.SinkRejected,
+                codestream.decodeLosslessPlanarUpsampledToSink(allocator, encoded, .{ .threads = 1 }, &failing),
+            );
+            try std.testing.expectEqual(fail_at_band, failing.bands);
+            // The file is there until the sink is released.
+            try std.Io.Dir.cwd().access(io, path, .{});
+            sink.deinit();
+            try expectNoFileForTest(io, path);
+        }
+        // The same decode left alone completes the file.
+        var sink = tiff.RgbBandSink{ .io = io, .allocator = allocator, .path = path, .bit_depth = 8 };
+        defer sink.deinit();
+        try codestream.decodeLosslessPlanarUpsampledToSink(allocator, encoded, .{ .threads = 1 }, &sink);
+        try sink.finish();
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqual(@as(usize, 40), reread.rgb.width);
+        try std.testing.expectEqual(@as(usize, 32), reread.rgb.height);
+    }
+    {
+        const samples = try allocator.alloc(u16, 24 * 32);
+        defer allocator.free(samples);
+        for (samples, 0..) |*sample, position| sample.* = @intCast((position * 31) % 256);
+        const gray = image.GrayImage{
+            .allocator = allocator,
+            .width = 24,
+            .height = 32,
+            .bit_depth = 8,
+            .samples = samples,
+        };
+        const encoded = try codestream.encodeLosslessGrayWithOptions(allocator, gray, .{
+            .levels = 1,
+            .mct = .none,
+            .tile_width = 16,
+            .tile_height = 8,
+            .tile_part_divisions = null,
+        });
+        defer allocator.free(encoded);
+        var sink = tiff.GrayBandSink{ .io = io, .allocator = allocator, .path = path, .bit_depth = 8 };
+        var failing = FailingBandSinkForTest(tiff.GrayBandSink){ .inner = &sink, .fail_at_band = 2 };
+        try std.testing.expectError(
+            error.SinkRejected,
+            codestream.decodeLosslessPlanarBandsToSink(allocator, encoded, .{ .threads = 1 }, &failing),
+        );
+        try std.testing.expectEqual(@as(usize, 2), failing.bands);
+        sink.deinit();
+        try expectNoFileForTest(io, path);
+    }
+
+    // The command's own path: a Kakadu 4:2:0 JP2 of four tiles whose last
+    // tile-part is damaged. The conversion opens the output and then fails,
+    // and used to leave the opened file behind.
+    const intact = @embedFile("testdata/kakadu-rpcl-420-multitile.jp2");
+    const damaged = try allocator.dupe(u8, intact);
+    defer allocator.free(damaged);
+    const last_sot = std.mem.lastIndexOf(u8, damaged, &.{ 0xff, 0x90, 0x00, 0x0a }).?;
+    const body = std.mem.indexOfPos(u8, damaged, last_sot, &.{ 0xff, 0x93 }).? + 2;
+    @memset(damaged[body .. damaged.len - 2], 0);
+    {
+        // The damage is met after the output was opened: a sink that only
+        // counts sees `begin` before the error.
+        var probe = BeginCountingBandSinkForTest{};
+        const start = std.mem.indexOf(u8, damaged, &.{ 0xff, 0x4f, 0xff, 0x51 }).?;
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            codestream.decodeLosslessPlanarUpsampledToSink(allocator, damaged[start..], .{ .threads = 1 }, &probe),
+        );
+        try std.testing.expectEqual(@as(usize, 1), probe.begun);
+    }
+    for ([_]u8{ 1, 8 }) |threads| {
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            convert.jp2ToTiff(io, allocator, damaged, path, .{ .threads = threads }, false, false),
+        );
+        try expectNoFileForTest(io, path);
+    }
+    const result = try convert.jp2ToTiff(io, allocator, intact, path, .{ .threads = 1 }, false, false);
+    try std.testing.expect(result.streamed);
+    try std.Io.Dir.cwd().access(io, path, .{});
+}
+
+const BeginCountingBandSinkForTest = struct {
+    begun: usize = 0,
+
+    pub fn begin(self: *BeginCountingBandSinkForTest, info: codestream.BandSinkInfo) !void {
+        _ = info;
+        self.begun += 1;
+    }
+
+    pub fn writeBand(self: *BeginCountingBandSinkForTest, region: codestream.BandSinkRegion) !void {
+        _ = self;
+        _ = region;
+    }
+};
+
 test "streamed subsampled TIFF conversion matches the whole-raster conversion" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

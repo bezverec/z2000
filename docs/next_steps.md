@@ -1332,10 +1332,13 @@ three components of one sampling under the RCT (T.803 `p0_10`), and a
 window before a component's first sample at an image edge that is not on
 that component's grid (see the changelog). What it still refuses is an
 image in which a component has no sample at the requested reduction.
-Open next to it: a failed streaming `decode-temp-jp2` leaves a partial
-TIFF behind, and `SamplePlanes.width`/`height` of the sampled-RCT profile
-are the component's and not the reference grid's, a historical shape
-that callers have to know.
+A failed streaming `decode-temp-jp2` left a partial TIFF behind; the
+streaming writers remove an unfinished file since the same day. Open
+next to it: `SamplePlanes.width`/`height` of the sampled-RCT profile are
+the component's and not the reference grid's, a historical shape that
+callers have to know, and a streaming conversion truncates an earlier
+output file before it knows that it will succeed (a temporary name and
+a rename would keep it).
 
 Seen on the way and closed on 2026-12-25: the decoder treated a
 reversible sample outside its component's range in two ways. A whole

@@ -5,6 +5,41 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Failed Conversion Leaves No Partial TIFF (0.3.0 line)
+
+- `decode-temp-jp2` writes grayscale, gray+alpha, RGBA, palette, and
+  sub-sampled RGB images, and RGB images on the row-pipeline paths,
+  through streaming TIFF writers that create the file with its header and append
+  rows as they are decoded. When the decode failed after the file was
+  opened, the command reported the error and left the file: a TIFF header
+  that declares an image, with none or some of its rows. A script that
+  checks for the output file took it for a result.
+- `tiff.RgbBandWriter`, `GrayBandWriter`, and `AlphaBandWriter` now close
+  and remove the file when they are released without a completed
+  `finish`, and when writing the header fails. Every streaming path of
+  the conversion goes through one of the three, so none leaves a file
+  after an error. A completed file is not touched.
+- Not changed: the file is created, and an earlier file of that name
+  truncated, when the first rows are ready, so a conversion that then
+  fails has replaced the earlier file with nothing where it used to
+  replace it with a fragment. Keeping the earlier file would take writing
+  under a temporary name and renaming at the end; the paths that write
+  the whole file at once already keep it.
+- `decode-temp-jp2` on damaged copies of 98 JP2 and JPH files (the
+  committed ones, the Kakadu sub-sampled ones of the previous entry, five
+  3539x5120 images, five 768x640 images in 128x96 tiles), 1,710 runs
+  with one or four threads, some with a reduction or a tile, against the
+  previous build: the exit status and message are the same in every run,
+  the 941 files of successful runs are identical, and of 769 failed runs
+  the previous build left a file in 140 (134 to 154 bytes, the header
+  alone each time) and this one in none.
+- Tests: `a streamed TIFF that is not completed is removed` (the three
+  writers with no, one, and two of three rows, and that a completed file
+  stays) and `a conversion that fails after its first rows leaves no
+  TIFF` (the RGB and gray band sinks under a decode stopped at a later
+  band, and `convert.jp2ToTiff` on a Kakadu 4:2:0 file with a damaged
+  last tile-part).
+
 ### The Up-Sampled Decode Takes Every Valid Request (0.3.0 line)
 
 - `decodeLosslessPlanarUpsampled*` and its band sink, which put every

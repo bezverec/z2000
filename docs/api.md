@@ -95,7 +95,12 @@ appends complete interleaved rows in top-to-bottom order, and `finish` appends
 the optional ICC profile and closes the file. It shares `RgbLayout` and the
 raster serialization with `writeRgb`, so the two cannot disagree. A partial
 row, more rows than declared, fewer rows at `finish`, and samples outside the
-declared precision all fail closed. `tiff.RgbBandSink` adapts upsampled band
+declared precision all fail closed. The file exists from `init` on; a writer
+released by `deinit` without a completed `finish` closes and removes it, so a
+decode that fails after its first rows leaves no file that looks like an
+image (`path` is borrowed until then). The file was created or truncated by
+`init`, so an earlier file of that name is gone either way. The gray and
+alpha writers do the same. `tiff.RgbBandSink` adapts upsampled band
 regions onto it and takes those regions as `anytype`, so the TIFF layer gains
 no dependency on the codestream layer. `tiff.GrayBandWriter`/`tiff.GrayBandSink` and
 `tiff.AlphaBandWriter`/`tiff.AlphaBandSink` are the single-channel and
