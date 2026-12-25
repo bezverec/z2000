@@ -1334,12 +1334,12 @@ that component's grid (see the changelog). What it still refuses is an
 image in which a component has no sample at the requested reduction.
 A failed streaming `decode-temp-jp2` left a partial TIFF behind, in
 place of whatever had the output's name; the streaming writers now write
-under a temporary name and rename when the image is complete. Open next
-to it: `SamplePlanes.width`/`height` of the sampled-RCT profile are the
+under a temporary name and rename when the image is complete, and the
+outputs written in one call (the whole-raster TIFF writers, the
+encoders' files, PGX, ZRAW) go the same way. Open next to it:
+`SamplePlanes.width`/`height` of the sampled-RCT profile are the
 component's and not the reference grid's, a historical shape that
-callers have to know, and the outputs written in one call (the
-whole-raster TIFF writers, the encoders) are still written in place, so
-a failed write there can leave a fragment.
+callers have to know.
 
 Seen on the way and closed on 2026-12-25: the decoder treated a
 reversible sample outside its component's range in two ways. A whole

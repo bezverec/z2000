@@ -1,6 +1,8 @@
 const std = @import("std");
 const worker_pool = @import("worker_pool.zig");
 const file_read = @import("file_read.zig");
+const output_file = @import("output_file.zig");
+const OutputFile = output_file.OutputFile;
 const builtin = @import("builtin");
 const color = @import("color.zig");
 const image = @import("image.zig");
@@ -344,7 +346,7 @@ pub fn writeRgb8Raster(
     @memcpy(bytes[0..prefix.items.len], prefix.items);
     if (icc_profile) |profile| @memcpy(bytes[layout.raster_offset + raster_len ..], profile);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    try output_file.write(io, allocator, path, &.{bytes});
 }
 
 /// `writeRgb` with the raster serialized by up to `threads` workers, each
@@ -374,163 +376,8 @@ pub fn writeRgbThreaded(io: std.Io, allocator: std.mem.Allocator, rgb: image.Rgb
     };
     if (icc_profile) |profile| try out.appendSlice(allocator, profile);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    try output_file.write(io, allocator, path, &.{out.items});
 }
-
-/// The file a streaming writer fills. Rows reach it as they are decoded, so
-/// a decode that fails later has written by then. To keep that away from
-/// the destination, the file is created next to it under a temporary name,
-/// `<path>.<8 hex digits>.tmp`, and takes the destination's name only when
-/// the image is complete. Until then an earlier file of that name is as it
-/// was, and after a failure it still is.
-///
-/// Replacing a name is not the same as rewriting a file, so the destination
-/// is written in place, as every destination used to be, where the
-/// difference would show: when it is not a regular file (a device such as
-/// `NUL` or `/dev/null`, a pipe, a symbolic link), when the file has other
-/// hard links, and when no file can be created next to it. A complete image
-/// whose temporary file cannot take the destination's name is copied over
-/// the destination. In place there is no earlier content to return to after
-/// a failure; a regular file is then removed, so that nothing under the
-/// destination's name looks like a result, and anything else is left alone.
-const OutputFile = struct {
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    file: std.Io.File,
-    /// Borrowed from the caller until `commit` or `discard`.
-    path: []const u8,
-    /// Owned. Empty when the destination is written in place.
-    temporary_path: []u8,
-    open: bool,
-    /// What `discard` removes.
-    unfinished: enum { temporary, destination, nothing },
-
-    const Plan = enum { temporary, in_place, in_place_kept };
-
-    fn create(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !OutputFile {
-        const cwd = std.Io.Dir.cwd();
-        const plan: Plan = plan: {
-            const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => break :plan .temporary,
-                // Opening the destination reports what is wrong with it.
-                else => break :plan .in_place_kept,
-            };
-            if (stat.kind != .file) break :plan .in_place_kept;
-            if (stat.nlink > 1) break :plan .in_place;
-            // A rename replaces a file that cannot be opened for writing:
-            // one that is read-only, or held by another program. Rewriting
-            // it in place was refused, and so is replacing it, before any
-            // row is decoded and not after the last.
-            const probe = try cwd.openFile(io, path, .{ .mode = .write_only });
-            probe.close(io);
-            break :plan .temporary;
-        };
-
-        if (plan == .temporary) temporary: {
-            for (0..8) |_| {
-                var random: [4]u8 = undefined;
-                io.random(&random);
-                const temporary_path = try std.fmt.allocPrint(
-                    allocator,
-                    "{s}.{x:0>8}.tmp",
-                    .{ path, std.mem.readInt(u32, &random, .little) },
-                );
-                const file = cwd.createFile(io, temporary_path, .{ .exclusive = true }) catch |err| {
-                    allocator.free(temporary_path);
-                    switch (err) {
-                        error.PathAlreadyExists => continue,
-                        // No file can be made next to the destination: a
-                        // directory that only lets its files be rewritten,
-                        // a name too long with the suffix.
-                        else => break :temporary,
-                    }
-                };
-                return .{
-                    .io = io,
-                    .allocator = allocator,
-                    .file = file,
-                    .path = path,
-                    .temporary_path = temporary_path,
-                    .open = true,
-                    .unfinished = .temporary,
-                };
-            }
-        }
-
-        const file = try cwd.createFile(io, path, .{ .truncate = true });
-        return .{
-            .io = io,
-            .allocator = allocator,
-            .file = file,
-            .path = path,
-            .temporary_path = &.{},
-            .open = true,
-            .unfinished = if (plan == .in_place_kept) .nothing else .destination,
-        };
-    }
-
-    /// Closes the complete file and gives it the destination's name. After
-    /// an error the caller still owes `discard`.
-    fn commit(self: *OutputFile) !void {
-        self.file.close(self.io);
-        self.open = false;
-        if (self.unfinished == .temporary) {
-            const cwd = std.Io.Dir.cwd();
-            cwd.rename(self.temporary_path, cwd, self.path, self.io) catch {
-                // The name cannot be replaced. On Windows that is an
-                // earlier file another program holds open, a viewer
-                // showing it: such a file can be rewritten and not
-                // replaced. Rewriting it is what was done before, and the
-                // image to write is complete by now.
-                try self.copyToDestination();
-                cwd.deleteFile(self.io, self.temporary_path) catch {};
-            };
-        }
-        self.unfinished = .nothing;
-        self.allocator.free(self.temporary_path);
-        self.temporary_path = &.{};
-    }
-
-    fn copyToDestination(self: *OutputFile) !void {
-        const cwd = std.Io.Dir.cwd();
-        const source = try cwd.openFile(self.io, self.temporary_path, .{});
-        defer source.close(self.io);
-        const destination = try cwd.createFile(self.io, self.path, .{ .truncate = true });
-        // From here the earlier content is gone, and a destination that
-        // does not get all of the image is removed like one written in
-        // place.
-        errdefer cwd.deleteFile(self.io, self.path) catch {};
-        defer destination.close(self.io);
-        const buffer = try self.allocator.alloc(u8, 1 << 20);
-        defer self.allocator.free(buffer);
-        var offset: u64 = 0;
-        while (true) {
-            const count = try source.readPositionalAll(self.io, buffer, offset);
-            try destination.writeStreamingAll(self.io, buffer[0..count]);
-            offset += count;
-            if (count < buffer.len) break;
-        }
-    }
-
-    /// Closes and removes what was not completed. A failure to remove it is
-    /// not reported: the error that led here is. Does nothing after a
-    /// successful `commit` or a second time.
-    fn discard(self: *OutputFile) void {
-        if (self.open) {
-            self.file.close(self.io);
-            self.open = false;
-        }
-        const cwd = std.Io.Dir.cwd();
-        switch (self.unfinished) {
-            .temporary => cwd.deleteFile(self.io, self.temporary_path) catch {},
-            .destination => cwd.deleteFile(self.io, self.path) catch {},
-            .nothing => {},
-        }
-        self.unfinished = .nothing;
-        self.allocator.free(self.temporary_path);
-        self.temporary_path = &.{};
-    }
-};
 
 /// Streaming chunky RGB TIFF writer. The header, IFD, and BitsPerSample array
 /// are emitted from the declared geometry, then complete rows are appended as
@@ -826,7 +673,7 @@ pub fn writeGray(io: std.Io, allocator: std.mem.Allocator, gray: image.GrayImage
     };
     if (icc_profile) |profile| try out.appendSlice(allocator, profile);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    try output_file.write(io, allocator, path, &.{out.items});
 }
 
 /// Streaming single-channel TIFF writer, the grayscale counterpart of
@@ -1119,7 +966,7 @@ pub fn writeAlpha(io: std.Io, allocator: std.mem.Allocator, alpha: AlphaImage, p
     };
     if (icc_profile) |profile| try out.appendSlice(allocator, profile);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    try output_file.write(io, allocator, path, &.{out.items});
 }
 
 /// Streaming chunky gray+alpha or RGBA TIFF writer, the alpha counterpart of

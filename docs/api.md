@@ -105,7 +105,12 @@ device, a pipe, a symbolic link), when it has other hard links, and when no
 file can be created next to it; a complete image whose temporary file cannot
 be renamed over a file another program holds open is copied over it. A
 destination that cannot be opened for writing is refused by `init`. The gray
-and alpha writers do the same. `tiff.RgbBandSink` adapts upsampled band
+and alpha writers do the same, and so does every output that is written at
+once: `output_file.write(io, allocator, path, parts)` creates the same
+temporary file, writes the parts, and renames it, and `writeRgb`,
+`writeRgbThreaded`, `writeRgb8Raster`, `writeGray`, `writeAlpha`,
+`image.writePgm`, and the command line's codestream, JP2, PGX, and ZRAW
+outputs go through it. `tiff.RgbBandSink` adapts upsampled band
 regions onto it and takes those regions as `anytype`, so the TIFF layer gains
 no dependency on the codestream layer. `tiff.GrayBandWriter`/`tiff.GrayBandSink` and
 `tiff.AlphaBandWriter`/`tiff.AlphaBandSink` are the single-channel and

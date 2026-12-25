@@ -597,7 +597,8 @@ Other commands:
   tile-row band rather than the whole raster plus the whole file. The rows
   go to a temporary file next to the output (`OUTPUT.<8 hex digits>.tmp`)
   that takes the output's name when the image is complete, so a failed
-  decode leaves an earlier OUTPUT as it was, or no file. A
+  decode leaves an earlier OUTPUT as it was, or no file. Every other
+  command writes its output the same way. A
   full-resolution 8-bit RGB decode instead writes its samples straight into
   the TIFF file buffer (header and ICC room around them) and writes that
   buffer once; the bytes are identical either way.

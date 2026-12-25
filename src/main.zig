@@ -9,6 +9,7 @@ const worker_pool = @import("worker_pool.zig");
 const file_read = @import("file_read.zig");
 const codestream = @import("codestream.zig");
 const native_samples = @import("native_samples.zig");
+const output_file = @import("output_file.zig");
 const convert = @import("convert.zig");
 const bmp = @import("formats/bmp.zig");
 const dng = @import("formats/dng.zig");
@@ -299,7 +300,7 @@ fn encodeCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     const encoded = try codec.encodeImage(allocator, input, options);
     defer allocator.free(encoded);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = encoded });
+    try output_file.write(io, allocator, args[1], &.{encoded});
     std.debug.print(
         "encoded {s} -> {s} using wavelet {s}, levels {}, quant {d:.3}\n",
         .{ args[0], args[1], options.wavelet.label(), options.levels, options.quant_step },
@@ -891,14 +892,7 @@ fn encodeRasterToJp2(
     const output_bytes = metadata_wrapped orelse wrapped;
 
     const write_start = monotonicNs();
-    if (codestream_tail) |tail| {
-        var file = try std.Io.Dir.cwd().createFile(io, output, .{ .truncate = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, output_bytes);
-        try file.writeStreamingAll(io, tail);
-    } else {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = output_bytes });
-    }
+    try output_file.write(io, allocator, output, &.{ output_bytes, codestream_tail orelse &.{} });
     command_timings.write_ns = elapsedNs(write_start);
     command_timings.total_ns = command_timings.input_read_ns +
         command_timings.codestream_ns +
@@ -1162,7 +1156,7 @@ fn j2kToPgxCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []con
     defer decoded.deinit();
     const pgx = try decoded.encodePgx(allocator, component, byte_order);
     defer allocator.free(pgx);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = pgx });
+    try output_file.write(io, allocator, args[1], &.{pgx});
 
     const plane = decoded.planes[component];
     std.debug.print(
@@ -1329,7 +1323,7 @@ fn zrawToJ2kCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []co
     defer source.deinit();
     const encoded = try codestream.encodeNativeLosslessWithOptions(allocator, source, options);
     defer allocator.free(encoded);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = encoded });
+    try output_file.write(io, allocator, args[1], &.{encoded});
 
     std.debug.print(
         "encoded ZRAW {s} -> {s} ({} components, {}x{}, {} bits {s}, levels {}, layers {})\n",
@@ -1408,7 +1402,7 @@ fn j2kToZrawCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []co
     defer decoded.deinit();
     const zraw = try decoded.encodeRawPlanar(allocator);
     defer allocator.free(zraw);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[1], .data = zraw });
+    try output_file.write(io, allocator, args[1], &.{zraw});
 
     std.debug.print(
         "decoded raw JPEG 2000 {s} -> {s} ({} components, reference {}x{}, reduction {}, threads {}, canonical ZRAW)\n",

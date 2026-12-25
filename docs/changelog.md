@@ -5,6 +5,58 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Every Output Takes Its Name When It Is Complete (0.3.0 line)
+
+- The outputs that are written at once, after the work succeeded, were
+  still written under their own name: the whole-raster TIFF writers, the
+  JP2, JPH, and codestream files of the encoders, PGX, ZRAW, and the
+  educational `.z2000` and PGM pair. A write that failed part-way, on a
+  full disk, left part of a file there in place of an earlier one.
+- They now go through the file of the streaming TIFF writers, moved out
+  of `tiff.zig` into `src/output_file.zig`: `output_file.write` creates
+  `<output>.<8 hex digits>.tmp` next to the destination, writes the
+  parts, and renames it. `tiff.writeRgb`, `writeRgbThreaded`,
+  `writeRgb8Raster`, `writeGray`, `writeAlpha`, `image.writePgm`, and the
+  command line's own writes (`tiff-to-jp2` and the other `*-to-jp2`
+  commands, `zraw-to-j2k`, `j2k-to-zraw`, `j2k-to-pgx`, `encode`) use
+  it. No command writes a file any other way now.
+- The exceptions are those of the previous entry: a destination that is
+  not a regular file, one with other hard links, and one next to which
+  no file can be created are written in place; a read-only file is
+  refused before anything is written; a file another program holds open
+  gets the complete output copied over it.
+- Not changed: every byte of every output. A multi-page TIFF still
+  writes one JP2 per page as each is encoded, so a conversion that fails
+  at a later page leaves the files of the earlier pages.
+- Cost: as in the previous entry, the rename: 0.4 to 1.5 ms on outputs
+  of a few kilobytes (medians of 151 interleaved runs each way, for
+  commands that take 12 to 39 ms), nothing measurable on a 54 MB TIFF
+  (medians within 1.5% either way, less than the spread of this host).
+  While an output is written over an earlier file, both are on the disk.
+- Every command with an output, on the committed test files and ten
+  larger images, each run once without and once with an earlier file
+  under the output's name, 2,024 runs against the previous build
+  (`decode-temp-jp2` 870, `zraw-to-j2k` 402, `j2k-to-pgx` 272,
+  `tiff-to-jp2` 238, `j2k-to-zraw` 136, PNG, JPEG, and BMP input 88,
+  `encode` and `decode` 18): exit status and message are the same in
+  every run, the files in the output directory are the same with the
+  same bytes after all 1,780 successful runs, and the 244 failed runs
+  leave what they left before (all but two fail before an output is
+  opened; the two are a multi-page conversion that fails at its second
+  page).
+  Of the 82 files a plain `decode-temp-jp2` converts, 52 take the
+  whole-file TIFF write, checked with a build that reports it.
+- Destinations checked with both builds on Windows, for eight commands:
+  no earlier file, an earlier file, a read-only file, a directory, a
+  missing directory, `NUL`, a file with a second hard link, and a file
+  held open by another program. The two builds agree in every case.
+- What the change is for, a write that stops part-way, was not provoked
+  from the command line. The test `an output written at once takes its
+  name only when it is complete` stops an output after its first part
+  and finds the earlier file whole and no other file, and checks the
+  whole-image writers over an earlier file, a hard-linked file, a
+  directory, and on Windows a read-only file.
+
 ### A Streamed TIFF Takes Its Name When It Is Complete (0.3.0 line)
 
 - The streaming TIFF writers put their rows under the output's name as
@@ -30,11 +82,11 @@ entries are grouped by development milestone rather than semantic version.
 - Corrected with it: the previous entry removed an unfinished destination
   whatever it was. A failed conversion into a device or a link now leaves
   it alone.
-- Not changed: the commands that write their whole output in one call
-  after the work succeeded (`writeRgb`, `writeGray`, `writeAlpha`, the
-  encoders) still write in place, so an error of that one write can leave
-  a fragment. A replaced file is a new file: attributes and permissions
-  set on the earlier one do not carry over.
+- Not changed here: the outputs written in one call after the work
+  succeeded (`writeRgb`, `writeGray`, `writeAlpha`, the encoders) were
+  still written in place; the entry above moves them. A replaced file is
+  a new file: attributes and permissions set on the earlier one do not
+  carry over.
 - Cost: the rename, about 0.5 ms per conversion on this host and 1 ms
   over an existing file (10.1 against 9.7 ms and 10.8 against 9.6 ms for
   a small image, best of 151 runs each way); nothing measurable on images

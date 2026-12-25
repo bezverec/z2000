@@ -20,6 +20,7 @@ const jp2 = @import("jp2.zig");
 const mq = @import("mq.zig");
 const mq_iso = @import("mq_iso.zig");
 const native_samples = @import("native_samples.zig");
+const output_file = @import("output_file.zig");
 const packet_plan = @import("packet_plan.zig");
 const part1_corpus = @import("part1_corpus.zig");
 const poc = @import("poc.zig");
@@ -41905,6 +41906,147 @@ test "a streamed TIFF takes its name only when it is complete" {
             tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null),
         );
         try expectFileBytesForTest(io, path, rgb_bytes);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    }
+}
+
+test "an output written at once takes its name only when it is complete" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffers: [3][160]u8 = undefined;
+    const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/output.bin", .{directory});
+    const other_path = try std.fmt.bufPrint(&path_buffers[2], "{s}/other-name.bin", .{directory});
+
+    // An output that is all in memory used to be written under its name
+    // too: a write that ran out of space left part of it there, in place of
+    // an earlier file. It goes through the temporary file of the streamed
+    // images now.
+    try output_file.write(io, allocator, path, &.{ "an earlier ", "", "output" });
+    try expectFileBytesForTest(io, path, "an earlier output");
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    try output_file.write(io, allocator, path, &.{"a later one"});
+    try expectFileBytesForTest(io, path, "a later one");
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+
+    // What a write that stops part-way leaves: the earlier file while it
+    // runs and after it, and nothing where there was no file.
+    {
+        var output = try output_file.OutputFile.create(io, allocator, path);
+        defer output.discard();
+        try output.file.writeStreamingAll(io, "part of a third");
+        try expectFileBytesForTest(io, path, "a later one");
+        try std.testing.expectEqual(@as(usize, 2), try directoryEntryCountForTest(io, directory));
+    }
+    try expectFileBytesForTest(io, path, "a later one");
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    {
+        var output = try output_file.OutputFile.create(io, allocator, other_path);
+        defer output.discard();
+        try output.file.writeStreamingAll(io, "part of a first");
+        try expectNoFileForTest(io, other_path);
+    }
+    try expectNoFileForTest(io, other_path);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+
+    // The writers of whole images replace an earlier file with theirs and
+    // leave nothing else in the directory.
+    const width = 2;
+    const height = 2;
+    var rgb_samples = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var gray_samples = [_]u16{ 1, 2, 3, 4 };
+    var alpha_samples = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var pixels = [_]u8{ 1, 2, 3, 4 };
+
+    try tiff.writeRgb(io, allocator, .{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = &rgb_samples }, path);
+    const rgb_bytes = try cwd.readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(rgb_bytes);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    {
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqualSlices(u16, &rgb_samples, reread.rgb.samples);
+    }
+
+    try tiff.writeGray(io, allocator, .{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = &gray_samples }, path);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    {
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqualSlices(u16, &gray_samples, reread.grayscale.samples);
+    }
+
+    try tiff.writeAlpha(io, allocator, .{
+        .allocator = allocator,
+        .width = width,
+        .height = height,
+        .bit_depth = 8,
+        .color_space = .rgb,
+        .alpha_mode = .unassociated,
+        .samples = &alpha_samples,
+    }, path);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    {
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqualSlices(u16, &alpha_samples, reread.alpha.samples);
+    }
+
+    {
+        const offset = try tiff.rgbRasterOffset(width, height, 8, 0);
+        const raster = try allocator.alloc(u8, offset + rgb_samples.len);
+        defer allocator.free(raster);
+        for (raster[offset..], rgb_samples) |*byte, sample| byte.* = @intCast(sample);
+        try tiff.writeRgb8Raster(io, allocator, raster, width, height, null, path);
+        try expectFileBytesForTest(io, path, rgb_bytes);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    }
+
+    try image.writePgm(io, .{ .allocator = allocator, .width = width, .height = height, .pixels = &pixels }, path);
+    try expectFileBytesForTest(io, path, "P5\n2 2\n255\n\x01\x02\x03\x04");
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+
+    // An image a writer refuses is refused before the destination is
+    // touched, as it was.
+    rgb_samples[5] = 256;
+    try std.testing.expectError(
+        tiff.TiffError.InvalidTagValue,
+        tiff.writeRgb(io, allocator, .{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = &rgb_samples }, path),
+    );
+    try expectFileBytesForTest(io, path, "P5\n2 2\n255\n\x01\x02\x03\x04");
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+
+    // A file with a second name stays one file under both.
+    hard_link: {
+        cwd.hardLink(path, cwd, other_path, io, .{}) catch break :hard_link;
+        try output_file.write(io, allocator, path, &.{rgb_bytes});
+        try expectFileBytesForTest(io, path, rgb_bytes);
+        try expectFileBytesForTest(io, other_path, rgb_bytes);
+        try std.testing.expectEqual(@as(usize, 2), try directoryEntryCountForTest(io, directory));
+        try cwd.deleteFile(io, other_path);
+    }
+
+    // A destination that cannot be written is refused, as it was: a
+    // directory, and a read-only file, which a rename would have replaced.
+    try cwd.deleteFile(io, path);
+    try cwd.createDir(io, path, .default_dir);
+    try std.testing.expectError(error.IsDir, output_file.write(io, allocator, path, &.{rgb_bytes}));
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    try cwd.deleteDir(io, path);
+    if (builtin.os.tag == .windows) {
+        try cwd.writeFile(io, .{ .sub_path = path, .data = "kept" });
+        {
+            const file = try cwd.openFile(io, path, .{ .mode = .read_write });
+            defer file.close(io);
+            const writable = (try file.stat(io)).permissions;
+            // FILE_ATTRIBUTE_READONLY
+            try file.setPermissions(io, @fromBackingInt(@intCast(@backingInt(writable) | 0x1)));
+        }
+        try std.testing.expectError(error.AccessDenied, output_file.write(io, allocator, path, &.{rgb_bytes}));
+        try expectFileBytesForTest(io, path, "kept");
         try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
     }
 }

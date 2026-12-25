@@ -1,4 +1,5 @@
 const std = @import("std");
+const output_file = @import("output_file.zig");
 
 pub const Image = struct {
     allocator: std.mem.Allocator,
@@ -102,10 +103,7 @@ pub fn writePgm(io: std.Io, image: Image, path: []const u8) !void {
         image.height,
     });
 
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, header_bytes);
-    try file.writeStreamingAll(io, image.pixels);
+    try output_file.write(io, image.allocator, path, &.{ header_bytes, image.pixels });
 }
 
 const PgmHeader = struct {

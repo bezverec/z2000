@@ -336,7 +336,11 @@ stream is expanded per band into `tiff.RgbBandWriter` by an adapter above the
 TIFF layer, since the palette table is a container concern. Those conversions
 therefore stream. A streamed file has rows on disk before the decode is known
 to succeed, so the writers fill a temporary file next to the destination and
-rename it in `finish`; a failed decode leaves the destination as it was. A full-resolution three-component RGB conversion mostly does
+rename it in `finish`; a failed decode leaves the destination as it was.
+`src/output_file.zig` holds that file, and the outputs that are written at
+once (the whole-raster TIFF writers, the encoders' files, PGX, ZRAW) go
+through it too, so a write that fails part-way does not leave part of a file
+under the output's name either. A full-resolution three-component RGB conversion mostly does
 not: an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
 TIFF file buffer (the colour transform writes the interleaved samples between
 room for the header and the ICC trailer) and writes it once, and a 16-bit one
