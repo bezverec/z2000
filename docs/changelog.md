@@ -3,7 +3,13 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
-## Unreleased
+## 0.3.0-rc.2 — 2026-12-25
+
+The second candidate of the 0.3.0 line: regions, tiles, and reduced
+sizes decoded at their own cost, a codestream opened once for many
+requests, the several-thread 9/7 pipeline, decoder and writer fixes, and
+output files that take their name when complete;
+`docs/releases/v0.3.0-rc.2.md` summarises it.
 
 ### A Codestream Opened Once Answers Many Requests (0.3.0 line)
 

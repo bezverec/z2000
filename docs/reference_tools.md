@@ -39,7 +39,10 @@ where stated **Grok 20.4.12**, **Grok 20.4.19**, **Grok 21.1.0**, or
 - **Grok 22.1.1** (released 2026-12-21) is the reference of the window and
   reduction timings of 2026-12-23. `grk_decompress -d x0,y0,x1,y1 -r N -H
   threads -e repetitions` repeats the decode in one process, which takes
-  the process launch and the file read out of a per-request time.
+  the process launch and the file read out of a per-request time. It
+  decodes z2000's HT files as 21.1.0 does (2026-12-25, the ten variants
+  of the 0.3.0-rc.1 check repeated for rc.2: lossless ones exact, the
+  others within one LSB of z2000's decode).
 - **`kdu_makeppm in out [-ppt] [-sop] [-eph]`** needs a source with SOP and
   EPH markers and removes its PLT segments. In a POSIX shell quote the
   braces of `Stiles={64,64}`, or the shell expands them.
