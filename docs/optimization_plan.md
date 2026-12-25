@@ -159,7 +159,10 @@ and scalar comparisons. Do not reopen the rejected wholesale packed-column or
 SWAR designs without a new measured hypothesis.
 
 `tools/win_sample_profile.zig` samples a t1 run without administrator rights
-and attributes it to inlined functions and source lines. Kept so far: folded
+and attributes it to inlined functions and source lines; for samples inside
+`memcpy`, `memset`, and the allocator it also lists the code addresses on the
+stack, which is how the per-packet struct copies of the catalog were found.
+Kept so far: folded
 MQ contexts and four-lane neighbor-row updates. Rejected on 2026-10-25: a
 per-pass local copy of the MQ registers (no change), branch-free sign
 handling in refinement (+1.2%), per-column candidate masks (+3.7%), and

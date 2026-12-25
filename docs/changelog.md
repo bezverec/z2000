@@ -5,6 +5,22 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### The Sampling Profiler Names Who Asked For A Copy (0.3.0 line)
+
+- A sample inside `memcpy`, `memset`, or the allocator names the routine
+  and not the code that called it, and the profiler takes no call stacks.
+  `tools/win_sample_profile.zig` now reads the top of the sampled thread's
+  stack for such samples and lists the first three values that are
+  addresses in the executable, as "routine <- function file:line". The
+  version that found the per-packet struct copies of the packet catalog
+  ran from a scratch directory; this is that version.
+- The list holds candidates, not a call chain: a stale return address in
+  a dead stack slot counts like a live one, and a pointer to a table in
+  the image shows under the table's name. On a one-thread lossless decode
+  of a 3539x5120 RGB image the table names the decode's sample scatter,
+  the block decode, and the packet header audit, and two tables.
+- Tool only: no library or command-line code changes.
+
 ### Every Output Takes Its Name When It Is Complete (0.3.0 line)
 
 - The outputs that are written at once, after the work succeeded, were

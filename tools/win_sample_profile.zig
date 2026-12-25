@@ -6,6 +6,16 @@
 //! through DbgHelp and the executable's PDB. Single-threaded runs only
 //! (`--threads 1`); no call stacks, since Win64 frame pointers do not chain.
 //!
+//! A sample inside a memory routine (a function with `mem`, `alloc`, or
+//! `free` in its name) says nothing about who asked for the copy. For those
+//! the profiler reads the top of the thread's stack and reports the first
+//! three values that are addresses in the executable's image, each as
+//! "leaf <- function file:line". They are candidates, not a call chain: a
+//! stale return address in a dead stack slot is counted like a live one,
+//! and so is a pointer to a table in the image (it shows under the table's
+//! name, without a line), so read the table as "one of these called it"
+//! and confirm in the source.
+//!
 //!   zig build-exe tools/win_sample_profile.zig -O ReleaseSafe -ldbghelp -lwinmm -lntdll
 //!   set Z_SAMPLER_RUNS=6
 //!   win_sample_profile.exe zig-out/bin/z2000.exe decode-temp-jp2 in.jp2 out.tif --threads 1
@@ -138,6 +148,7 @@ pub fn main() !void {
 
     _ = timeBeginPeriod(1);
     var offsets: std.ArrayList(u64) = .empty;
+    var pairs: std.ArrayList([2]u64) = .empty;
     var outside: usize = 0;
     var image_path_buf: [1024]u8 = undefined;
     var image_path: []const u8 = "";
@@ -169,11 +180,26 @@ pub fn main() !void {
             @memset(&ctx, 0);
             std.mem.writeInt(u32, ctx[0x30..0x34], CONTEXT_CONTROL, .little);
             const ok = GetThreadContext(pi.hThread, &ctx);
+            var stack: [96]u64 = @splat(0);
+            if (ok != 0) {
+                const rsp = std.mem.readInt(u64, ctx[0x98..0xa0], .little);
+                _ = ReadProcessMemory(pi.hProcess, rsp, @ptrCast(&stack), @sizeOf(@TypeOf(stack)), null);
+            }
             _ = ResumeThread(pi.hThread);
             if (ok == 0) continue;
             const rip = std.mem.readInt(u64, ctx[0xf8..0x100], .little);
             if (rip >= base and rip < base + image_size) {
                 try offsets.append(allocator, rip - base);
+                var found: usize = 0;
+                var chain: [2]u64 = .{ rip - base, 0 };
+                for (stack) |slot| {
+                    if (slot >= base + 0x1000 and slot < base + image_size) {
+                        chain[1] = slot - base;
+                        try pairs.append(allocator, chain);
+                        found += 1;
+                        if (found == 3) break;
+                    }
+                }
             } else outside += 1;
         }
         _ = CloseHandle(pi.hThread);
@@ -257,9 +283,34 @@ pub fn main() !void {
         try bump(&by_line, allocator, line_key, count);
     }
 
+    var by_pair: std.StringHashMapUnmanaged(usize) = .empty;
+    for (pairs.items) |pair| {
+        var names: [2][]const u8 = .{ "?", "?" };
+        for (pair, 0..) |offset, index| {
+            @memset(&sym_buf, 0);
+            std.mem.writeInt(u32, sym_buf[0..4], 88, .little);
+            std.mem.writeInt(u32, sym_buf[80..84], 1024, .little);
+            var disp: u64 = 0;
+            if (SymFromAddr(proc, fake_base + offset, &disp, &sym_buf) != 0) {
+                names[index] = try allocator.dupe(u8, std.mem.sliceTo(@as([*:0]const u8, @ptrCast(sym_buf[84..].ptr)), 0));
+            }
+        }
+        if (std.mem.indexOf(u8, names[0], "mem") == null and std.mem.indexOf(u8, names[0], "alloc") == null and
+            std.mem.indexOf(u8, names[0], "free") == null) continue;
+        if (std.mem.eql(u8, names[0], names[1])) continue;
+        var caller_line = ImagehlpLine64{};
+        var caller_disp: DWORD = 0;
+        const have = SymGetLineFromAddr64(proc, fake_base + pair[1], &caller_disp, &caller_line) != 0;
+        const key = if (have and caller_line.file != null)
+            try std.fmt.bufPrint(&key_buf, "{s} <- {s} {s}:{d}", .{ names[0], names[1], shortFile(std.mem.span(caller_line.file.?)), caller_line.line })
+        else
+            try std.fmt.bufPrint(&key_buf, "{s} <- {s}", .{ names[0], names[1] });
+        try bump(&by_pair, allocator, key, 1);
+    }
     const total = offsets.items.len;
     std.debug.print("samples in image {d}, outside {d}, runs {d}\n", .{ total, outside, runs });
     try printTop(allocator, "outermost function", &by_outer, total, 25);
     try printTop(allocator, "innermost (inlined) function", &by_inner, total, 40);
     try printTop(allocator, "source line", &by_line, total, 60);
+    try printTop(allocator, "memory routine <- code addresses on its stack (first 3)", &by_pair, total, 40);
 }
