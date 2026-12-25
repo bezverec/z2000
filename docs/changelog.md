@@ -5,6 +5,56 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### Reversible Samples Outside The Range Are Clamped Everywhere (0.3.0 line)
+
+- A reversible stream whose complete decode leaves a component's range (an
+  encoder fed a wrong geometry, a Maxshift ROI with too small a shift, a
+  SIZ precision one bit short) was treated in two ways. The whole image at
+  full resolution with every layer was refused (`SampleOutOfRange`, or
+  `InvalidCodestream` on the planar and grayscale paths). The same image
+  asked for as a region covering all of it, at a reduction, as a tile
+  through the band sink, or whole through the band sink when tiled (so
+  `decode-temp-jp2` of a tiled grayscale file) was clamped and returned.
+  Kakadu, Grok, and OpenJPEG clamp and return it in every case.
+- Every decode now clamps such a sample to its component's range, on
+  every path and for every request. The rule that a provably complete
+  reversible decode is exact and refuses (`strictDecodeSaturates`,
+  `strictComponentBlocksComplete`) is gone. Refusing inside a window too
+  was the alternative; a trial that only stopped counting a region as
+  partial refused 219 of 2,776 windows of valid streams, because the
+  margin around a window lacks pruned blocks and leaves the range
+  legitimately, so it would have needed a window-only check on every path
+  and its answer would still have depended on the window.
+- What is lost: a complete lossless stream whose only fault is a sample
+  outside the range no longer fails. One corpus entry depended on it,
+  `grok-roi-shift-below-bitplanes`; it is now a decode entry, equal to
+  Kakadu 8.4.1 on every sample (Grok and OpenJPEG differ from Kakadu on
+  64 percent of that file's samples). Corpus: 195 passes and 22
+  fail-closed cases. No unit test pinned the refusal.
+- The clamping colour steps are now in the vector form of the checked
+  ones, so a valid stream pays nothing: `inverseRctSaturated*` was scalar
+  (2.7 to 5 ms slower per 2048x2048 image on one thread), and
+  untransformed RGB took a clamp pass and then a checked interleave;
+  `color.inverseNoTransformSaturated` does both in one vector pass.
+  Inverse MCT of a 2048x2048 lossless HT image on one thread, medians of
+  15 interleaved rounds against the previous build: RCT 8-bit 4.9 to 4.7
+  ms, 16-bit 5.1-5.7 to 5.0-5.5 ms (the host's noise), no transform 8-bit
+  8.5 to 5.2 ms and 16-bit 7.0 to 5.4 ms.
+- Checked on 24 Kakadu lossless streams with the SIZ precision lowered by
+  one bit (gray, RGB with and without RCT, RGB with alpha, 4:2:0, 8, 12,
+  and 16 bits, tiles, origins, layers, BYPASS, HT): 635 decodes through
+  the seven entry points (whole, a region covering the image, a region
+  inside, one tile, on one thread and on four) equal the clamp of the
+  untouched stream's decode, and every component equals Kakadu's and
+  Grok's (OpenJPEG's too, except on the two sub-sampled streams, where it
+  differs from Kakadu on the untouched stream as well). Before the change
+  those requests gave a mix of refusals and clamped images.
+- Existing streams: 511 (the fixtures, the T.803 checkout, 270 Kakadu
+  files of random layout), 6,858 requests (whole, regions, tiles,
+  reductions, a layer limit) through every entry point give the samples
+  and errors they gave before, 29,144 decodes in all; `decode-temp-jp2`
+  writes the same 710 TIFF files. Only the fixture above changed.
+
 ### `decode-temp-jp2 --reduce N` (0.3.0 line)
 
 - The JP2-to-TIFF command takes `--reduce N`, as `j2k-to-pgx` and

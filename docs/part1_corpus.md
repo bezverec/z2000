@@ -75,7 +75,11 @@ added on 2026-12-24 with Kakadu's decodes as references, make it 213
 entries and 190 passes (111 without the root); four Kakadu fixtures of
 tiles without samples of a component, added the same day with Kakadu's
 decodes as references, make it 217 entries and 194 passes (115 without
-the root). The 25
+the root). On 2026-12-25 `grok-roi-shift-below-bitplanes` moved from
+fail-closed to a decode pinned to Kakadu's output, when a reversible
+sample outside its component's range began to be clamped on every
+decode: 195 passes and 22 fail-closed cases (116 and 18 without the
+root). The 25
 lossless transcodes reuse their originals' T.803 references, since z2000
 decodes each exactly as it decodes the original. The 15 B-limited ones,
 which drop coding passes, are pinned by native hashes, checked when they

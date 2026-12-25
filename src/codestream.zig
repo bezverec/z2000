@@ -6109,16 +6109,13 @@ fn checkStrictNativeProfile(header: TemporaryHeader, options: DecodeOptions) !vo
 /// stride `width`). Reversible components run the checked integer 5/3.
 /// Irreversible components are dequantized -- with the per-block midpoint rule
 /// -- run through the float 9/7 synthesis, and rounded back into the plane.
-/// The reconstructed samples occupy the returned top-left shape; `lossy`
-/// tells the caller to clamp to the component range instead of treating an
-/// out-of-range sample as malformed. A reversible component is exact only
-/// when every code block provably carries all its coding passes
-/// (`strictComponentBlocksComplete`); a stream whose encoder truncated layers
-/// may legitimately reconstruct slightly out of range, and is clamped like
-/// any other lossy decode.
+/// The reconstructed samples occupy the returned top-left shape. The caller
+/// clamps them to the component range, whatever the transform: a truncated
+/// or reduced decode leaves the range legitimately, and a complete
+/// reversible one that does is returned clamped as well, as Kakadu, Grok,
+/// and OpenJPEG return it.
 const NativeComponentInverse = struct {
     shape: wavelet_int.ResolutionShape,
-    lossy: bool,
 };
 
 fn inverseNativeComponentPlane(
@@ -6150,16 +6147,13 @@ fn inverseNativeComponentPlane(
                         coefficient.* = roundNativeIrreversibleSampleF64(value, 0);
                     }
                 }
-                return .{ .shape = synthesized.shape, .lossy = true };
+                return .{ .shape = synthesized.shape };
             }
             const shape = wavelet_int.inverse53WideReducedOriginThreaded(allocator, wide, width, height, levels, reduction, x0, y0, threads) catch |err| switch (err) {
                 wavelet_int.TransformError.CoefficientOverflow => return CodestreamError.InvalidCodestream,
                 else => return err,
             };
-            return .{
-                .shape = shape,
-                .lossy = reduction != 0 or !strictComponentBlocksComplete(catalog, component),
-            };
+            return .{ .shape = shape };
         },
     };
     switch (componentTransformForHeader(header, component)) {
@@ -6169,16 +6163,13 @@ fn inverseNativeComponentPlane(
                     wavelet_int.TransformError.CoefficientOverflow => return CodestreamError.InvalidCodestream,
                     else => return err,
                 };
-                return .{
-                    .shape = .{ .width = width, .height = height, .x0 = x0, .y0 = y0 },
-                    .lossy = !strictComponentBlocksComplete(catalog, component),
-                };
+                return .{ .shape = .{ .width = width, .height = height, .x0 = x0, .y0 = y0 } };
             }
             const reduced = wavelet_int.inverse53ReducedCheckedWithWorkspaceOrigin(workspace, coefficients, width, height, levels, reduction, x0, y0) catch |err| switch (err) {
                 wavelet_int.TransformError.CoefficientOverflow => return CodestreamError.InvalidCodestream,
                 else => return err,
             };
-            return .{ .shape = reduced, .lossy = true };
+            return .{ .shape = reduced };
         },
         .irreversible_9_7 => {
             const synthesized = try inverseNativeIrreversiblePlane(
@@ -6199,7 +6190,7 @@ fn inverseNativeComponentPlane(
                     coefficient.* = roundNativeIrreversibleSample(value, 0);
                 }
             }
-            return .{ .shape = synthesized.shape, .lossy = true };
+            return .{ .shape = synthesized.shape };
         },
     }
 }
@@ -6392,7 +6383,7 @@ fn reconstructNativeIctComponentsF64(
         planes[component] = .{
             .plane = .{ .wide = coefficients },
             .stride = width,
-            .inverse = .{ .shape = synthesized.shape, .lossy = true },
+            .inverse = .{ .shape = synthesized.shape },
         };
         floats[component] = synthesized.plane;
     }
@@ -6586,9 +6577,6 @@ fn reconstructNativeTransformedComponents(
             return CodestreamError.UnsupportedPayload;
         }
     }
-    // An error in any transformed component reaches all three outputs.
-    const lossy = planes[0].inverse.lossy or planes[1].inverse.lossy or planes[2].inverse.lossy;
-    for (&planes) |*plane| plane.inverse.lossy = lossy;
     if (wide) try inverseNativeRctRows(i64, &planes, shape) else try inverseNativeRctRows(i32, &planes, shape);
     return planes;
 }
@@ -6653,7 +6641,7 @@ fn reconstructNativeIctComponents(
         planes[component] = .{
             .plane = .{ .narrow = coefficients },
             .stride = width,
-            .inverse = .{ .shape = synthesized.shape, .lossy = true },
+            .inverse = .{ .shape = synthesized.shape },
         };
         floats[component] = synthesized.plane;
     }
@@ -6683,20 +6671,6 @@ fn reconstructNativeIctComponents(
         }
     }
     return planes;
-}
-
-/// Whether every code block of `component` carries all coding passes of its
-/// encoded bitplanes (3 * bitplanes - 2), the only case in which reversible
-/// reconstruction is provably exact. A block never included in any packet is
-/// not provable: it may be all zero or dropped by rate control.
-fn strictComponentBlocksComplete(catalog: StrictPacketBlockCatalog, component: usize) bool {
-    for (catalog.components[component]) |block| {
-        if (!block.metadata_ready) return false;
-        if (block.encoded_bitplanes == 0) continue;
-        const complete_passes = 3 * @as(u16, block.encoded_bitplanes) - 2;
-        if (block.cumulative_passes < complete_passes) return false;
-    }
-    return true;
 }
 
 fn decodeStrictSingleTileNative(
@@ -6829,10 +6803,7 @@ fn decodeStrictSingleTileNative(
                 const destination_row = output.planes[component].samples[row * plane_layout.width ..][0..plane_layout.width];
                 for (source_row, destination_row) |coefficient, *sample| {
                     const value = @as(i64, coefficient) + level_shift;
-                    sample.* = if (!inverse.lossy and options.resolution_reduction == 0 and options.quality_layer_limit == 0)
-                        value
-                    else
-                        std.math.clamp(value, minimum, maximum);
+                    sample.* = std.math.clamp(value, minimum, maximum);
                 }
             },
         }
@@ -8182,10 +8153,7 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
                 for (0..actual_height) |row| {
                     for (0..actual_width) |column| {
                         const value = coefficients[row * component_width + column] + level_shift;
-                        output.planes[component][row * actual_width + column] = if (!strictDecodeSaturates(options, catalog)) value: {
-                            if (value < 0 or value > max_sample) return CodestreamError.InvalidCodestream;
-                            break :value @intCast(value);
-                        } else @intCast(std.math.clamp(value, 0, max_sample));
+                        output.planes[component][row * actual_width + column] = @intCast(std.math.clamp(value, 0, max_sample));
                     }
                 }
             },
@@ -8396,10 +8364,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         if (timings) |t| t.color_transform_ns += elapsedNs(color_start);
     }
     if (output_mode == .output_components and rct_alpha) {
-        return if (!strictDecodeSaturates(options, catalog))
-            color.inverseRctAlpha(allocator, transformed)
-        else
-            color.inverseRctAlphaSaturated(allocator, transformed);
+        return color.inverseRctAlphaSaturated(allocator, transformed);
     }
     if (output_mode == .output_components and header.mct == .rct) {
         if (header.component_count != 3 or
@@ -8412,10 +8377,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         }
         transformed.width = decoded_component_widths[0];
         transformed.height = decoded_component_heights[0];
-        return if (!strictDecodeSaturates(options, catalog))
-            color.inverseRctPlanar(allocator, transformed)
-        else
-            color.inverseRctPlanarSaturated(allocator, transformed);
+        return color.inverseRctPlanarSaturated(allocator, transformed);
     }
 
     var output_bit_depths: [max_codestream_components]u8 = @splat(0);
@@ -8440,16 +8402,8 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         const component_depth = output_bit_depths[component];
         const max_sample = (@as(i32, 1) << @as(u5, @intCast(component_depth))) - 1;
         const level_shift = @as(i32, 1) << @as(u5, @intCast(component_depth - 1));
-        const format_with_saturation = strictDecodeSaturates(options, catalog) or
-            (output_mode == .codestream_components and header.mct != .none);
         for (coefficients, samples) |coefficient, *sample| {
-            const value = coefficient + level_shift;
-            if (!format_with_saturation) {
-                if (value < 0 or value > max_sample) return CodestreamError.InvalidCodestream;
-                sample.* = @intCast(value);
-            } else {
-                sample.* = @intCast(std.math.clamp(value, 0, max_sample));
-            }
+            sample.* = @intCast(std.math.clamp(coefficient + level_shift, 0, max_sample));
         }
     }
     return out;
@@ -13835,7 +13789,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
 
     if (overlap_dwt and header.mct != .none and header.bit_depth == 8) {
         if (rgb8) |raster| {
-            return finishStrictRgb8InBands(allocator, header, strict_planes, &finished, options.threads, strictDecodeSaturates(options, catalog), timings, raster);
+            return finishStrictRgb8InBands(allocator, header, strict_planes, &finished, options.threads, timings, raster);
         }
     }
 
@@ -13873,33 +13827,18 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
     defer {
         if (timings) |t| t.color_transform_ns += elapsedNs(color_start);
     }
-    if (strictDecodeSaturates(options, catalog) and header.mct == .none) {
-        const max_sample = (@as(i32, 1) << @as(u5, @intCast(header.bit_depth))) - 1;
-        const level_shift = @as(i32, 1) << @as(u5, @intCast(header.bit_depth - 1));
-        for (strict_planes.planes) |plane| {
-            for (plane) |*coefficient| {
-                coefficient.* = std.math.clamp(coefficient.*, -level_shift, max_sample - level_shift);
-            }
-        }
-    }
     if (rgb8) |raster| {
         if (header.mct != .none and header.bit_depth == 8 and options.resolution_reduction == 0) {
             const out = try allocateRgb8Raster(allocator, raster, header.width, header.height);
             errdefer freeRgb8Raster(allocator, raster);
-            if (strictDecodeSaturates(options, catalog)) {
-                try color.inverseRctSaturatedThreadedInto8(strict_planes, out, options.threads);
-            } else {
-                try color.inverseRctThreadedInto8(strict_planes, out, options.threads);
-            }
+            try color.inverseRctSaturatedThreadedInto8(strict_planes, out, options.threads);
             return rgb8ImageShell(allocator, header);
         }
     }
     return if (header.mct == .none)
-        color.inverseNoTransform(allocator, strict_planes)
-    else if (strictDecodeSaturates(options, catalog))
-        color.inverseRctSaturatedThreaded(allocator, strict_planes, options.threads)
+        color.inverseNoTransformSaturated(allocator, strict_planes)
     else
-        color.inverseRctThreaded(allocator, strict_planes, options.threads);
+        color.inverseRctSaturatedThreaded(allocator, strict_planes, options.threads);
 }
 
 /// Rows per band of `finishStrictRgb8InBands`.
@@ -13928,7 +13867,6 @@ fn finishStrictRgb8InBands(
     planes: color.RctPlanes,
     finished: *const [3]std.atomic.Value(bool),
     threads: u8,
-    saturate: bool,
     timings: ?*DecodeTimings,
     raster: *Rgb8Raster,
 ) !image.RgbImage {
@@ -13949,7 +13887,7 @@ fn finishStrictRgb8InBands(
         t.color_transform_ns += elapsedNs(color_start);
     };
     const is_pending = [3]bool{ pending[0].len != 0, pending[1].len != 0, pending[2].len != 0 };
-    return writeStrictRgb8Bands(allocator, header, .{ planes.planes[0], planes.planes[1], planes.planes[2] }, is_pending, has_finest, threads, saturate, raster);
+    return writeStrictRgb8Bands(allocator, header, .{ planes.planes[0], planes.planes[1], planes.planes[2] }, is_pending, has_finest, threads, raster);
 }
 
 /// The band pass of `finishStrictRgb8InBands`: in row bands on the pool,
@@ -13962,7 +13900,6 @@ fn writeStrictRgb8Bands(
     pending: [3]bool,
     has_finest: bool,
     threads: u8,
-    saturate: bool,
     raster: *Rgb8Raster,
 ) !image.RgbImage {
     const Bands = StrictRgb8Bands;
@@ -13985,7 +13922,6 @@ fn writeStrictRgb8Bands(
         .width = width,
         .height = height,
         .has_finest = has_finest,
-        .saturate = saturate,
         .out = out,
         .results = try std.heap.smp_allocator.alloc(Bands.BandError!void, (height + Bands.band_rows - 1) / Bands.band_rows),
     };
@@ -15080,7 +15016,6 @@ const StrictRgb8Bands = struct {
     width: usize,
     height: usize,
     has_finest: bool,
-    saturate: bool,
     out: []u8,
     results: []BandError!void,
     /// Per slot: the band's rows of each unfinished plane, then the
@@ -15134,7 +15069,7 @@ const StrictRgb8Bands = struct {
                 source.* = self.planes[component][first_row * width ..][0..pixels];
             }
         }
-        try color.inverseRctBandInto8(sources[0], sources[1], sources[2], out, self.saturate);
+        try color.inverseRctBandInto8(sources[0], sources[1], sources[2], out, true);
     }
 
     /// More threads than slots can only come from a pool started larger
@@ -17247,11 +17182,7 @@ fn decodeStrictMultiTileNativeToSink(
                     const destination_row = samples[row * copy_width ..][0..copy_width];
                     for (source_row, destination_row) |coefficient, *sample| {
                         const value = @as(i64, coefficient) + level_shift;
-                        const exact = !inverse.lossy and options.resolution_reduction == 0 and options.quality_layer_limit == 0;
-                        if (exact and (value < minimum or value > maximum)) {
-                            return native_samples.NativeSampleError.SampleOutOfRange;
-                        }
-                        sample.* = if (exact) value else std.math.clamp(value, minimum, maximum);
+                        sample.* = std.math.clamp(value, minimum, maximum);
                     }
                 },
             }
@@ -19742,29 +19673,6 @@ fn strictBandRequiredForReduction(band: subband.Band, reduction: u8) bool {
 fn strictBlocksRequireZeroInitializedPlane(blocks: []const StrictPacketBlock) bool {
     for (blocks) |block| {
         if (block.cumulative_passes == 0 and block.cumulative_bytes == 0) return true;
-    }
-    return false;
-}
-
-/// True when the requested selection reconstructs only part of the codestream.
-/// Intermediate samples outside the requested window are then saturated to the
-/// declared range instead of being rejected: discarded resolutions, discarded
-/// quality layers, and region-pruned code blocks all leave legal coefficients
-/// that only the returned window is guaranteed to reconstruct exactly.
-fn strictDecodeIsPartial(options: DecodeOptions) bool {
-    return options.resolution_reduction != 0 or options.quality_layer_limit != 0 or
-        options.reference_region != null;
-}
-
-/// Whether reconstructed samples are clamped to the component range. Partial
-/// decodes and streams whose code blocks do not provably carry every coding
-/// pass (an encoder may truncate a reversible stream's layers) are lossy, and
-/// lossy samples may legitimately land slightly out of range; only a complete
-/// reversible decode treats an out-of-range sample as malformed.
-fn strictDecodeSaturates(options: DecodeOptions, catalog: StrictPacketBlockCatalog) bool {
-    if (strictDecodeIsPartial(options)) return true;
-    for (0..catalog.component_count) |component| {
-        if (!strictComponentBlocksComplete(catalog, component)) return true;
     }
     return false;
 }

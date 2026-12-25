@@ -15,8 +15,8 @@ This is the only active implementation queue. Strategic policy is in
   100/100 scorecards.
 - All 16 official T.803 profile-0 streams decode against their references
   (2026-10-22); Part 1 profile streams (Profile 0/1, cinema, broadcast, IMF)
-  decode; rate-truncated reversible streams clamp like any lossy decode,
-  while a provably complete reversible decode stays strict.
+  decode; a reconstructed sample outside its component's range is clamped
+  on every decode, complete reversible ones included (2026-12-25).
 - Sampled RPCL/no-MCT/reversible-5/3 strict decode supports native planes,
   PLT/PLT-less inline headers, PPT, PPM, SOP/EPH, matching shifted origins,
   single/multi-tile streams, canonical main/tile-header POC, and explicit
@@ -575,10 +575,12 @@ The active G0/G4 corpus expansion is:
    component QCC to strict decode, so `p1_02` also converts as JP2.
    So do `p0_07` (RLCP multipart POC), `p0_13` (257 components with RCT), and
    `p0_05` (mixed 5/3 and 9/7 with a QCD shared across level counts), so every
-   T.803 profile-0 stream passes. The clamping policy is decided: only a
-   provably complete reversible decode treats out-of-range samples as
-   malformed, and encoder-truncated reversible streams clamp like any lossy
-   decode (see `architecture.md`).
+   T.803 profile-0 stream passes. The clamping policy was decided again on
+   2026-12-25: every decode clamps a sample outside its component's range,
+   a complete reversible one included, as the reference decoders do (see
+   `architecture.md`). Before that only an encoder-truncated, reduced,
+   layer-limited, or windowed reversible decode clamped, and a complete
+   whole-image one refused the stream.
 
 Exit when every existing public profile maps to the new matrix and the runner
 can evaluate the relevant T.803 references and tolerances without inflating
@@ -1320,16 +1322,17 @@ windows. Opening that needs a decision on what such a result looks like.
 The writer also still refuses a tile grid that leaves a tile-component
 empty (item 7).
 
-Seen on the way and still open: the planar decode treats a reversible
-sample outside its component's range in two ways. A whole decode
-refuses the stream (`InvalidCodestream`, `SampleOutOfRange` on the
-native path), while the same decode asked for as a region covering the
-whole image clamps and returns it, as Kakadu and Grok do. Streams that
-show it come from `opj_compress -i a.raw -F 35,34,3,8,u@1x1:2x2:2x2
--t 34,34 -n 3` (OpenJPEG 2.5.4 reads the 18-wide chroma planes of the
-raw file as 17 wide and writes a stream whose last chroma column leaves
-the range). It predates the work above and is the same before and after
-it.
+Seen on the way and closed on 2026-12-25: the decoder treated a
+reversible sample outside its component's range in two ways. A whole
+decode refused the stream (`InvalidCodestream`, `SampleOutOfRange` on
+the native path), while the same decode asked for as a region covering
+the whole image clamped and returned it, as Kakadu and Grok do; so did a
+reduction, a tile through the band sink, and a whole tiled image through
+it. Every decode now clamps (see the changelog). Streams that showed it
+come from `opj_compress -i a.raw -F 35,34,3,8,u@1x1:2x2:2x2 -t 34,34
+-n 3` (OpenJPEG 2.5.4 reads the 18-wide chroma planes of the raw file as
+17 wide and writes a stream whose last chroma column leaves the range),
+or from any lossless stream whose SIZ precision is lowered by one bit.
 
 Seen on the way and left as it is: for one of 600 random geometries
 (two components sampled 1x2, 9/7, no decomposition, 50x25 in tiles of

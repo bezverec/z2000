@@ -193,9 +193,11 @@ Recorded rather than worked around, so the behaviour stays pinned.
   writes it anyway. The decoders then disagree with each other: Kakadu is
   40 percent of samples from the source, OpenJPEG and Grok 91 percent, and
   Kakadu differs from OpenJPEG on 64 percent. With RCT, z2000's complete
-  decode meets samples outside the range in the inverse RCT and fails
-  closed, committed as `grok-roi-shift-below-bitplanes`; without MCT, or
-  in grayscale, z2000 equals Kakadu exactly on the same broken input. Shifts
+  decode meets samples outside the range in the inverse RCT; since
+  2026-12-25 it clamps them and equals Kakadu on every sample, committed
+  as the decode entry `grok-roi-shift-below-bitplanes` (it failed closed
+  there before). Without MCT, or in grayscale, z2000 equals Kakadu
+  exactly on the same broken input as well. Shifts
   of 9 and 12 decode exactly through every decoder.
 - **Grok misdecodes multi-tile PPM.** `grk_decompress` 20.3.6 and 20.4.12
   both return wrong pixels for every multi-tile stream with main-header

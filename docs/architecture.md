@@ -82,14 +82,18 @@ Full and requested lower DWT resolutions preserve reduced reference/component
 origins and dimensions while pruning discarded packet bodies before partial
 synthesis. Signed output receives no DC level shift; unsigned output receives
 `2^(precision-1)`. Out-of-range samples follow one rule on every strict
-path (`strictDecodeSaturates` and `strictComponentBlocksComplete`): a decode
-is exact, and an out-of-range sample is malformed input, only when it is
-reversible, at full resolution with every layer, and every code block carries
-all coding passes of its encoded bitplanes. Anything else is lossy and is
-clamped to the component range, as Kakadu and OpenJPEG do. A block that was
-never included cannot prove it is complete, so it makes the decode lossy;
-clamping is a no-op on a valid lossless stream, so this costs only the
-corruption check. Reversible native decode is caller-limited up to the
+path and for every request: a reconstructed sample outside its component's
+range is clamped to it, as Kakadu, Grok, and OpenJPEG clamp it. That holds
+for a complete reversible decode as well as for a lossy, truncated,
+reduced, layer-limited, or windowed one. Until 2026-12-25 a complete
+reversible decode of the whole image refused such a stream instead
+(`SampleOutOfRange` or `InvalidCodestream`), while a region covering the
+whole image, a reduction, and a tiled image through the band sink clamped
+it; refusing inside a window as well would have meant checking only the
+window's samples on every path, and the answer would still have depended on
+the window. Clamping is a no-op on a valid lossless stream, and the
+clamping colour steps are in the vector form the checked ones had, so it
+costs such a stream nothing. Reversible native decode is caller-limited up to the
 Part 1 maximum of 16384 components and is independently pinned at 19
 components across four tiles and at 260 components. With RCT, components 0..2
 of each tile are reconstructed first, checked to share one grid, and inverted

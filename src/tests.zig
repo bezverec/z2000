@@ -13127,6 +13127,89 @@ test "threaded inverse RCT propagates worker range errors" {
     try std.testing.expectError(color.ColorError.SampleOutOfRange, color.inverseRctThreaded(allocator, planes, 8));
 }
 
+test "clamping inverse colour steps equal the scalar definition" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5a7c1a3b);
+    const random = prng.random();
+    // Widths around the vector width, and coefficients that land inside,
+    // just outside, and far outside the range.
+    const shapes = [_][2]usize{ .{ 1, 1 }, .{ 7, 1 }, .{ 8, 1 }, .{ 9, 3 }, .{ 31, 5 }, .{ 64, 2 }, .{ 257, 300 } };
+    for ([_]u8{ 7, 8, 12, 16 }) |depth| {
+        const max: i32 = (@as(i32, 1) << @intCast(depth)) - 1;
+        const shift: i32 = @as(i32, 1) << @intCast(depth - 1);
+        for (shapes) |shape| {
+            var planes = try color.RctPlanes.init(allocator, shape[0], shape[1], depth, 3);
+            defer planes.deinit();
+            const pixels = shape[0] * shape[1];
+            for (planes.planes) |plane| {
+                for (plane) |*coefficient| {
+                    coefficient.* = switch (random.uintLessThan(u8, 8)) {
+                        0 => random.intRangeAtMost(i32, -4 * max, 4 * max),
+                        1 => -shift - random.intRangeAtMost(i32, 0, 2),
+                        2 => max - shift + random.intRangeAtMost(i32, 0, 2),
+                        else => random.intRangeAtMost(i32, -shift, max - shift),
+                    };
+                }
+            }
+            const expected_rct = try allocator.alloc(u16, pixels * 3);
+            defer allocator.free(expected_rct);
+            const expected_plain = try allocator.alloc(u16, pixels * 3);
+            defer allocator.free(expected_plain);
+            var clamped: usize = 0;
+            for (0..pixels) |pixel| {
+                const y = planes.planes[0][pixel];
+                const cb = planes.planes[1][pixel];
+                const cr = planes.planes[2][pixel];
+                const g = y + shift - @divFloor(cb + cr, 4);
+                const rgb = [3]i32{ cr + g, g, cb + g };
+                const plain = [3]i32{ y + shift, cb + shift, cr + shift };
+                for (0..3) |channel| {
+                    expected_rct[pixel * 3 + channel] = @intCast(std.math.clamp(rgb[channel], 0, max));
+                    expected_plain[pixel * 3 + channel] = @intCast(std.math.clamp(plain[channel], 0, max));
+                    clamped += @intFromBool(plain[channel] < 0 or plain[channel] > max);
+                }
+            }
+            if (pixels > 64) try std.testing.expect(clamped != 0);
+
+            for ([_]usize{ 1, 3, 8 }) |threads| {
+                var rct = try color.inverseRctSaturatedThreaded(allocator, planes, threads);
+                defer rct.deinit();
+                try std.testing.expectEqualSlices(u16, expected_rct, rct.samples);
+                if (depth == 8) {
+                    const bytes = try allocator.alloc(u8, pixels * 3);
+                    defer allocator.free(bytes);
+                    try color.inverseRctSaturatedThreadedInto8(planes, bytes, threads);
+                    for (expected_rct, bytes) |want, got| try std.testing.expectEqual(want, @as(u16, got));
+                }
+            }
+            if (depth == 8) {
+                // One band at a time, as the 8-bit RGB decode calls it.
+                const bytes = try allocator.alloc(u8, pixels * 3);
+                defer allocator.free(bytes);
+                for (0..shape[1]) |row| {
+                    const begin = row * shape[0];
+                    try color.inverseRctBandInto8(
+                        planes.planes[0][begin..][0..shape[0]],
+                        planes.planes[1][begin..][0..shape[0]],
+                        planes.planes[2][begin..][0..shape[0]],
+                        bytes[begin * 3 ..][0 .. shape[0] * 3],
+                        true,
+                    );
+                }
+                for (expected_rct, bytes) |want, got| try std.testing.expectEqual(want, @as(u16, got));
+            }
+            var plain = try color.inverseNoTransformSaturated(allocator, planes);
+            defer plain.deinit();
+            try std.testing.expectEqual(depth, plain.bit_depth);
+            try std.testing.expectEqualSlices(u16, expected_plain, plain.samples);
+            // The checked form still refuses what the clamping one clamps.
+            if (clamped != 0) {
+                try std.testing.expectError(color.ColorError.SampleOutOfRange, color.inverseNoTransform(allocator, planes));
+            }
+        }
+    }
+}
+
 test "RCT transform roundtrips a small RGB image" {
     const allocator = std.testing.allocator;
     const samples = try allocator.dupe(u16, &.{
@@ -40111,6 +40194,149 @@ test "JP2-to-TIFF conversion dispatch streams every bounded layout" {
                 .grayscale => try std.testing.expect(reparsed == .grayscale),
                 .gray_alpha, .rgba => try std.testing.expect(reparsed == .alpha),
                 .palette, .sampled_rgb => try std.testing.expect(reparsed == .rgb),
+            }
+        }
+    }
+}
+
+/// Lowers every component's SIZ precision of a raw codestream by one bit. A
+/// complete reversible decode then leaves the component range: a sample `v`
+/// of depth `d` reconstructs as `v - 2^(d-2)` in a range of `0..2^(d-1)-1`.
+fn lowerSizPrecisionForTest(bytes: []u8) void {
+    const components = std.mem.readInt(u16, bytes[40..42], .big);
+    for (0..components) |component| bytes[42 + 3 * component] -= 1;
+}
+
+fn clampedLoweredSampleForTest(sample: u16, depth: u8) i64 {
+    const shifted = @as(i64, sample) - (@as(i64, 1) << @intCast(depth - 2));
+    return std.math.clamp(shifted, 0, (@as(i64, 1) << @intCast(depth - 1)) - 1);
+}
+
+test "a reversible sample outside its component's range is clamped on every decode path" {
+    const allocator = std.testing.allocator;
+    const width = 45;
+    const height = 38;
+    const Window = struct { x0: usize, y0: usize, width: usize, height: usize };
+    const inside = codestream.DecodeRegion{ .x0 = 9, .y0 = 6, .width = 23, .height = 19 };
+    const whole = codestream.DecodeRegion{ .x0 = 0, .y0 = 0, .width = width, .height = height };
+
+    // Grayscale, through the gray, planar, and native decodes.
+    const GrayCase = struct { depth: u8, options: codestream.LosslessOptions };
+    const gray_cases = [_]GrayCase{
+        .{ .depth = 8, .options = .{ .levels = 2, .mct = .none, .block_width = 8, .block_height = 8 } },
+        .{ .depth = 8, .options = .{ .levels = 2, .mct = .none, .block_width = 8, .block_height = 8, .tile_width = 16, .tile_height = 16 } },
+        .{ .depth = 8, .options = .{ .levels = 2, .mct = .none, .high_throughput = true } },
+        .{ .depth = 16, .options = .{ .levels = 3, .mct = .none, .tile_width = 32, .tile_height = 32 } },
+    };
+    for (gray_cases) |case| {
+        var samples: [width * height]u16 = undefined;
+        const max: usize = (@as(usize, 1) << @intCast(case.depth)) - 1;
+        for (&samples, 0..) |*sample, index| {
+            sample.* = @intCast(((index * 37 + (index / width) * 11) % 256) * max / 255);
+        }
+        const gray = image.GrayImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = case.depth, .samples = &samples };
+        const bytes = try codestream.encodeLosslessGrayWithOptions(allocator, gray, case.options);
+        defer allocator.free(bytes);
+        lowerSizPrecisionForTest(bytes);
+        var leaving: usize = 0;
+        for (samples) |sample| {
+            leaving += @intFromBool(clampedLoweredSampleForTest(sample, case.depth) != @as(i64, sample) - (@as(i64, 1) << @intCast(case.depth - 2)));
+        }
+        try std.testing.expect(leaving > width);
+
+        const tile = Window{ .x0 = 0, .y0 = 0, .width = @min(width, case.options.tile_width), .height = @min(height, case.options.tile_height) };
+        const Request = struct { options: codestream.DecodeOptions, window: Window };
+        const requests = [_]Request{
+            .{ .options = .{ .threads = 1 }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 4 }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 1, .reference_region = whole }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 4, .reference_region = inside }, .window = .{ .x0 = inside.x0, .y0 = inside.y0, .width = inside.width, .height = inside.height } },
+            .{ .options = .{ .threads = 1, .tile_index = 0 }, .window = tile },
+        };
+        for (requests) |request| {
+            const window = request.window;
+            const expected = try allocator.alloc(i64, window.width * window.height);
+            defer allocator.free(expected);
+            for (0..window.height) |row| {
+                for (0..window.width) |column| {
+                    expected[row * window.width + column] = clampedLoweredSampleForTest(samples[(window.y0 + row) * width + window.x0 + column], case.depth);
+                }
+            }
+
+            var decoded_gray = try codestream.decodeLosslessGrayWithOptions(allocator, bytes, request.options);
+            defer decoded_gray.deinit();
+            try std.testing.expectEqual(window.width, decoded_gray.width);
+            try std.testing.expectEqual(window.height, decoded_gray.height);
+            try std.testing.expectEqual(case.depth - 1, decoded_gray.bit_depth);
+            for (expected, decoded_gray.samples) |want, got| try std.testing.expectEqual(want, @as(i64, got));
+
+            var planar = try codestream.decodeLosslessPlanarWithOptions(allocator, bytes, request.options);
+            defer planar.deinit();
+            try std.testing.expectEqual(window.width, planar.width);
+            for (expected, planar.planes[0]) |want, got| try std.testing.expectEqual(want, @as(i64, got));
+
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, bytes, request.options, .{});
+            defer native.deinit();
+            try std.testing.expectEqual(window.width, native.planes[0].layout.width);
+            try std.testing.expectEqualSlices(i64, expected, native.planes[0].samples);
+        }
+    }
+
+    // RGB with and without the reversible component transform, through the
+    // RGB and native decodes.
+    const rgb_cases = [_]codestream.LosslessOptions{
+        .{ .levels = 2, .block_width = 8, .block_height = 8 },
+        .{ .levels = 2, .block_width = 8, .block_height = 8, .tile_width = 16, .tile_height = 16 },
+        .{ .levels = 2, .high_throughput = true, .tile_width = 32, .tile_height = 32 },
+        .{ .levels = 2, .mct = .none, .block_width = 16, .block_height = 16 },
+        .{ .levels = 2, .mct = .none, .tile_width = 16, .tile_height = 32 },
+    };
+    for (rgb_cases) |options| {
+        var samples: [width * height * 3]u16 = undefined;
+        for (&samples, 0..) |*sample, index| {
+            const pixel = index / 3;
+            sample.* = @intCast(((pixel % width) * 5 + (pixel / width) * 7 + (index % 3) * 83 + (index * 7919) % 11) % 256);
+        }
+        const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = &samples };
+        const bytes = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(bytes);
+        lowerSizPrecisionForTest(bytes);
+
+        const tile = Window{ .x0 = 0, .y0 = 0, .width = @min(width, options.tile_width), .height = @min(height, options.tile_height) };
+        const Request = struct { options: codestream.DecodeOptions, window: Window };
+        const requests = [_]Request{
+            .{ .options = .{ .threads = 1 }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 4 }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 4, .reference_region = whole }, .window = .{ .x0 = 0, .y0 = 0, .width = width, .height = height } },
+            .{ .options = .{ .threads = 1, .reference_region = inside }, .window = .{ .x0 = inside.x0, .y0 = inside.y0, .width = inside.width, .height = inside.height } },
+            .{ .options = .{ .threads = 1, .tile_index = 0 }, .window = tile },
+        };
+        for (requests) |request| {
+            const window = request.window;
+            const expected = try allocator.alloc(u16, window.width * window.height * 3);
+            defer allocator.free(expected);
+            var leaving: usize = 0;
+            for (0..window.height) |row| {
+                for (0..window.width * 3) |position| {
+                    const sample = samples[((window.y0 + row) * width + window.x0) * 3 + position];
+                    expected[row * window.width * 3 + position] = @intCast(clampedLoweredSampleForTest(sample, 8));
+                    leaving += @intFromBool(sample < 64 or sample > 191);
+                }
+            }
+            try std.testing.expect(leaving > window.width);
+
+            var decoded = try codestream.decodeLosslessTemporaryWithOptions(allocator, bytes, request.options);
+            defer decoded.deinit();
+            try std.testing.expectEqual(window.width, decoded.width);
+            try std.testing.expectEqual(window.height, decoded.height);
+            try std.testing.expectEqual(@as(u8, 7), decoded.bit_depth);
+            try std.testing.expectEqualSlices(u16, expected, decoded.samples);
+
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, bytes, request.options, .{});
+            defer native.deinit();
+            for (native.planes, 0..) |plane, component| {
+                try std.testing.expectEqual(window.width * window.height, plane.samples.len);
+                for (plane.samples, 0..) |got, pixel| try std.testing.expectEqual(@as(i64, expected[pixel * 3 + component]), got);
             }
         }
     }

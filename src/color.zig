@@ -592,6 +592,16 @@ pub fn forwardNoTransform(allocator: std.mem.Allocator, rgb: image.RgbImage) !Rc
 }
 
 pub fn inverseNoTransform(allocator: std.mem.Allocator, planes: RctPlanes) !image.RgbImage {
+    return inverseNoTransformImpl(allocator, planes, false);
+}
+
+/// `inverseNoTransform` that clamps a sample outside the component range
+/// instead of refusing it, as `inverseRctSaturatedThreaded` does with RCT.
+pub fn inverseNoTransformSaturated(allocator: std.mem.Allocator, planes: RctPlanes) !image.RgbImage {
+    return inverseNoTransformImpl(allocator, planes, true);
+}
+
+fn inverseNoTransformImpl(allocator: std.mem.Allocator, planes: RctPlanes, comptime saturate: bool) !image.RgbImage {
     const pixels = try validatePixelPlanes(i32, planes, 3);
     const sample_count = try std.math.mul(usize, pixels, 3);
     const max_sample_value = try maxSample(planes.bit_depth);
@@ -604,10 +614,29 @@ pub fn inverseNoTransform(allocator: std.mem.Allocator, planes: RctPlanes) !imag
     const plane1 = planes.planes[1];
     const plane2 = planes.planes[2];
     var i: usize = 0;
+    if (saturate) {
+        // The decoder runs this on every untransformed RGB image, so it is
+        // in the vector form of the inverse RCT.
+        const zero: RctVector = @splat(0);
+        const max: RctVector = @splat(max_sample_value);
+        const shift: RctVector = @splat(level_shift);
+        while (i + rct_lanes <= pixels) : (i += rct_lanes) {
+            const c0 = @as(RctVector, plane0[i..][0..rct_lanes].*) + shift;
+            const c1 = @as(RctVector, plane1[i..][0..rct_lanes].*) + shift;
+            const c2 = @as(RctVector, plane2[i..][0..rct_lanes].*) + shift;
+            storeRgbVector(samples, i, @max(@min(c0, max), zero), @max(@min(c1, max), zero), @max(@min(c2, max), zero));
+        }
+    }
     while (i < pixels) : (i += 1) {
         const c0 = plane0[i] + level_shift;
         const c1 = plane1[i] + level_shift;
         const c2 = plane2[i] + level_shift;
+        if (saturate) {
+            samples[i * 3] = @intCast(std.math.clamp(c0, 0, max_sample_value));
+            samples[i * 3 + 1] = @intCast(std.math.clamp(c1, 0, max_sample_value));
+            samples[i * 3 + 2] = @intCast(std.math.clamp(c2, 0, max_sample_value));
+            continue;
+        }
         if (c0 < 0 or c1 < 0 or c2 < 0 or
             c0 > max_sample_value or c1 > max_sample_value or c2 > max_sample_value)
         {
@@ -891,11 +920,28 @@ pub fn inverseRctThreaded(
     };
 }
 
+/// `inverseRctRange` that clamps a sample outside the range instead of
+/// refusing it, in the same vector form: the decoder runs this on every
+/// reversible RGB image, so it must cost a valid stream no more than the
+/// check did.
 fn inverseRctSaturatedRange(samples: anytype, planes: RctPlanes, begin: usize, end: usize, max_sample: i32, level_shift: i32) void {
+    const zero: RctVector = @splat(0);
+    const max: RctVector = @splat(max_sample);
+    const shift_vec: RctVector = @splat(level_shift);
     const y_plane = planes.planes[0];
     const cb_plane = planes.planes[1];
     const cr_plane = planes.planes[2];
-    for (begin..end) |pixel| {
+    var i: usize = begin;
+    while (i + rct_lanes <= end) : (i += rct_lanes) {
+        const y: RctVector = @as(RctVector, y_plane[i..][0..rct_lanes].*) + shift_vec;
+        const cb: RctVector = cb_plane[i..][0..rct_lanes].*;
+        const cr: RctVector = cr_plane[i..][0..rct_lanes].*;
+        const g = y - floorQuarterVector(cb + cr);
+        const r = cr + g;
+        const b = cb + g;
+        storeRgbVector(samples, i, @max(@min(r, max), zero), @max(@min(g, max), zero), @max(@min(b, max), zero));
+    }
+    for (i..end) |pixel| {
         const g = y_plane[pixel] + level_shift - floorQuarter(cb_plane[pixel] + cr_plane[pixel]);
         const r = cr_plane[pixel] + g;
         const b = cb_plane[pixel] + g;

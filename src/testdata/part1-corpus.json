@@ -3776,15 +3776,15 @@
         "redistribution": "JP2 committed; producer application not redistributed",
         "command": "magick -seed 7 -size 96x80 plasma:fractal -depth 8 -type TrueColor src.png; grk_compress -i src.png -o src/testdata/grok-roi-shift-below-bitplanes.jp2 -R c=0,U=6 -t 32,32"
       },
-      "oracle": "fail-closed: the inverse RCT of a complete decode meets samples outside the component range and refuses. The references disagree with each other on this file (Kakadu differs from the source on 40 percent of samples, OpenJPEG and Grok on 91 percent, Kakadu from OpenJPEG on 64 percent). The same request with shift 9 or 12 decodes exactly everywhere, and with shift 6 but no MCT z2000 equals Kakadu exactly",
+      "oracle": "clamped decode equal to Kakadu 8.4.1 on every sample: the inverse RCT of the complete decode leaves the component range and the samples are clamped, as the references clamp them. The references disagree with each other on this file (Kakadu differs from the source on 40 percent of samples, OpenJPEG and Grok on 91 percent, Kakadu from OpenJPEG and Grok on 64 percent). Until 2026-12-25 this entry was fail-closed (SampleOutOfRange). The same request with shift 9 or 12 decodes exactly everywhere",
       "features": [
         "jp2-core-container",
         "tiles-and-tile-parts",
         "reversible-53",
         "roi-rgn-maxshift"
       ],
-      "expectation": "fail_closed",
-      "expected_error": "SampleOutOfRange"
+      "expectation": "decode_pass",
+      "expected_native_sha256": "1734476c9060a7ade82b6282a0965202557ecf782aa96759df6e6740e9724db9"
     },
     {
       "id": "z2000-eph-after-body",

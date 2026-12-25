@@ -424,15 +424,14 @@ Primary public functions:
   describing the window on the absolute reduced component grid; a window
   collapsed by subsampling or reduction reports `width` and `height` as zero
   together. Native decode converts `i32` coefficients into level-shifted,
-  range-checked `i64` samples on the way out, so windows are materialized per
+  range-clamped `i64` samples on the way out, so windows are materialized per
   tile rather than borrowed from a tile raster; the buffers are tile-sized. That
-  conversion also enforces the declared sample range — an exact decode fails
-  closed, a lossy one clamps — so each window carries the guarantee
-  `validateSamples` gives the whole-plane shape. A decode is exact only when
-  it is reversible, at full resolution with every layer, and every code block
-  provably carries all its coding passes (3 per encoded bitplane, less 2);
-  irreversible, reduced, layer-limited, region-selected, and encoder-truncated
-  decodes are lossy. A single-tile stream
+  conversion also enforces the declared sample range by clamping to it, on
+  every decode and for every request, so each window carries the guarantee
+  `validateSamples` gives the whole-plane shape. No decode refuses a stream
+  for a sample outside its component's range: a complete reversible decode
+  clamps it as a lossy one does, and as Kakadu, Grok, and OpenJPEG do. A
+  single-tile stream
   is reported as one region
 - `NativeSamplePlanes.encodeRawPlanar(allocator)` /
   `decodeNativeRawPlanar(allocator, bytes, limits)` — serialize or parse the
