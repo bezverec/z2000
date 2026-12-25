@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const batch = @import("batch.zig");
 const cli_dispatch = @import("cli_dispatch.zig");
 const convert = @import("convert.zig");
@@ -41703,20 +41704,40 @@ fn FailingBandSinkForTest(comptime Inner: type) type {
     };
 }
 
-test "a streamed TIFF that is not completed is removed" {
+/// Counts what a directory holds, so that a test sees a temporary file a
+/// writer left behind whatever its name is.
+fn directoryEntryCountForTest(io: std.Io, directory: []const u8) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |_| count += 1;
+    return count;
+}
+
+fn expectFileBytesForTest(io: std.Io, path: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+}
+
+test "a streamed TIFF takes its name only when it is complete" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var path_buffers: [2][160]u8 = undefined;
+    var path_buffers: [3][160]u8 = undefined;
     const directory = try std.fmt.bufPrint(&path_buffers[0], ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/unfinished.tif", .{directory});
+    const path = try std.fmt.bufPrint(&path_buffers[1], "{s}/streamed.tif", .{directory});
+    const other_path = try std.fmt.bufPrint(&path_buffers[2], "{s}/other-name.tif", .{directory});
 
-    // A streaming writer creates the file with its header and appends rows
-    // as they come. When the decode behind it failed after that, the header
-    // and the rows so far stayed on disk as the command's output: 140 bytes
-    // of a TIFF that declares an image it does not hold. The writers now
-    // remove the file unless `finish` completed it.
+    // A streaming writer has rows on disk before the decode behind it is
+    // known to succeed. It used to put them under the destination's name: a
+    // failed decode left a TIFF header that declares an image it does not
+    // hold, and an earlier file of that name was gone from the first row
+    // on. The rows now go to a temporary file next to the destination.
     const width = 4;
     const height = 3;
     const rgb_row = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
@@ -41724,66 +41745,168 @@ test "a streamed TIFF that is not completed is removed" {
     const alpha_row = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     const profile = [_]u8{ 1, 2, 3, 4 };
 
+    // Nothing under the destination's name while rows arrive, and nothing
+    // at all after a writer that was not completed.
     for ([_]usize{ 0, 1, 2 }) |rows| {
         {
             var writer = try tiff.RgbBandWriter.init(io, allocator, path, width, height, 8, &profile);
             defer writer.deinit();
-            try std.Io.Dir.cwd().access(io, path, .{});
             for (0..rows) |_| try writer.writeRows(&rgb_row);
+            try expectNoFileForTest(io, path);
+            try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
             // Too few rows: `finish` fails and completes nothing.
             try std.testing.expectError(tiff.TiffError.InvalidTagValue, writer.finish());
-            try std.Io.Dir.cwd().access(io, path, .{});
+            try expectNoFileForTest(io, path);
         }
-        try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 0), try directoryEntryCountForTest(io, directory));
         {
             var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
             defer writer.deinit();
             for (0..rows) |_| try writer.writeRows(&gray_row);
+            try expectNoFileForTest(io, path);
         }
-        try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 0), try directoryEntryCountForTest(io, directory));
         {
             var writer = try tiff.AlphaBandWriter.init(io, allocator, path, width, height, 8, .rgb, .unassociated, false, null);
             defer writer.deinit();
             for (0..rows) |_| try writer.writeRows(&alpha_row);
+            try expectNoFileForTest(io, path);
         }
-        try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 0), try directoryEntryCountForTest(io, directory));
     }
 
-    // A completed file stays, whether or not `deinit` follows.
+    // A completed image has the name, and only it is in the directory.
     {
         var writer = try tiff.RgbBandWriter.init(io, allocator, path, width, height, 8, &profile);
         defer writer.deinit();
         for (0..height) |_| try writer.writeRows(&rgb_row);
+        try expectNoFileForTest(io, path);
         try writer.finish();
+        try cwd.access(io, path, .{});
+        try std.testing.expectError(tiff.TiffError.InvalidTagValue, writer.finish());
     }
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    const rgb_bytes = try cwd.readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(rgb_bytes);
     {
         var reread = try tiff.read(io, allocator, path);
         defer reread.deinit();
         try std.testing.expectEqual(@as(usize, width), reread.rgb.width);
         try std.testing.expectEqual(@as(usize, height), reread.rgb.height);
     }
+
+    // An earlier file of that name is whole while a later image is written
+    // and after that image failed, through each of the three writers.
+    {
+        var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+        defer writer.deinit();
+        try writer.writeRows(&gray_row);
+        try expectFileBytesForTest(io, path, rgb_bytes);
+        try std.testing.expectEqual(@as(usize, 2), try directoryEntryCountForTest(io, directory));
+    }
+    try expectFileBytesForTest(io, path, rgb_bytes);
+    {
+        var writer = try tiff.AlphaBandWriter.init(io, allocator, path, width, height, 8, .rgb, .unassociated, false, null);
+        defer writer.deinit();
+        for (0..height) |_| try writer.writeRows(&alpha_row);
+        try expectFileBytesForTest(io, path, rgb_bytes);
+    }
+    try expectFileBytesForTest(io, path, rgb_bytes);
+    {
+        var writer = try tiff.RgbBandWriter.init(io, allocator, path, width, height, 8, null);
+        defer writer.deinit();
+        try writer.writeRows(&rgb_row);
+        try std.testing.expectError(tiff.TiffError.InvalidTagValue, writer.finish());
+    }
+    try expectFileBytesForTest(io, path, rgb_bytes);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+
+    // A completed later image replaces it.
     {
         var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
         defer writer.deinit();
         for (0..height) |_| try writer.writeRows(&gray_row);
+        try expectFileBytesForTest(io, path, rgb_bytes);
         try writer.finish();
     }
-    try std.Io.Dir.cwd().access(io, path, .{});
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    const gray_bytes = try cwd.readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(gray_bytes);
+    try std.testing.expect(!std.mem.eql(u8, rgb_bytes, gray_bytes));
+    {
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqual(@as(usize, width), reread.grayscale.width);
+    }
     {
         var writer = try tiff.AlphaBandWriter.init(io, allocator, path, width, height, 8, .rgb, .unassociated, false, null);
         defer writer.deinit();
         for (0..height) |_| try writer.writeRows(&alpha_row);
         try writer.finish();
     }
-    try std.Io.Dir.cwd().access(io, path, .{});
-    // A later conversion to the same path that fails removes what it
-    // truncated: the earlier image is gone either way.
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
     {
-        var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
-        defer writer.deinit();
-        try writer.writeRows(&gray_row);
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqual(@as(usize, width), reread.alpha.width);
     }
-    try expectNoFileForTest(io, path);
+
+    // A file with a second name is one file under both. Replacing one name
+    // would leave the other with the earlier image, so such a file is
+    // rewritten in place, as every destination used to be.
+    hard_link: {
+        try cwd.writeFile(io, .{ .sub_path = path, .data = rgb_bytes });
+        cwd.hardLink(path, cwd, other_path, io, .{}) catch break :hard_link;
+        {
+            var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+            defer writer.deinit();
+            for (0..height) |_| try writer.writeRows(&gray_row);
+            try writer.finish();
+        }
+        try expectFileBytesForTest(io, path, gray_bytes);
+        try expectFileBytesForTest(io, other_path, gray_bytes);
+        try std.testing.expectEqual(@as(usize, 2), try directoryEntryCountForTest(io, directory));
+        // In place there is no earlier image to keep: the unfinished file
+        // loses the destination's name.
+        {
+            var writer = try tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null);
+            defer writer.deinit();
+            try writer.writeRows(&gray_row);
+        }
+        try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+        try cwd.deleteFile(io, other_path);
+    }
+
+    // A destination that cannot be written is refused when the writer is
+    // made, as it was: a directory, and a read-only file, which a rename
+    // would have replaced.
+    cwd.deleteFile(io, path) catch {};
+    try cwd.createDir(io, path, .default_dir);
+    try std.testing.expectError(
+        error.IsDir,
+        tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null),
+    );
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    try cwd.deleteDir(io, path);
+    if (builtin.os.tag == .windows) {
+        try cwd.writeFile(io, .{ .sub_path = path, .data = rgb_bytes });
+        {
+            // Through the handle: the library sets no attributes by name on
+            // Windows, and its `setReadOnly` does not compile in Zig 0.17.1.
+            const file = try cwd.openFile(io, path, .{ .mode = .read_write });
+            defer file.close(io);
+            const writable = (try file.stat(io)).permissions;
+            // FILE_ATTRIBUTE_READONLY
+            try file.setPermissions(io, @fromBackingInt(@intCast(@backingInt(writable) | 0x1)));
+        }
+        try std.testing.expectError(
+            error.AccessDenied,
+            tiff.GrayBandWriter.init(io, allocator, path, width, height, 8, false, null),
+        );
+        try expectFileBytesForTest(io, path, rgb_bytes);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    }
 }
 
 test "a conversion that fails after its first rows leaves no TIFF" {
@@ -41821,10 +41944,12 @@ test "a conversion that fails after its first rows leaves no TIFF" {
                 codestream.decodeLosslessPlanarUpsampledToSink(allocator, encoded, .{ .threads = 1 }, &failing),
             );
             try std.testing.expectEqual(fail_at_band, failing.bands);
-            // The file is there until the sink is released.
-            try std.Io.Dir.cwd().access(io, path, .{});
-            sink.deinit();
+            // The rows so far are in a temporary file, which goes with
+            // the sink.
             try expectNoFileForTest(io, path);
+            try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+            sink.deinit();
+            try std.testing.expectEqual(@as(usize, 0), try directoryEntryCountForTest(io, directory));
         }
         // The same decode left alone completes the file.
         var sink = tiff.RgbBandSink{ .io = io, .allocator = allocator, .path = path, .bit_depth = 8 };
@@ -41862,13 +41987,19 @@ test "a conversion that fails after its first rows leaves no TIFF" {
             codestream.decodeLosslessPlanarBandsToSink(allocator, encoded, .{ .threads = 1 }, &failing),
         );
         try std.testing.expectEqual(@as(usize, 2), failing.bands);
+        // The RGB image completed above has the name, and keeps it.
+        try std.testing.expectEqual(@as(usize, 2), try directoryEntryCountForTest(io, directory));
         sink.deinit();
-        try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+        var reread = try tiff.read(io, allocator, path);
+        defer reread.deinit();
+        try std.testing.expectEqual(@as(usize, 40), reread.rgb.width);
     }
 
     // The command's own path: a Kakadu 4:2:0 JP2 of four tiles whose last
-    // tile-part is damaged. The conversion opens the output and then fails,
-    // and used to leave the opened file behind.
+    // tile-part is damaged. The conversion opens the output and then fails.
+    // It used to leave the opened file behind, in place of whatever had the
+    // name before.
     const intact = @embedFile("testdata/kakadu-rpcl-420-multitile.jp2");
     const damaged = try allocator.dupe(u8, intact);
     defer allocator.free(damaged);
@@ -41886,16 +42017,34 @@ test "a conversion that fails after its first rows leaves no TIFF" {
         );
         try std.testing.expectEqual(@as(usize, 1), probe.begun);
     }
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
     for ([_]u8{ 1, 8 }) |threads| {
         try std.testing.expectError(
             codestream.CodestreamError.InvalidCodestream,
             convert.jp2ToTiff(io, allocator, damaged, path, .{ .threads = threads }, false, false),
         );
         try expectNoFileForTest(io, path);
+        try std.testing.expectEqual(@as(usize, 0), try directoryEntryCountForTest(io, directory));
     }
     const result = try convert.jp2ToTiff(io, allocator, intact, path, .{ .threads = 1 }, false, false);
     try std.testing.expect(result.streamed);
-    try std.Io.Dir.cwd().access(io, path, .{});
+    const converted = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(converted);
+    // With an image of that name already there, the failed conversion
+    // leaves it as it was, and a successful one writes the same bytes again.
+    for ([_]u8{ 1, 8 }) |threads| {
+        try std.testing.expectError(
+            codestream.CodestreamError.InvalidCodestream,
+            convert.jp2ToTiff(io, allocator, damaged, path, .{ .threads = threads }, false, false),
+        );
+        try expectFileBytesForTest(io, path, converted);
+        try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    }
+    _ = try convert.jp2ToTiff(io, allocator, intact, path, .{ .threads = 8, .resolution_reduction = 1 }, false, false);
+    try std.testing.expectEqual(@as(usize, 1), try directoryEntryCountForTest(io, directory));
+    const reduced = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(reduced);
+    try std.testing.expect(reduced.len < converted.len);
 }
 
 const BeginCountingBandSinkForTest = struct {

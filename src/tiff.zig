@@ -377,16 +377,160 @@ pub fn writeRgbThreaded(io: std.Io, allocator: std.mem.Allocator, rgb: image.Rgb
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
 }
 
-/// Closes and removes an output file that a streaming writer did not
-/// complete: a decode that failed after the first rows, or a write that
-/// failed. What is on disk then has a TIFF header and too few rows, and
-/// nothing after a failed command should look like its result. The writer
-/// created or truncated the file itself, so nothing of another origin is
-/// lost. A failure to remove it is not reported: the error that led here is.
-fn discardUnfinishedFile(io: std.Io, file: std.Io.File, path: []const u8) void {
-    file.close(io);
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
-}
+/// The file a streaming writer fills. Rows reach it as they are decoded, so
+/// a decode that fails later has written by then. To keep that away from
+/// the destination, the file is created next to it under a temporary name,
+/// `<path>.<8 hex digits>.tmp`, and takes the destination's name only when
+/// the image is complete. Until then an earlier file of that name is as it
+/// was, and after a failure it still is.
+///
+/// Replacing a name is not the same as rewriting a file, so the destination
+/// is written in place, as every destination used to be, where the
+/// difference would show: when it is not a regular file (a device such as
+/// `NUL` or `/dev/null`, a pipe, a symbolic link), when the file has other
+/// hard links, and when no file can be created next to it. A complete image
+/// whose temporary file cannot take the destination's name is copied over
+/// the destination. In place there is no earlier content to return to after
+/// a failure; a regular file is then removed, so that nothing under the
+/// destination's name looks like a result, and anything else is left alone.
+const OutputFile = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    /// Borrowed from the caller until `commit` or `discard`.
+    path: []const u8,
+    /// Owned. Empty when the destination is written in place.
+    temporary_path: []u8,
+    open: bool,
+    /// What `discard` removes.
+    unfinished: enum { temporary, destination, nothing },
+
+    const Plan = enum { temporary, in_place, in_place_kept };
+
+    fn create(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !OutputFile {
+        const cwd = std.Io.Dir.cwd();
+        const plan: Plan = plan: {
+            const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => break :plan .temporary,
+                // Opening the destination reports what is wrong with it.
+                else => break :plan .in_place_kept,
+            };
+            if (stat.kind != .file) break :plan .in_place_kept;
+            if (stat.nlink > 1) break :plan .in_place;
+            // A rename replaces a file that cannot be opened for writing:
+            // one that is read-only, or held by another program. Rewriting
+            // it in place was refused, and so is replacing it, before any
+            // row is decoded and not after the last.
+            const probe = try cwd.openFile(io, path, .{ .mode = .write_only });
+            probe.close(io);
+            break :plan .temporary;
+        };
+
+        if (plan == .temporary) temporary: {
+            for (0..8) |_| {
+                var random: [4]u8 = undefined;
+                io.random(&random);
+                const temporary_path = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}.{x:0>8}.tmp",
+                    .{ path, std.mem.readInt(u32, &random, .little) },
+                );
+                const file = cwd.createFile(io, temporary_path, .{ .exclusive = true }) catch |err| {
+                    allocator.free(temporary_path);
+                    switch (err) {
+                        error.PathAlreadyExists => continue,
+                        // No file can be made next to the destination: a
+                        // directory that only lets its files be rewritten,
+                        // a name too long with the suffix.
+                        else => break :temporary,
+                    }
+                };
+                return .{
+                    .io = io,
+                    .allocator = allocator,
+                    .file = file,
+                    .path = path,
+                    .temporary_path = temporary_path,
+                    .open = true,
+                    .unfinished = .temporary,
+                };
+            }
+        }
+
+        const file = try cwd.createFile(io, path, .{ .truncate = true });
+        return .{
+            .io = io,
+            .allocator = allocator,
+            .file = file,
+            .path = path,
+            .temporary_path = &.{},
+            .open = true,
+            .unfinished = if (plan == .in_place_kept) .nothing else .destination,
+        };
+    }
+
+    /// Closes the complete file and gives it the destination's name. After
+    /// an error the caller still owes `discard`.
+    fn commit(self: *OutputFile) !void {
+        self.file.close(self.io);
+        self.open = false;
+        if (self.unfinished == .temporary) {
+            const cwd = std.Io.Dir.cwd();
+            cwd.rename(self.temporary_path, cwd, self.path, self.io) catch {
+                // The name cannot be replaced. On Windows that is an
+                // earlier file another program holds open, a viewer
+                // showing it: such a file can be rewritten and not
+                // replaced. Rewriting it is what was done before, and the
+                // image to write is complete by now.
+                try self.copyToDestination();
+                cwd.deleteFile(self.io, self.temporary_path) catch {};
+            };
+        }
+        self.unfinished = .nothing;
+        self.allocator.free(self.temporary_path);
+        self.temporary_path = &.{};
+    }
+
+    fn copyToDestination(self: *OutputFile) !void {
+        const cwd = std.Io.Dir.cwd();
+        const source = try cwd.openFile(self.io, self.temporary_path, .{});
+        defer source.close(self.io);
+        const destination = try cwd.createFile(self.io, self.path, .{ .truncate = true });
+        // From here the earlier content is gone, and a destination that
+        // does not get all of the image is removed like one written in
+        // place.
+        errdefer cwd.deleteFile(self.io, self.path) catch {};
+        defer destination.close(self.io);
+        const buffer = try self.allocator.alloc(u8, 1 << 20);
+        defer self.allocator.free(buffer);
+        var offset: u64 = 0;
+        while (true) {
+            const count = try source.readPositionalAll(self.io, buffer, offset);
+            try destination.writeStreamingAll(self.io, buffer[0..count]);
+            offset += count;
+            if (count < buffer.len) break;
+        }
+    }
+
+    /// Closes and removes what was not completed. A failure to remove it is
+    /// not reported: the error that led here is. Does nothing after a
+    /// successful `commit` or a second time.
+    fn discard(self: *OutputFile) void {
+        if (self.open) {
+            self.file.close(self.io);
+            self.open = false;
+        }
+        const cwd = std.Io.Dir.cwd();
+        switch (self.unfinished) {
+            .temporary => cwd.deleteFile(self.io, self.temporary_path) catch {},
+            .destination => cwd.deleteFile(self.io, self.path) catch {},
+            .nothing => {},
+        }
+        self.unfinished = .nothing;
+        self.allocator.free(self.temporary_path);
+        self.temporary_path = &.{};
+    }
+};
 
 /// Streaming chunky RGB TIFF writer. The header, IFD, and BitsPerSample array
 /// are emitted from the declared geometry, then complete rows are appended as
@@ -396,9 +540,9 @@ fn discardUnfinishedFile(io: std.Io, file: std.Io.File, path: []const u8) void {
 pub const RgbBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    file: std.Io.File,
-    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
-    path: []const u8,
+    /// Holds the caller's `path`, which stays valid until `finish` or
+    /// `deinit`.
+    output: OutputFile,
     layout: RgbLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -430,14 +574,13 @@ pub const RgbBandWriter = struct {
         try layout.appendPrefix(allocator, &prefix);
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer discardUnfinishedFile(io, file, path);
-        try file.writeStreamingAll(io, prefix.items);
+        var output = try OutputFile.create(io, allocator, path);
+        errdefer output.discard();
+        try output.file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
-            .file = file,
-            .path = path,
+            .output = output,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -461,7 +604,7 @@ pub const RgbBandWriter = struct {
         serializeRasterLe(self.raster.items, samples, row_samples, self.layout.bit_depth) catch |err| switch (err) {
             error.InvalidTagValue => return TiffError.InvalidTagValue,
         };
-        try self.file.writeStreamingAll(self.io, self.raster.items);
+        try self.output.file.writeStreamingAll(self.io, self.raster.items);
         self.rows_written += rows;
     }
 
@@ -476,28 +619,33 @@ pub const RgbBandWriter = struct {
         if (try std.math.add(usize, self.rows_written, rows) > self.layout.height) {
             return TiffError.InvalidTagValue;
         }
-        try self.file.writeStreamingAll(self.io, bytes);
+        try self.output.file.writeStreamingAll(self.io, bytes);
         self.rows_written += rows;
     }
 
-    /// Appends the ICC profile and closes the file. Fails closed unless exactly
-    /// the declared number of rows was written.
+    /// Appends the ICC profile, closes the file, and gives it the
+    /// destination's name. Fails closed unless exactly the declared number of
+    /// rows was written.
     pub fn finish(self: *RgbBandWriter) !void {
         if (self.finished) return TiffError.InvalidTagValue;
         if (self.rows_written != self.layout.height) return TiffError.InvalidTagValue;
-        if (self.icc_profile) |profile| try self.file.writeStreamingAll(self.io, profile);
+        if (self.icc_profile) |profile| try self.output.file.writeStreamingAll(self.io, profile);
+        // Whether or not the file gets its name, nothing more is written.
         self.finished = true;
-        self.file.close(self.io);
+        self.output.commit() catch |err| {
+            self.output.discard();
+            return err;
+        };
         self.raster.deinit(self.allocator);
         self.raster = .empty;
     }
 
-    /// Safe to call after `finish`. Without it the image is incomplete, and
-    /// the file is closed and removed.
+    /// Safe to call after `finish`. Without it the image is incomplete: what
+    /// was written is removed and the destination is as it was.
     pub fn deinit(self: *RgbBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            discardUnfinishedFile(self.io, self.file, self.path);
+            self.output.discard();
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;
@@ -686,9 +834,9 @@ pub fn writeGray(io: std.Io, allocator: std.mem.Allocator, gray: image.GrayImage
 pub const GrayBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    file: std.Io.File,
-    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
-    path: []const u8,
+    /// Holds the caller's `path`, which stays valid until `finish` or
+    /// `deinit`.
+    output: OutputFile,
     layout: GrayLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -722,14 +870,13 @@ pub const GrayBandWriter = struct {
         try layout.appendPrefix(allocator, &prefix);
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer discardUnfinishedFile(io, file, path);
-        try file.writeStreamingAll(io, prefix.items);
+        var output = try OutputFile.create(io, allocator, path);
+        errdefer output.discard();
+        try output.file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
-            .file = file,
-            .path = path,
+            .output = output,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -751,26 +898,30 @@ pub const GrayBandWriter = struct {
         serializeRasterLe(self.raster.items, samples, row_samples, self.layout.bit_depth) catch |err| switch (err) {
             error.InvalidTagValue => return TiffError.InvalidTagValue,
         };
-        try self.file.writeStreamingAll(self.io, self.raster.items);
+        try self.output.file.writeStreamingAll(self.io, self.raster.items);
         self.rows_written += rows;
     }
 
     pub fn finish(self: *GrayBandWriter) !void {
         if (self.finished) return TiffError.InvalidTagValue;
         if (self.rows_written != self.layout.height) return TiffError.InvalidTagValue;
-        if (self.icc_profile) |profile| try self.file.writeStreamingAll(self.io, profile);
+        if (self.icc_profile) |profile| try self.output.file.writeStreamingAll(self.io, profile);
+        // Whether or not the file gets its name, nothing more is written.
         self.finished = true;
-        self.file.close(self.io);
+        self.output.commit() catch |err| {
+            self.output.discard();
+            return err;
+        };
         self.raster.deinit(self.allocator);
         self.raster = .empty;
     }
 
-    /// Safe to call after `finish`. Without it the image is incomplete, and
-    /// the file is closed and removed.
+    /// Safe to call after `finish`. Without it the image is incomplete: what
+    /// was written is removed and the destination is as it was.
     pub fn deinit(self: *GrayBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            discardUnfinishedFile(self.io, self.file, self.path);
+            self.output.discard();
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;
@@ -976,9 +1127,9 @@ pub fn writeAlpha(io: std.Io, allocator: std.mem.Allocator, alpha: AlphaImage, p
 pub const AlphaBandWriter = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    file: std.Io.File,
-    /// Borrowed from the caller, who keeps it until `finish` or `deinit`.
-    path: []const u8,
+    /// Holds the caller's `path`, which stays valid until `finish` or
+    /// `deinit`.
+    output: OutputFile,
     layout: AlphaLayout,
     icc_profile: ?[]const u8,
     raster: std.ArrayList(u8),
@@ -1016,14 +1167,13 @@ pub const AlphaBandWriter = struct {
         try layout.appendPrefix(allocator, &prefix);
         std.debug.assert(prefix.items.len == layout.raster_offset);
 
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        errdefer discardUnfinishedFile(io, file, path);
-        try file.writeStreamingAll(io, prefix.items);
+        var output = try OutputFile.create(io, allocator, path);
+        errdefer output.discard();
+        try output.file.writeStreamingAll(io, prefix.items);
         return .{
             .io = io,
             .allocator = allocator,
-            .file = file,
-            .path = path,
+            .output = output,
             .layout = layout,
             .icc_profile = icc_profile,
             .raster = .empty,
@@ -1045,26 +1195,30 @@ pub const AlphaBandWriter = struct {
         serializeRasterLe(self.raster.items, samples, row_samples, self.layout.bit_depth) catch |err| switch (err) {
             error.InvalidTagValue => return TiffError.InvalidTagValue,
         };
-        try self.file.writeStreamingAll(self.io, self.raster.items);
+        try self.output.file.writeStreamingAll(self.io, self.raster.items);
         self.rows_written += rows;
     }
 
     pub fn finish(self: *AlphaBandWriter) !void {
         if (self.finished) return TiffError.InvalidTagValue;
         if (self.rows_written != self.layout.height) return TiffError.InvalidTagValue;
-        if (self.icc_profile) |profile| try self.file.writeStreamingAll(self.io, profile);
+        if (self.icc_profile) |profile| try self.output.file.writeStreamingAll(self.io, profile);
+        // Whether or not the file gets its name, nothing more is written.
         self.finished = true;
-        self.file.close(self.io);
+        self.output.commit() catch |err| {
+            self.output.discard();
+            return err;
+        };
         self.raster.deinit(self.allocator);
         self.raster = .empty;
     }
 
-    /// Safe to call after `finish`. Without it the image is incomplete, and
-    /// the file is closed and removed.
+    /// Safe to call after `finish`. Without it the image is incomplete: what
+    /// was written is removed and the destination is as it was.
     pub fn deinit(self: *AlphaBandWriter) void {
         if (!self.finished) {
             self.finished = true;
-            discardUnfinishedFile(self.io, self.file, self.path);
+            self.output.discard();
         }
         self.raster.deinit(self.allocator);
         self.raster = .empty;

@@ -5,6 +5,64 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Streamed TIFF Takes Its Name When It Is Complete (0.3.0 line)
+
+- The streaming TIFF writers put their rows under the output's name as
+  they were decoded. From the first row on, an earlier file of that name
+  was gone, whether or not the conversion then succeeded; since the
+  previous entry a failed conversion removed the fragment, and with it
+  the name.
+- `tiff.RgbBandWriter`, `GrayBandWriter`, and `AlphaBandWriter` now write
+  to a temporary file next to the destination,
+  `<output>.<8 hex digits>.tmp`, and rename it over the destination in
+  `finish`. Until then the earlier file is untouched, and after a failed
+  `decode-temp-jp2` it still is; without an earlier file a failure leaves
+  nothing, as before. A process that is killed leaves the temporary file,
+  not a fragment under the output's name.
+- Replacing a name is not rewriting a file, so the destination is still
+  written in place where the difference would show: when it is not a
+  regular file (`NUL`, `/dev/null`, a pipe, a symbolic link), when it has
+  other hard links (both names keep showing one file), and when no file
+  can be created next to it. A read-only earlier file is refused before
+  anything is decoded, as it was; a rename alone would have replaced it.
+  An earlier file that another program holds open can be rewritten on
+  Windows and not replaced: the complete image is then copied over it.
+- Corrected with it: the previous entry removed an unfinished destination
+  whatever it was. A failed conversion into a device or a link now leaves
+  it alone.
+- Not changed: the commands that write their whole output in one call
+  after the work succeeded (`writeRgb`, `writeGray`, `writeAlpha`, the
+  encoders) still write in place, so an error of that one write can leave
+  a fragment. A replaced file is a new file: attributes and permissions
+  set on the earlier one do not carry over.
+- Cost: the rename, about 0.5 ms per conversion on this host and 1 ms
+  over an existing file (10.1 against 9.7 ms and 10.8 against 9.6 ms for
+  a small image, best of 151 runs each way); nothing measurable on images
+  that take 50 ms or more.
+- `decode-temp-jp2` on intact and damaged copies of the 98 JP2 and JPH
+  files of the previous entry, each run once without and once with an
+  earlier file under the output's name, 2,416 runs against the previous
+  build: exit status and message are the same in every run, the 1,366
+  files of successful runs are identical, and no run leaves a second
+  file in the output directory. Of the 525 failed runs over an earlier
+  file, this build kept it in all; the previous one kept it in 435 (the
+  runs that failed before the output was opened) and removed it in 90.
+- Destinations checked with both builds on Windows: a read-only file and
+  a directory (refused with the same error, untouched), a missing
+  directory, `NUL`, a file with a second hard link (one file under both
+  names afterwards), and a file held open by another program (written;
+  after a failed decode the previous build left its 140-byte fragment
+  there, this one the earlier file). A symbolic link takes the same
+  branch as a device and was not run: this host does not grant them.
+- Tests: `a streamed TIFF takes its name only when it is complete`
+  replaces the previous entry's writer test (nothing under the name
+  while rows arrive, one temporary file that goes with an unfinished
+  writer, an earlier file byte for byte during and after a failed image,
+  replacement by a completed one, a hard-linked file, a directory, and
+  on Windows a read-only file); the conversion test also checks the earlier file and
+  the directory. The copy over a held file is covered by the command-line
+  run only.
+
 ### A Failed Conversion Leaves No Partial TIFF (0.3.0 line)
 
 - `decode-temp-jp2` writes grayscale, gray+alpha, RGBA, palette, and
@@ -19,12 +77,12 @@ entries are grouped by development milestone rather than semantic version.
   `finish`, and when writing the header fails. Every streaming path of
   the conversion goes through one of the three, so none leaves a file
   after an error. A completed file is not touched.
-- Not changed: the file is created, and an earlier file of that name
+- Not changed here: the file is created, and an earlier file of that name
   truncated, when the first rows are ready, so a conversion that then
   fails has replaced the earlier file with nothing where it used to
-  replace it with a fragment. Keeping the earlier file would take writing
-  under a temporary name and renaming at the end; the paths that write
-  the whole file at once already keep it.
+  replace it with a fragment. The entry above keeps the earlier file by
+  writing under a temporary name and renaming at the end; the paths that
+  write the whole file at once already kept it.
 - `decode-temp-jp2` on damaged copies of 98 JP2 and JPH files (the
   committed ones, the Kakadu sub-sampled ones of the previous entry, five
   3539x5120 images, five 768x640 images in 128x96 tiles), 1,710 runs

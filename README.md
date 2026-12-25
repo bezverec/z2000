@@ -594,8 +594,10 @@ Other commands:
   reduced sYCC conversion.
   Grayscale, gray+alpha, RGBA, palette, and subsampled RGB conversions are
   written band by band through a streaming TIFF writer, so peak memory is one
-  tile-row band rather than the whole raster plus the whole file. If the
-  decode fails after such a file was opened, the file is removed. A
+  tile-row band rather than the whole raster plus the whole file. The rows
+  go to a temporary file next to the output (`OUTPUT.<8 hex digits>.tmp`)
+  that takes the output's name when the image is complete, so a failed
+  decode leaves an earlier OUTPUT as it was, or no file. A
   full-resolution 8-bit RGB decode instead writes its samples straight into
   the TIFF file buffer (header and ICC room around them) and writes that
   buffer once; the bytes are identical either way.

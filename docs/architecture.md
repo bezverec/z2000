@@ -334,7 +334,9 @@ whole-image path, so the streamed file is byte-identical. One-, two-, and four-c
 same way through `tiff.GrayBandWriter` and `tiff.AlphaBandWriter`, and a palette
 stream is expanded per band into `tiff.RgbBandWriter` by an adapter above the
 TIFF layer, since the palette table is a container concern. Those conversions
-therefore stream. A full-resolution three-component RGB conversion mostly does
+therefore stream. A streamed file has rows on disk before the decode is known
+to succeed, so the writers fill a temporary file next to the destination and
+rename it in `finish`; a failed decode leaves the destination as it was. A full-resolution three-component RGB conversion mostly does
 not: an 8-bit one decodes through `DecodeOptions.rgb8_raster` straight into the
 TIFF file buffer (the colour transform writes the interleaved samples between
 room for the header and the ICC trailer) and writes it once, and a 16-bit one
