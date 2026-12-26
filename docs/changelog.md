@@ -3,7 +3,7 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
-## 0.3.0-rc.2 — 2026-12-25
+## 0.3.0-rc.2 — 2026-12-26
 
 The second candidate of the 0.3.0 line: regions, tiles, and reduced
 sizes decoded at their own cost, a codestream opened once for many
