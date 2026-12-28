@@ -104,9 +104,11 @@ should prefer a full clone so the default commit count remains meaningful.
   replaced rc.3, which ended quality layers at undecodable pass lengths;
   rc.3 replaced rc.2, which rejected Part 1 profile streams). The 0.3.0
   line, which adds HTJ2K, is developed on `main`; its candidates are
-  `v0.3.0-rc.1` and `v0.3.0-rc.2` (rc.2 carries rc.1's formats with
-  cheaper region, tile, and reduced decodes, decoder and writer fixes,
-  and API changes for library callers).
+  `v0.3.0-rc.1`, `v0.3.0-rc.2` (rc.1's formats with cheaper region,
+  tile, and reduced decodes, decoder and writer fixes, and API changes
+  for library callers), and `v0.3.0-rc.3` (rc.2 with the same cheaper
+  requests in the planar and native decodes and an opened codestream
+  for them).
 - Do not reset or hand-edit `BUILD`; it is derived from repository history.
 
 The `VERSION` file names the next release line during development. After a

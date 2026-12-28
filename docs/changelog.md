@@ -3,7 +3,13 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
-## Unreleased
+## 0.3.0-rc.3 — 2026-12-28
+
+The third candidate of the 0.3.0 line: the planar and native decodes
+take a region as a tile of its own and a reduction in planes of the
+reduced size, as the RGB decode has since rc.2, and an opened
+codestream answers planar and native requests;
+`docs/releases/v0.3.0-rc.3.md` summarises it.
 
 ### An Opened Codestream Answers Planar And Native Requests (0.3.0 line)
 
@@ -222,8 +228,6 @@ entries are grouped by development milestone rather than semantic version.
   | 512 window, reduction 2 | 62 to 28, 50 to 16 | 44 to 27, 35 to 16 | 16 to 12, 10 to 9 |
   | 64 window, reduction 1 | 76 to 26, 69 to 13 | 47 to 22, 40 to 12 | 24 to 17, 15 to 8 |
   | 2048 window, reduction 1 | 207 to 163, 107 to 71 | 217 to 194, 85 to 65 | 189 to 180, 82 to 74 |
-
-  The native decode has no view.
 
 ## 0.3.0-rc.2 — 2026-12-26
 
