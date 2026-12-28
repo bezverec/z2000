@@ -8231,17 +8231,34 @@ fn decodeStrictSingleTilePlanarMeasured(
         );
     }
     if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
-    var kept_planes: ?color.SamplePlanes = if (selection.isEmpty())
-        null
-    else
-        try decodeStrictPlanarFromBlockCatalogMeasured(
-            allocator,
-            kept_header,
-            kept_catalog.*,
-            options,
-            output_mode,
-            timings,
-        );
+    // With a region, the tile's part of it alone where that pays
+    // (`StrictWindowView.initPlanar`); `decoded_rect` is what the planes cover.
+    var decoded_rect = try strictImageReferenceRect(header);
+    var kept_planes: ?color.SamplePlanes = null;
+    if (!selection.isEmpty()) {
+        if (requested_region) |requested| {
+            const region = try decodeStrictPlanarRegionFromBlockCatalog(
+                allocator,
+                kept_header,
+                kept_catalog.*,
+                options,
+                output_mode,
+                timings,
+                requested,
+            );
+            kept_planes = region.planes;
+            decoded_rect = region.rect;
+        } else {
+            kept_planes = try decodeStrictPlanarFromBlockCatalogMeasured(
+                allocator,
+                kept_header,
+                kept_catalog.*,
+                options,
+                output_mode,
+                timings,
+            );
+        }
+    }
     var decoded = if (selection.kept_count == header.component_count)
         kept_planes.?
     else decoded: {
@@ -8251,6 +8268,7 @@ fn decodeStrictSingleTilePlanarMeasured(
             header,
             selection,
             kept_planes,
+            decoded_rect,
             options.resolution_reduction,
         );
     };
@@ -8261,7 +8279,7 @@ fn decodeStrictSingleTilePlanarMeasured(
             allocator,
             decoded,
             header,
-            try strictImageReferenceRect(header),
+            decoded_rect,
             requested,
             options.resolution_reduction,
         );
@@ -8272,11 +8290,14 @@ fn decodeStrictSingleTilePlanarMeasured(
 /// The planes of every component of a single-tile image, from the planes of
 /// the components that have samples at this resolution (`kept`, as
 /// `selection` numbers them). A component the selection set aside is empty.
+/// `rect` is the area of the reference grid the planes cover: the image, or
+/// a window view's part of it.
 fn strictSamplePlanesWithEmptyComponents(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     selection: StrictTileComponentSelection,
     kept: ?color.SamplePlanes,
+    rect: tile_grid.Rect,
     reduction: u8,
 ) !color.SamplePlanes {
     const count: usize = header.component_count;
@@ -8295,8 +8316,8 @@ fn strictSamplePlanesWithEmptyComponents(
     }
     var output = try color.SamplePlanes.initWithComponentLayouts(
         allocator,
-        try reducedGridLength(header.reference_x0, header.width, reduction),
-        try reducedGridLength(header.reference_y0, header.height, reduction),
+        try reducedGridLength(rect.x0, rect.width(), reduction),
+        try reducedGridLength(rect.y0, rect.height(), reduction),
         depths[0..count],
         widths[0..count],
         heights[0..count],
@@ -16944,18 +16965,36 @@ fn decodeStrictMultiTilePlanarToSink(
         }
         if (timings) |t| t.packet_catalog_ns += elapsedNs(catalog_start);
 
-        var tile_planes: ?color.SamplePlanes = if (selection.isEmpty())
-            null
-        else
-            try decodeStrictPlanarFromBlockCatalogMeasured(
-                allocator,
-                kept_header,
-                kept_catalog.*,
-                options,
-                output_mode,
-                timings,
-            );
+        // With a region, the tile's part of it alone where that pays
+        // (`StrictWindowView.initPlanar`); `tile_rect` is what the planes
+        // cover.
+        var tile_rect = tile.rect;
+        var tile_planes: ?color.SamplePlanes = null;
         defer if (tile_planes) |*planes| planes.deinit();
+        if (!selection.isEmpty()) {
+            if (window.pruningRect()) |requested| {
+                const region = try decodeStrictPlanarRegionFromBlockCatalog(
+                    allocator,
+                    kept_header,
+                    kept_catalog.*,
+                    options,
+                    output_mode,
+                    timings,
+                    requested,
+                );
+                tile_planes = region.planes;
+                tile_rect = region.rect;
+            } else {
+                tile_planes = try decodeStrictPlanarFromBlockCatalogMeasured(
+                    allocator,
+                    kept_header,
+                    kept_catalog.*,
+                    options,
+                    output_mode,
+                    timings,
+                );
+            }
+        }
 
         const overlap = referenceRectIntersection(tile.rect, window.reference_rect) orelse
             return CodestreamError.InvalidCodestream;
@@ -16978,10 +17017,10 @@ fn decodeStrictMultiTilePlanarToSink(
                 continue;
             };
             const kept_planes = tile_planes orelse return CodestreamError.InvalidCodestream;
-            const component_x0 = ceilDivU32(tile.rect.x0, xrsiz);
-            const component_y0 = ceilDivU32(tile.rect.y0, yrsiz);
-            const component_x1 = ceilDivU32(tile.rect.x1, xrsiz);
-            const component_y1 = ceilDivU32(tile.rect.y1, yrsiz);
+            const component_x0 = ceilDivU32(tile_rect.x0, xrsiz);
+            const component_y0 = ceilDivU32(tile_rect.y0, yrsiz);
+            const component_x1 = ceilDivU32(tile_rect.x1, xrsiz);
+            const component_y1 = ceilDivU32(tile_rect.y1, yrsiz);
             const output_component_x0 = ceilDivU32(window.reference_rect.x0, xrsiz);
             const output_component_y0 = ceilDivU32(window.reference_rect.y0, yrsiz);
             const overlap_component_x0 = ceilDivU32(overlap.x0, xrsiz);
@@ -20429,6 +20468,188 @@ const StrictWindowView = struct {
         };
     }
 
+    /// `init` for the decodes that return a plane per component: any number
+    /// of components, each on its own sampling grid. The view is an area of
+    /// the reference grid, and each component's part of it is the area's by
+    /// ceiling division, as a tile's is, so the planes of the view are cut
+    /// like a tile's (`cropStrictSamplePlanesToReferenceRect`). The area
+    /// holds the region itself and, of every component, the samples whose
+    /// bands hold what the region's synthesis reaches; a component's part is
+    /// then as large as `viewSpan` asks or larger, which keeps every lifting
+    /// step the region reads the tile's own.
+    ///
+    /// Null also when the region has no sample of a component, and when a
+    /// component's levels are not the header's.
+    fn initPlanar(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        reduction: u8,
+        region: tile_grid.Rect,
+    ) !?StrictWindowView {
+        const count: usize = header.component_count;
+        if (count == 0 or catalog.component_count != count) return null;
+        if (catalog.components.len != count or catalog.payloads.len != count or
+            catalog.component_x0.len != count or catalog.component_y0.len != count or
+            catalog.component_widths.len != count or catalog.component_heights.len != count or
+            header.component_xrsiz.len < count or header.component_yrsiz.len < count)
+        {
+            return null;
+        }
+        if (catalog.window_view or reduction >= header.levels or headerHasMixedComponentTransforms(header)) return null;
+        const coding = componentCodingSliceForHeader(header);
+        for (0..count) |component| {
+            if (componentLevelsForHeader(header, component) != header.levels) return null;
+            if (coding) |values| {
+                if (values[component].levels != header.levels) return null;
+            }
+        }
+        const tile_rect = strictImageReferenceRect(header) catch return null;
+        var view_rect = referenceRectIntersection(tile_rect, region) orelse return null;
+
+        for (0..count) |component| {
+            const geometry = (try PlanarComponent.of(header, catalog, component, tile_rect)) orelse return null;
+            const bands = try subband.makeBandsForRegion(allocator, geometry.x0, geometry.y0, geometry.x1, geometry.y1, header.levels);
+            defer allocator.free(bands);
+            const windows = try StrictRegionBandWindows.init(
+                bands,
+                geometry.x0,
+                geometry.y0,
+                geometry.x1,
+                geometry.y1,
+                reduction,
+                region,
+                geometry.xrsiz,
+                geometry.yrsiz,
+                componentTransformForHeader(header, component),
+            );
+            const span_x = windows.viewSpan(&windows.horizontal, geometry.x0, geometry.x1) orelse return null;
+            const span_y = windows.viewSpan(&windows.vertical, geometry.y0, geometry.y1) orelse return null;
+            // The reference columns and rows that reach the span's first and
+            // last samples; a span that ends with the tile-component ends
+            // with the tile.
+            const xrsiz: u64 = geometry.xrsiz;
+            const yrsiz: u64 = geometry.yrsiz;
+            const x0: u64 = if (span_x.lo == geometry.x0) tile_rect.x0 else span_x.lo * xrsiz;
+            const y0: u64 = if (span_y.lo == geometry.y0) tile_rect.y0 else span_y.lo * yrsiz;
+            const x1: u64 = if (span_x.hi == geometry.x1) tile_rect.x1 else (@as(u64, span_x.hi) - 1) * xrsiz + 1;
+            const y1: u64 = if (span_y.hi == geometry.y1) tile_rect.y1 else (@as(u64, span_y.hi) - 1) * yrsiz + 1;
+            if (x0 < tile_rect.x0 or y0 < tile_rect.y0 or x1 > tile_rect.x1 or y1 > tile_rect.y1) return null;
+            view_rect.x0 = @min(view_rect.x0, @as(u32, @intCast(x0)));
+            view_rect.y0 = @min(view_rect.y0, @as(u32, @intCast(y0)));
+            view_rect.x1 = @max(view_rect.x1, @as(u32, @intCast(x1)));
+            view_rect.y1 = @max(view_rect.y1, @as(u32, @intCast(y1)));
+        }
+        const view_area = @as(u64, view_rect.width()) * view_rect.height();
+        if (view_area > (@as(u64, tile_rect.width()) * tile_rect.height()) / 2) return null;
+
+        var view_catalog = try StrictPacketBlockCatalog.init(allocator, header.component_count);
+        var view_catalog_kept = false;
+        defer if (!view_catalog_kept) view_catalog.deinit();
+        view_catalog.payloads_borrowed = true;
+        view_catalog.window_view = true;
+        for (0..count) |component| {
+            const geometry = (try PlanarComponent.of(header, catalog, component, tile_rect)) orelse return null;
+            const view_x0 = ceilDivU32(view_rect.x0, geometry.xrsiz);
+            const view_y0 = ceilDivU32(view_rect.y0, geometry.yrsiz);
+            const view_x1 = ceilDivU32(view_rect.x1, geometry.xrsiz);
+            const view_y1 = ceilDivU32(view_rect.y1, geometry.yrsiz);
+            if (view_x1 <= view_x0 or view_y1 <= view_y0) return null;
+            const bands = try subband.makeBandsForRegion(allocator, geometry.x0, geometry.y0, geometry.x1, geometry.y1, header.levels);
+            defer allocator.free(bands);
+            const view_bands = subband.makeBandsForRegion(allocator, view_x0, view_y0, view_x1, view_y1, header.levels) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            defer allocator.free(view_bands);
+            if (view_bands.len != bands.len) return null;
+
+            view_catalog.payloads[component] = catalog.payloads[component];
+            view_catalog.component_x0[component] = view_x0;
+            view_catalog.component_y0[component] = view_y0;
+            view_catalog.component_widths[component] = view_x1 - view_x0;
+            view_catalog.component_heights[component] = view_y1 - view_y0;
+            var kept: usize = 0;
+            for (catalog.components[component]) |block| {
+                if (try placeBlock(bands, view_bands, reduction, block)) |_| {
+                    kept += 1;
+                } else if (block.region_required and block.band_index < bands.len and
+                    strictBandRequiredForReduction(bands[block.band_index], reduction))
+                {
+                    // A block the region needs lies in the view; if one does
+                    // not, the whole tile is decoded instead.
+                    return null;
+                }
+            }
+            if (kept == 0) return null;
+            const blocks = try allocator.alloc(StrictPacketBlock, kept);
+            view_catalog.components[component] = blocks;
+            var next: usize = 0;
+            for (catalog.components[component]) |block| {
+                const placed = (try placeBlock(bands, view_bands, reduction, block)) orelse continue;
+                blocks[next] = placed;
+                next += 1;
+            }
+            std.debug.assert(next == kept);
+        }
+
+        var view_header = header;
+        view_header.width = view_rect.width();
+        view_header.height = view_rect.height();
+        view_header.reference_x0 = view_rect.x0;
+        view_header.reference_y0 = view_rect.y0;
+        // The full resolution of the packet plan, where it is the tile's
+        // area: nothing below reads it, and it does not stay the tile's.
+        if (header.packet_plan_count != 0) {
+            const full = &view_header.packet_plan[header.packet_plan_count - 1];
+            if (full.x0 == tile_rect.x0 and full.y0 == tile_rect.y0 and
+                full.width == header.width and full.height == header.height)
+            {
+                full.x0 = view_rect.x0;
+                full.y0 = view_rect.y0;
+                full.width = view_rect.width();
+                full.height = view_rect.height();
+            }
+        }
+        view_catalog_kept = true;
+        return .{ .header = view_header, .catalog = view_catalog, .rect = view_rect };
+    }
+
+    /// One tile-component for `initPlanar`: its sampling and its samples,
+    /// which have to be the tile's by ceiling division.
+    const PlanarComponent = struct {
+        xrsiz: u8,
+        yrsiz: u8,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+
+        fn of(
+            header: TemporaryHeader,
+            catalog: StrictPacketBlockCatalog,
+            component: usize,
+            tile_rect: tile_grid.Rect,
+        ) !?PlanarComponent {
+            const xrsiz = header.component_xrsiz[component];
+            const yrsiz = header.component_yrsiz[component];
+            if (xrsiz == 0 or yrsiz == 0) return null;
+            const width = std.math.cast(u32, catalog.component_widths[component]) orelse return null;
+            const height = std.math.cast(u32, catalog.component_heights[component]) orelse return null;
+            const x0 = catalog.component_x0[component];
+            const y0 = catalog.component_y0[component];
+            const x1 = std.math.add(u32, x0, width) catch return null;
+            const y1 = std.math.add(u32, y0, height) catch return null;
+            if (width == 0 or height == 0 or
+                x0 != ceilDivU32(tile_rect.x0, xrsiz) or y0 != ceilDivU32(tile_rect.y0, yrsiz) or
+                x1 != ceilDivU32(tile_rect.x1, xrsiz) or y1 != ceilDivU32(tile_rect.y1, yrsiz))
+            {
+                return null;
+            }
+            return .{ .xrsiz = xrsiz, .yrsiz = yrsiz, .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
+        }
+    };
+
     /// `block` of the tile as a block of the view: null when its resolution
     /// is discarded or it lies outside its view band.
     fn placeBlock(
@@ -20490,17 +20711,21 @@ fn validateStrictBlockCatalogForWindowView(
     var prepared: usize = 0;
     defer for (planes[0..prepared]) |plane| allocator.free(plane.bands);
     for (planes, 0..) |*plane, component| {
-        const width_u32 = std.math.cast(u32, header.width) orelse return CodestreamError.InvalidCodestream;
-        const height_u32 = std.math.cast(u32, header.height) orelse return CodestreamError.InvalidCodestream;
+        // Each component's own size: the tile's for the common grid of an
+        // RGB view, its tile-component's for a planar one.
+        const width = catalog.component_widths[component];
+        const height = catalog.component_heights[component];
+        const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
+        const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
         const component_x1 = std.math.add(u32, catalog.component_x0[component], width_u32) catch
             return CodestreamError.InvalidCodestream;
         const component_y1 = std.math.add(u32, catalog.component_y0[component], height_u32) catch
             return CodestreamError.InvalidCodestream;
         plane.* = .{
-            .width = header.width,
-            .height = header.height,
-            .required_width = try reducedGridLength(catalog.component_x0[component], header.width, options.resolution_reduction),
-            .required_height = try reducedGridLength(catalog.component_y0[component], header.height, options.resolution_reduction),
+            .width = width,
+            .height = height,
+            .required_width = try reducedGridLength(catalog.component_x0[component], width, options.resolution_reduction),
+            .required_height = try reducedGridLength(catalog.component_y0[component], height, options.resolution_reduction),
             .blocks = catalog.components[component],
             .bands = try subband.makeBandsForRegion(
                 allocator,
@@ -20584,6 +20809,40 @@ fn decodeStrictRpclImageRegionFromBlockCatalog(
     }
     return .{
         .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null),
+        .rect = try strictImageReferenceRect(header),
+    };
+}
+
+/// Decoded planes and the area of the reference grid they cover.
+const StrictRegionPlanes = struct {
+    planes: color.SamplePlanes,
+    rect: tile_grid.Rect,
+};
+
+/// `decodeStrictRpclImageRegionFromBlockCatalog` for the decodes that return
+/// a plane per component: the planes of the view where one applies
+/// (`StrictWindowView.initPlanar`), else of the whole tile. Each component's
+/// plane is its part of `rect` by ceiling division.
+fn decodeStrictPlanarRegionFromBlockCatalog(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    output_mode: PlanarOutputMode,
+    timings: ?*DecodeTimings,
+    requested: tile_grid.Rect,
+) !StrictRegionPlanes {
+    if (try StrictWindowView.initPlanar(allocator, header, catalog, options.resolution_reduction, requested)) |found| {
+        var view = found;
+        defer view.deinit();
+        try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
+        return .{
+            .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, view.header, view.catalog, options, output_mode, timings),
+            .rect = view.rect,
+        };
+    }
+    return .{
+        .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, header, catalog, options, output_mode, timings),
         .rect = try strictImageReferenceRect(header),
     };
 }

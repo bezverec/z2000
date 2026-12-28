@@ -1252,7 +1252,12 @@ tile, and the synthesis margin keeps 147 blocks for a 128-square output.
 Fixed for RGB decodes on 2026-12-23: the region's part of a tile decodes
 as a tile of its own (`StrictWindowView`, `changelog.md`), in a tiled
 image for each tile the region meets, and a region keeps exactly the
-blocks its synthesis reads (`StrictRegionLevelWindow`).
+blocks its synthesis reads (`StrictRegionLevelWindow`). The decodes that
+return a plane per component (grayscale, sub-sampled components) got the
+same view on 2026-12-28 (`StrictWindowView.initPlanar`): an area of the
+reference grid, each component's part of it by ceiling division; a
+512-square window of a 3539x5120 grayscale 9/7 image went from 168 to
+24 ms on four threads.
 
 State after the three, four threads, z2000 against Grok 22.1.1, the
 512-square window at reduction 2: single 9/7 tile 15 against 12 ms (one
@@ -1315,9 +1320,12 @@ What is left, in the order of expected gain:
   JP2 wrapper and the codestream reader each scan the packets for
   markers, and a stream without packet lengths in one tile has its
   headers read twice.
-- The window view is used for RGB decodes only. The planar and native
-  decoders, which also still use whole-tile planes for a reduction, have
-  no view.
+- The planar decoder still uses whole-tile planes for a whole-image
+  reduction: a 3539x5120 grayscale 9/7 image at reduction 3 takes 79 ms
+  on one thread where the RGB decode of the colour image takes 82 ms for
+  three components. The compact reduced planes of the RGB path
+  (`prepareStrictComponentFill` with a plane of the required size) are
+  the model. The native decoder has neither a view nor reduced planes.
 - With a view the block stage is most of what is left beside the catalog.
   The region's block windows are exact now, so what remains there is the
   block decoder itself and 64-sample blocks decoded whole for the few

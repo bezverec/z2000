@@ -3,6 +3,56 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
+## Unreleased
+
+### A Window Of A Planar Decode Decodes As A Tile Of Its Own (0.3.0 line)
+
+- The decodes that return a plane per component (grayscale, sub-sampled
+  components, alpha, any image the RGB path does not take) decoded a
+  `reference_region` into coefficient planes of the whole tile, as the
+  RGB decode did before its window view: a 512-square window of a
+  3539x5120 grayscale 9/7 image spent over two thirds of its 200 ms
+  clearing, faulting in, and transforming planes it then cropped. The
+  region's part of a tile is now decoded as a tile of its own there too
+  (`StrictWindowView.initPlanar`), in a single tile and in each tile of
+  a tiled image the region meets.
+- Components may be sampled differently, so the view is an area of the
+  reference grid, not of one component: it holds the region and, of
+  every component, the samples whose bands hold what the region's
+  synthesis reaches (`StrictRegionBandWindows.viewSpan`). Each
+  component's part of the view is the area's by ceiling division
+  (ISO B.5), exactly as a tile's is, so the planes are cut by the code
+  that cuts a tile's, and a component's part is never smaller than its
+  span asks. The tile's block catalog is still checked whole first. A
+  view is not used when it would keep more than half of the tile, when
+  the region has no sample of some component, and when a component has
+  its own number of levels or its own transform.
+- Output unchanged. The planar decode of 145 fixtures, 35 other small
+  streams, and 30 damaged copies of each (bit flips, runs of zeros,
+  truncation), 159,772 requests (whole image, reductions, layer limits,
+  tiles, regions, one and four threads) in ReleaseSafe: 24,832 decode to
+  the same samples as the previous build, the rest fail with the same
+  error, and 3,709 requests took a view. The same for 40 Kakadu 8.4.1
+  streams of 613x467 made for this (4:2:0, 4:2:2, steps of 3x2 and 2x1,
+  four components on four grids, image and tile origins, tiles, 5/3 and
+  9/7, HT, precincts with layers, two to five levels) and 12 damaged
+  copies of each: 18,440 requests, 9,044 decoded the same, 4,855 views.
+  2,288 regions of the undamaged streams equal the same part of the
+  whole decode plane by plane. The command line gives the same bytes or
+  the same error in 5,058 runs over the 220 files.
+- 3539x5120 grayscale (Kakadu 8.4.1), `decode-temp-jp2 --timings`,
+  median of seven, in ms on one thread and on four:
+
+  | request | 9/7, one tile | 5/3, one tile | 9/7, 1024-sample tiles |
+  |---|---|---|---|
+  | 512 window, full size | 202 to 59, 168 to 24 | 148 to 84, 96 to 32 | 36 to 34, 22 to 15 |
+  | 512 window, reduction 2 | 62 to 28, 50 to 16 | 44 to 27, 35 to 16 | 16 to 12, 10 to 9 |
+  | 64 window, reduction 1 | 76 to 26, 69 to 13 | 47 to 22, 40 to 12 | 24 to 17, 15 to 8 |
+  | 2048 window, reduction 1 | 207 to 163, 107 to 71 | 217 to 194, 85 to 65 | 189 to 180, 82 to 74 |
+
+  A whole-image planar decode at a reduction still works in planes of
+  the whole tile, and the native decode has no view.
+
 ## 0.3.0-rc.2 — 2026-12-26
 
 The second candidate of the 0.3.0 line: regions, tiles, and reduced
