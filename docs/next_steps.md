@@ -138,6 +138,29 @@ Windows/Linux/macOS builds, portable RISC-V and optional RVV compile/functional
 gates, strict corruption tests, deterministic threading, current interop,
 concise docs, and benchmark provenance green. See `versioning.md`.
 
+`v0.3.0-rc.3` was published on 2026-12-28 from commit `e988dfa` (build 775)
+on `main`, the third candidate of the 0.3.0 line (rc.2 with regions and
+reduced sizes of the planar and native decodes at their own cost, and
+an opened codestream for both). `tools/release_local.ps1 -Tag
+v0.3.0-rc.3 -SkipMacos -AllowUnpushed -RiscvQemuUser` assembled it with
+Zig 0.17.1 in one clean run that day, before the commit was pushed:
+native Windows Debug and ReleaseFast suites (721 tests each), the corpus
+with the optional T.803 and WG1 HTJ2K streams (197 passes, 22 expected
+rejections, no mismatch), the x86_64-linux-musl and riscv64-linux-musl
+ReleaseFast suites in Alpine 3.22 (RISC-V through `qemu-riscv64`
+installed in each container), both CLI names reporting
+`z2000 0.3.0-rc.3+build.775.ge988dfa7` on every platform, and one
+fixture converted to identical bytes on all three. The commit was then
+pushed, tagged, and the archives of that run uploaded with the commands
+the script prints. Before it the interop scripts passed against Kakadu
+8.4.1, OpenJPEG 2.5.4, and Grok 22.1.1; the encoder is rc.2's, so the
+HT encodes of the rc.1 check were not decoded again. No macOS archive;
+the uploaded archives were checked against `SHA256SUMS` before the
+draft was published as a prerelease, `v0.2.0` staying the latest
+release. The next release action is to collect feedback on the
+candidate, on the region, tile, and reduced decodes and the API changes
+in particular, and decide between a final `v0.3.0` and `v0.3.0-rc.4`.
+
 `v0.3.0-rc.2` was published on 2026-12-26 from commit `b559bb6` (build 768)
 on `main`, the second candidate of the 0.3.0 line (regions, tiles, and
 reduced sizes decoded at their own cost, a codestream opened once for
@@ -160,10 +183,7 @@ scripts passed against Kakadu 8.4.1, OpenJPEG 2.5.4, and Grok 22.1.1,
 and the ten HT encodes of the rc.1 check decoded in all four references
 as the release notes state. No macOS archive; the uploaded archives
 were checked against `SHA256SUMS` before the draft was published as a
-prerelease, `v0.2.0` staying the latest release. The next release
-action is to collect feedback on the candidate, on the region, tile,
-and reduced decodes and the API changes in particular, and decide
-between a final `v0.3.0` and `v0.3.0-rc.3`.
+prerelease, `v0.2.0` staying the latest release.
 
 `v0.3.0-rc.1` was published on 2026-12-07 from commit `3defca9` (build 725)
 on `main`, the first candidate of the 0.3.0 line (HTJ2K decode and encode,
