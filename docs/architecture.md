@@ -303,7 +303,12 @@ requests to one codestream. It holds the header as the native decode's
 reader parses it (where the RGB and planar decodes' reader takes the
 codestream too, it returns the same header; where it does not, its refusal
 is kept and is what those requests return) and either the multi-tile context
-(tile-part spans, per-tile coding) or the single tile's packet catalog. Its
+(tile-part spans, per-tile coding) with the packet catalogs of its tiles, or
+the single tile's packet catalog. A tile's catalog depends on the codestream
+alone, so the one `open` read to check the tile's packet headers is the one
+a request would read; `open` keeps them up to
+`OpenOptions.tile_catalog_bytes`, and `strictRequestTileCatalog` hands a
+request the kept one or reads the tile's again. Its
 RGB, planar, and native requests run the same loops with two things
 switched off: the `...ToSinkWithContext` loops do not read a
 tile the window leaves out, and a catalog marked `headers_checked` lets

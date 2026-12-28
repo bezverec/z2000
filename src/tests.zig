@@ -33091,6 +33091,103 @@ test "an opened codestream answers planar and native requests as the one calls d
     }
 }
 
+test "an opened codestream keeps its tiles' packet catalogs within a limit" {
+    const allocator = std.testing.allocator;
+    // A request on an opened tiled codestream located the packets of every
+    // tile it selected again. `open` now keeps each tile's catalog, up to
+    // `OpenOptions.tile_catalog_bytes`; a tile past the limit is read at
+    // the request as before, and decodes the same.
+    const Fixture = struct { name: []const u8, bytes: []const u8, jp2: bool };
+    const fixtures = [_]Fixture{
+        .{ .name = "gray tiles", .bytes = @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"), .jp2 = true },
+        .{ .name = "RGB tiles", .bytes = @embedFile("testdata/kakadu-sop-eph-multitile-inline.jp2"), .jp2 = true },
+        .{ .name = "4:2:0 tiles at an origin with POC", .bytes = @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"), .jp2 = true },
+        .{ .name = "tile COC and QCC without packet lengths", .bytes = @embedFile("testdata/kakadu-tile-coc-qcc-pltless.j2c"), .jp2 = false },
+        .{ .name = "29-bit signed tiles", .bytes = @embedFile("testdata/kakadu-signed-29bit-multitile.j2c"), .jp2 = false },
+        // Packed packet headers: these catalogs hold a copy of the packets.
+        .{ .name = "PPM tiles", .bytes = @embedFile("testdata/kakadu-native-ppm-multitile.jp2"), .jp2 = true },
+        .{ .name = "PPT tiles without packet lengths", .bytes = @embedFile("testdata/kakadu-native-ppt-pltless.jp2"), .jp2 = true },
+        .{ .name = "PPT tile-parts with POC", .bytes = @embedFile("testdata/kakadu-poc-multipart-ppt.jp2"), .jp2 = true },
+    };
+    var partly_kept: usize = 0;
+    var decoded_requests: usize = 0;
+    for (fixtures) |fixture| {
+        errdefer std.debug.print("kept tile catalog case failed: {s}\n", .{fixture.name});
+        const j2k = if (fixture.jp2) try jp2.extractParsedCodestream(fixture.bytes) else fixture.bytes;
+        // SIZ: Xsiz, Ysiz, XOsiz, YOsiz.
+        const ox = std.mem.readInt(u32, j2k[16..20], .big);
+        const oy = std.mem.readInt(u32, j2k[20..24], .big);
+        const width = std.mem.readInt(u32, j2k[8..12], .big) - ox;
+        const height = std.mem.readInt(u32, j2k[12..16], .big) - oy;
+
+        var all = try codestream.OpenedCodestream.open(allocator, j2k);
+        defer all.deinit();
+        const held = all.tileCatalogBytes();
+        try std.testing.expect(held != 0);
+        var none = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = 0 });
+        defer none.deinit();
+        try std.testing.expectEqual(@as(usize, 0), none.tileCatalogBytes());
+        var exact = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = held });
+        defer exact.deinit();
+        try std.testing.expectEqual(held, exact.tileCatalogBytes());
+        // One byte short of all: some tile is left out, and tiles after a
+        // larger one that did not fit are still taken.
+        var some = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = held - 1 });
+        defer some.deinit();
+        try std.testing.expect(some.tileCatalogBytes() < held);
+        if (some.tileCatalogBytes() != 0) partly_kept += 1;
+
+        var requests: std.ArrayList(codestream.DecodeOptions) = .empty;
+        defer requests.deinit(allocator);
+        try requests.append(allocator, .{});
+        try requests.append(allocator, .{ .threads = 4, .resolution_reduction = 1 });
+        try requests.append(allocator, .{ .quality_layer_limit = 1 });
+        for ([_]u32{ 0, 1, 2, 3, 5, 1024 }) |tile| {
+            try requests.append(allocator, .{ .tile_index = tile });
+            try requests.append(allocator, .{ .tile_index = tile, .resolution_reduction = 1, .quality_layer_limit = 1 });
+        }
+        for ([_][4]u32{
+            .{ 0, 0, 1, 1 },
+            .{ width - 1, height - 1, 1, 1 },
+            .{ width / 2 - 1, height / 2 - 1, 2, 2 },
+            .{ 7, 0, 5, height },
+        }) |r| {
+            const region = codestream.DecodeRegion{ .x0 = ox + r[0], .y0 = oy + r[1], .width = r[2], .height = r[3] };
+            try requests.append(allocator, .{ .reference_region = region });
+            try requests.append(allocator, .{ .reference_region = region, .resolution_reduction = 1, .threads = 3 });
+        }
+        for (requests.items) |options| {
+            for ([_]*const codestream.OpenedCodestream{ &all, &none, &some }) |opened| {
+                decoded_requests += try expectOpenedPlanesLikeOneCalls(allocator, j2k, opened, options);
+                var one = codestream.decodeLosslessTemporaryWithOptions(allocator, j2k, options) catch |expected| {
+                    try std.testing.expectError(expected, opened.decodeRgb(allocator, options));
+                    continue;
+                };
+                defer one.deinit();
+                var other = try opened.decodeRgb(allocator, options);
+                defer other.deinit();
+                try std.testing.expectEqual(one.width, other.width);
+                try std.testing.expectEqual(one.height, other.height);
+                try std.testing.expectEqualSlices(u16, one.samples, other.samples);
+                decoded_requests += 1;
+            }
+        }
+    }
+    try std.testing.expect(partly_kept >= 4);
+    try std.testing.expect(decoded_requests > 600);
+
+    // A codestream that is one tile keeps its catalog whatever the limit.
+    const one_tile = try jp2.extractParsedCodestream(@embedFile("testdata/kakadu-singletile-rlc-tileparts-poc-plt.jp2"));
+    var opened = try codestream.OpenedCodestream.openWithOptions(allocator, one_tile, .{ .tile_catalog_bytes = 0 });
+    defer opened.deinit();
+    try std.testing.expectEqual(@as(usize, 0), opened.tileCatalogBytes());
+    var whole = try opened.decodeRgb(allocator, .{ .resolution_reduction = 1 });
+    defer whole.deinit();
+    var expected = try codestream.decodeLosslessTemporaryWithOptions(allocator, one_tile, .{ .resolution_reduction = 1 });
+    defer expected.deinit();
+    try std.testing.expectEqualSlices(u16, expected.samples, whole.samples);
+}
+
 test "decoded planes carry the size of the request on the reference grid" {
     const allocator = std.testing.allocator;
     // `SamplePlanes.width` and `height` are the requested window on the

@@ -3870,6 +3870,13 @@ pub const StrictPacketCatalog = struct {
         self.* = .{};
     }
 
+    /// The memory this catalog owns.
+    fn heldBytes(self: StrictPacketCatalog) usize {
+        var held = self.entries.len *| @sizeOf(StrictPacketEntry);
+        if (self.owns_packet_bytes) held +|= self.packet_bytes.len;
+        return held +| self.auxiliary_packet_headers.len;
+    }
+
     pub fn packetBytes(self: StrictPacketCatalog, entry: StrictPacketEntry) []const u8 {
         std.debug.assert(!entry.split_header_body);
         const byte_length: usize = @intCast(entry.byte_length);
@@ -5651,9 +5658,31 @@ pub const OpenedCodestream = struct {
         /// The fewest decomposition levels of any tile: a reduction beyond
         /// them is refused whichever tiles the request selects.
         fewest_levels: u8,
+        /// Where every packet of a tile is, for the tiles whose catalogs
+        /// `OpenOptions.tile_catalog_bytes` had room for. A request locates
+        /// the packets of the other tiles it selects again.
+        catalogs: []?StrictPacketCatalog,
+        catalog_bytes: usize,
     };
 
+    pub const OpenOptions = struct {
+        /// The most memory `open` keeps in packet catalogs of a tiled
+        /// codestream's tiles (a record per packet, and a copy of the
+        /// packets of a tile whose packet headers are packed in PPM or PPT
+        /// or whose parts do not follow one another). Tiles are taken in
+        /// order while their catalogs fit; a request on another tile reads
+        /// its catalog again, and decodes the same. Zero keeps none. The
+        /// catalog of a codestream that is one tile is always kept.
+        tile_catalog_bytes: usize = default_tile_catalog_bytes,
+    };
+
+    pub const default_tile_catalog_bytes: usize = 64 << 20;
+
     pub fn open(allocator: std.mem.Allocator, bytes: []const u8) !OpenedCodestream {
+        return openWithOptions(allocator, bytes, .{});
+    }
+
+    pub fn openWithOptions(allocator: std.mem.Allocator, bytes: []const u8, open_options: OpenOptions) !OpenedCodestream {
         if (try temporaryPayloadFromComments(allocator, bytes)) |payload| {
             allocator.free(payload);
             return .{ .bytes = bytes, .state = .one_call };
@@ -5671,11 +5700,26 @@ pub const OpenedCodestream = struct {
         if (header.tile_width != 0 or header.tile_height != 0) {
             var context = try readStrictMultiTileContext(allocator, bytes, header);
             errdefer context.deinit();
-            const fewest_levels = try checkStrictMultiTilePacketHeaders(allocator, bytes, header, context);
+            const catalogs = try allocator.alloc(?StrictPacketCatalog, context.grid.tileCount());
+            @memset(catalogs, null);
+            errdefer {
+                for (catalogs) |*kept| if (kept.*) |*catalog| catalog.deinit();
+                allocator.free(catalogs);
+            }
+            var catalog_bytes: usize = 0;
+            const fewest_levels = try checkStrictMultiTilePacketHeaders(
+                allocator,
+                bytes,
+                header,
+                context,
+                .{ .catalogs = catalogs, .bytes = &catalog_bytes, .limit = open_options.tile_catalog_bytes },
+            );
             return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .tiles = .{
                 .header = header,
                 .context = context,
                 .fewest_levels = fewest_levels,
+                .catalogs = catalogs,
+                .catalog_bytes = catalog_bytes,
             } } };
         }
         var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1);
@@ -5693,11 +5737,23 @@ pub const OpenedCodestream = struct {
                 single.header.deinit();
             },
             .tiles => |*tiles| {
+                const allocator = tiles.context.allocator;
+                for (tiles.catalogs) |*kept| if (kept.*) |*catalog| catalog.deinit();
+                allocator.free(tiles.catalogs);
                 tiles.context.deinit();
                 tiles.header.deinit();
             },
         }
         self.* = undefined;
+    }
+
+    /// The memory held in the packet catalogs of a tiled codestream's
+    /// tiles, which `OpenOptions.tile_catalog_bytes` bounds.
+    pub fn tileCatalogBytes(self: *const OpenedCodestream) usize {
+        return switch (self.state) {
+            .tiles => |tiles| tiles.catalog_bytes,
+            else => 0,
+        };
     }
 
     /// What `decodeLosslessTemporaryWithOptions` returns for these options.
@@ -5753,7 +5809,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    true,
+                    tiles.catalogs,
                     options,
                     timings,
                     &assembling,
@@ -5818,7 +5874,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    true,
+                    tiles.catalogs,
                     options,
                     .output_components,
                     timings,
@@ -5853,7 +5909,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    true,
+                    tiles.catalogs,
                     options,
                     limits,
                     &assembling,
@@ -5867,6 +5923,14 @@ pub const OpenedCodestream = struct {
     }
 };
 
+/// Where `checkStrictMultiTilePacketHeaders` leaves the catalogs it read: in
+/// `catalogs`, a tile at its index, while `bytes` stays within `limit`.
+const StrictKeptTileCatalogs = struct {
+    catalogs: []?StrictPacketCatalog,
+    bytes: *usize,
+    limit: usize,
+};
+
 /// Reads the packet headers of every tile, as a decode does for the tiles it
 /// does not select, and returns the fewest decomposition levels a tile has.
 fn checkStrictMultiTilePacketHeaders(
@@ -5874,6 +5938,7 @@ fn checkStrictMultiTilePacketHeaders(
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
+    keep: StrictKeptTileCatalogs,
 ) !u8 {
     var fewest_levels: u8 = std.math.maxInt(u8);
     var tile_index: u32 = 0;
@@ -5903,9 +5968,17 @@ fn checkStrictMultiTilePacketHeaders(
             if (context.main_header.ppm_headers) |headers| headers else null,
             true,
         );
-        defer catalog.deinit();
+        var kept = false;
+        defer if (!kept) catalog.deinit();
         _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, tile_header, catalog, 0, 0);
         fewest_levels = @min(fewest_levels, tile_header.levels);
+        const held = catalog.heldBytes();
+        if (held <= keep.limit -| keep.bytes.*) {
+            catalog.headers_checked = true;
+            keep.catalogs[tile_index] = catalog;
+            keep.bytes.* += held;
+            kept = true;
+        }
     }
     return fewest_levels;
 }
@@ -17021,7 +17094,7 @@ fn decodeStrictMultiTilePlanarToSink(
     try checkStrictMultiTilePlanarLayout(header);
     var context = try readStrictMultiTileContext(allocator, bytes, header);
     defer context.deinit();
-    return decodeStrictMultiTilePlanarToSinkWithContext(allocator, bytes, header, context, false, options, output_mode, timings, sink);
+    return decodeStrictMultiTilePlanarToSinkWithContext(allocator, bytes, header, context, null, options, output_mode, timings, sink);
 }
 
 /// The layouts the per-tile planar decode takes.
@@ -17050,20 +17123,72 @@ fn checkStrictMultiTilePlanarLayout(header: TemporaryHeader) !void {
     }
 }
 
-/// `tiles_checked` says the packet headers of every tile were read when the
-/// codestream was opened (`OpenedCodestream`): the tiles the request does
-/// not select are then left unread.
+/// A tile's packet catalog for one request on a tiled codestream: the one
+/// `OpenedCodestream.open` kept, or one read now and freed with this.
+const StrictRequestTileCatalog = struct {
+    catalog: StrictPacketCatalog,
+    kept: bool,
+
+    fn deinit(self: *StrictRequestTileCatalog) void {
+        if (!self.kept) self.catalog.deinit();
+    }
+};
+
+fn strictRequestTileCatalog(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    header: TemporaryHeader,
+    context: StrictMultiTileContext,
+    tile_index: u32,
+    tile_header: TemporaryHeader,
+    kept_catalogs: ?[]const ?StrictPacketCatalog,
+) !StrictRequestTileCatalog {
+    if (kept_catalogs) |kept| {
+        if (tile_index >= kept.len) return CodestreamError.InvalidCodestream;
+        if (kept[tile_index]) |catalog| return .{ .catalog = catalog, .kept = true };
+    }
+    var effective_poc_records: std.ArrayList(poc.Record) = .empty;
+    defer effective_poc_records.deinit(allocator);
+    const tile_poc_records = try context.appendEffectivePocRecords(
+        allocator,
+        tile_index,
+        &effective_poc_records,
+    );
+    var catalog = try readStrictMultiTilePacketCatalogForTile(
+        allocator,
+        bytes,
+        context.spans.items,
+        @intCast(tile_index),
+        tile_header,
+        temporaryPacketPlan(tile_header),
+        header.layers,
+        header.progression,
+        tile_poc_records,
+        context.main_header.packet_markers,
+        context.main_header.plm_lengths,
+        context.main_header.ppm_headers,
+        true,
+    );
+    catalog.headers_checked = kept_catalogs != null;
+    return .{ .catalog = catalog, .kept = false };
+}
+
+/// `kept_catalogs` is there when the packet headers of every tile were read
+/// as the codestream was opened (`OpenedCodestream`): the tiles the request
+/// does not select are then left unread, and a selected tile whose catalog
+/// was kept is not located again.
 fn decodeStrictMultiTilePlanarToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    tiles_checked: bool,
+    kept_catalogs: ?[]const ?StrictPacketCatalog,
     options: DecodeOptions,
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
     sink: anytype,
 ) !void {
+    const tiles_checked = kept_catalogs != null;
     try checkStrictMultiTilePlanarLayout(header);
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
@@ -17161,32 +17286,18 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
             continue;
         }
         const tile_header = try context.tileHeaderWith(allocator, header, tile);
-        const tile_plan = temporaryPacketPlan(tile_header);
-        var effective_poc_records: std.ArrayList(poc.Record) = .empty;
-        defer effective_poc_records.deinit(allocator);
-        const tile_poc_records = try context.appendEffectivePocRecords(
-            allocator,
-            tile_index,
-            &effective_poc_records,
-        );
         const catalog_start = monotonicNs();
-        var catalog = try readStrictMultiTilePacketCatalogForTile(
+        var tile_catalog = try strictRequestTileCatalog(
             allocator,
             bytes,
-            context.spans.items,
-            @intCast(tile_index),
+            header,
+            context,
+            tile_index,
             tile_header,
-            tile_plan,
-            header.layers,
-            header.progression,
-            tile_poc_records,
-            context.main_header.packet_markers,
-            context.main_header.plm_lengths,
-            context.main_header.ppm_headers,
-            true,
+            kept_catalogs,
         );
-        defer catalog.deinit();
-        catalog.headers_checked = tiles_checked;
+        defer tile_catalog.deinit();
+        const catalog = tile_catalog.catalog;
 
         if (!tile_selected) {
             const discarded = try auditStrictPacketCatalogHeadersDiscardingPayload(
@@ -17555,22 +17666,24 @@ fn decodeStrictMultiTileNativeToSink(
 
     var context = try readStrictMultiTileContext(allocator, bytes, header);
     defer context.deinit();
-    return decodeStrictMultiTileNativeToSinkWithContext(allocator, bytes, header, context, false, options, limits, sink);
+    return decodeStrictMultiTileNativeToSinkWithContext(allocator, bytes, header, context, null, options, limits, sink);
 }
 
-/// `tiles_checked` says the packet headers of every tile were read when the
-/// codestream was opened (`OpenedCodestream`): the tiles the request does
-/// not select are then left unread.
+/// `kept_catalogs` is there when the packet headers of every tile were read
+/// as the codestream was opened (`OpenedCodestream`): the tiles the request
+/// does not select are then left unread, and a selected tile whose catalog
+/// was kept is not located again.
 fn decodeStrictMultiTileNativeToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    tiles_checked: bool,
+    kept_catalogs: ?[]const ?StrictPacketCatalog,
     options: DecodeOptions,
     limits: NativeSampleLimits,
     sink: anytype,
 ) !void {
+    const tiles_checked = kept_catalogs != null;
     if (options.resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
     try checkStrictNativeProfile(header, options);
 
@@ -17646,31 +17759,17 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
             if (options.quality_layer_limit > tile_header.layers) return CodestreamError.InvalidCodestream;
             continue;
         }
-        const tile_plan = temporaryPacketPlan(tile_header);
-        var effective_poc_records: std.ArrayList(poc.Record) = .empty;
-        defer effective_poc_records.deinit(allocator);
-        const tile_poc_records = try context.appendEffectivePocRecords(
-            allocator,
-            tile_index,
-            &effective_poc_records,
-        );
-        var catalog = try readStrictMultiTilePacketCatalogForTile(
+        var tile_catalog = try strictRequestTileCatalog(
             allocator,
             bytes,
-            context.spans.items,
-            @intCast(tile_index),
+            header,
+            context,
+            tile_index,
             tile_header,
-            tile_plan,
-            header.layers,
-            header.progression,
-            tile_poc_records,
-            context.main_header.packet_markers,
-            context.main_header.plm_lengths,
-            context.main_header.ppm_headers,
-            true,
+            kept_catalogs,
         );
-        defer catalog.deinit();
-        catalog.headers_checked = tiles_checked;
+        defer tile_catalog.deinit();
+        const catalog = tile_catalog.catalog;
         if (!tile_selected) {
             _ = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
@@ -17974,22 +18073,24 @@ fn decodeStrictMultiTileImageToSink(
 ) !void {
     var context = try readStrictMultiTileContext(allocator, bytes, header);
     defer context.deinit();
-    return decodeStrictMultiTileImageToSinkWithContext(allocator, bytes, header, context, false, options, timings, sink);
+    return decodeStrictMultiTileImageToSinkWithContext(allocator, bytes, header, context, null, options, timings, sink);
 }
 
-/// `tiles_checked` says the packet headers of every tile were read when the
-/// codestream was opened (`OpenedCodestream`): the tiles the request does
-/// not select are then left unread.
+/// `kept_catalogs` is there when the packet headers of every tile were read
+/// as the codestream was opened (`OpenedCodestream`): the tiles the request
+/// does not select are then left unread, and a selected tile whose catalog
+/// was kept is not located again.
 fn decodeStrictMultiTileImageToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    tiles_checked: bool,
+    kept_catalogs: ?[]const ?StrictPacketCatalog,
     options: DecodeOptions,
     timings: ?*DecodeTimings,
     sink: anytype,
 ) !void {
+    const tiles_checked = kept_catalogs != null;
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
 
@@ -18035,33 +18136,19 @@ fn decodeStrictMultiTileImageToSinkWithContext(
         const tile_selected = window.includes(tile_index, tile.rect);
         if (!tile_selected and tiles_checked) continue;
         const tile_header = try context.tileHeaderWith(allocator, header, tile);
-        const tile_plan = temporaryPacketPlan(tile_header);
-        var effective_poc_records: std.ArrayList(poc.Record) = .empty;
-        defer effective_poc_records.deinit(allocator);
-        const tile_poc_records = try context.appendEffectivePocRecords(
-            allocator,
-            tile_index,
-            &effective_poc_records,
-        );
 
         const catalog_start = monotonicNs();
-        var catalog = try readStrictMultiTilePacketCatalogForTile(
+        var tile_catalog = try strictRequestTileCatalog(
             allocator,
             bytes,
-            context.spans.items,
-            @intCast(tile_index),
+            header,
+            context,
+            tile_index,
             tile_header,
-            tile_plan,
-            header.layers,
-            header.progression,
-            tile_poc_records,
-            context.main_header.packet_markers,
-            if (context.main_header.plm_lengths) |lengths| lengths else null,
-            if (context.main_header.ppm_headers) |headers| headers else null,
-            true,
+            kept_catalogs,
         );
-        defer catalog.deinit();
-        catalog.headers_checked = tiles_checked;
+        defer tile_catalog.deinit();
+        const catalog = tile_catalog.catalog;
         const header_start = monotonicNs();
         if (timings) |t| t.packet_catalog_scan_ns += header_start - catalog_start;
 

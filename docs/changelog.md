@@ -3,6 +3,52 @@
 This file tracks notable project changes. The repository is still pre-release;
 entries are grouped by development milestone rather than semantic version.
 
+## Unreleased
+
+### An Opened Codestream Keeps Its Tiles' Packet Catalogs (0.3.0 line)
+
+- A request on an opened tiled codestream located the packets of every
+  tile it selected again: `open` read each tile's packet catalog to
+  check its packet headers and freed it. The catalog depends on the
+  codestream alone, so `open` now keeps it, and the RGB, planar, and
+  native requests take the kept one. A codestream that is one tile has
+  kept its catalog since `OpenedCodestream` exists.
+- New: `OpenedCodestream.openWithOptions(allocator, bytes, .{
+  .tile_catalog_bytes = n })` bounds the memory in kept catalogs, about
+  80 bytes per packet, and for a tile with packed packet headers (PPM,
+  PPT) a copy of its packets as well. The default,
+  `default_tile_catalog_bytes`, is 64 MiB; zero keeps none. Tiles are
+  taken in order while their catalogs fit, and a request that selects
+  another tile reads its catalog as before. `tileCatalogBytes()` says
+  how much is held. `open(allocator, bytes)` is `openWithOptions` with
+  the default.
+- The same answers. The 220 files of the entries below and 20 damaged
+  copies of each, as RGB, planar, and native requests, one call against
+  an opened codestream that kept every catalog and one that kept about
+  half or none, in ReleaseSafe: 433,296 requests, 81,750 decoded the
+  same, 217,842 refused by all with the same error, 133,704 refused at
+  `open` (whatever the limit) and by the one call, no request answered
+  by one and refused by another. The command line, which does not open
+  codestreams, gives the same bytes or error in 5,058 runs. A new test
+  holds eight tiled fixtures (packet lengths or none, PPM, PPT, POC,
+  tile-parts) to the one calls with all, some, and no catalogs kept.
+- 3539x5120 images made with Kakadu 8.4.1, a request on an opened
+  codestream without and with kept catalogs, median of 31, on one
+  thread: the catalog stage of the request and, in brackets, the whole
+  request in ms.
+
+  | file | kept | 16 window, reduction 3 | 512 window, reduction 2 |
+  |---|---|---|---|
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 29 KiB | 1.64 to 0.69 (3.7 to 2.7) | 1.82 to 0.76 (10.8 to 9.1) |
+  | RGB 5/3, 1024-sample tiles | 28 KiB | 0.23 to 0.13 (2.5 to 2.4) | 0.77 to 0.43 (15.0 to 14.8) |
+  | RGB 5/3, 1024-sample tiles, precincts, 8 layers | 900 KiB | 0.59 to 0.22 (2.9 to 2.5) | 1.38 to 0.48 (18.2 to 16.1) |
+  | RGB 9/7, 256-sample tiles, 12 layers | 4.6 MiB | 0.08 to 0.03 (0.22 to 0.18) | 1.20 to 0.62 (7.6 to 5.8) |
+  | RGB 9/7 HT, 512-sample tiles | 147 KiB | 0.10 to 0.04 (0.30 to 0.18) | 0.51 to 0.23 (1.7 to 1.4) |
+
+  The stage about halves; the rest of a request is Tier-1 of the
+  code-blocks the window meets, which is most of it wherever blocks are
+  not HT. `open` takes as long as before: it read the catalogs already.
+
 ## 0.3.0-rc.3 — 2026-12-28
 
 The third candidate of the 0.3.0 line: the planar and native decodes

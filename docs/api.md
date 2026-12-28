@@ -839,10 +839,19 @@ Primary public functions:
   and `decodeLosslessNativeWithOptions` check the whole codestream on every
   call, the packet headers of every tile included, which is most of what a
   small region or tile request costs. `open` does that once and keeps the
-  tile-part index (or, for a single tile, where its packets are). A request
+  tile-part index and where the packets of each tile are. A request
   then reads only the tiles it selects, and of them only the packets that
   hold something it keeps, and returns what its one call returns for the
-  same options, or refuses with the same error. A damaged codestream is
+  same options, or refuses with the same error.
+  `OpenedCodestream.openWithOptions(allocator, bytes, .{ .tile_catalog_bytes = n })`
+  bounds what `open` keeps of a tiled codestream's packet catalogs (a
+  record of about 80 bytes per packet, and a copy of the packets of a tile
+  with packed packet headers); the default is
+  `OpenedCodestream.default_tile_catalog_bytes`, 64 MiB. Tiles are taken in
+  order while they fit, the packets of the others are located again at
+  each request that selects them, and the answers are the same.
+  `opened.tileCatalogBytes()` says how much is held. A codestream that is
+  one tile keeps its catalog whatever the limit. A damaged codestream is
   refused by `open`, as is one the native decode's reader does not take;
   an image that one decode does not take (a grayscale image for
   `decodeRgb`, a signed one for `decodePlanar`) opens and is refused by

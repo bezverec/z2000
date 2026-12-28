@@ -1312,12 +1312,18 @@ What is left, in the order of expected gain:
   tile's packet headers happens at `open`, a request reads the tiles it
   selects and the packets it keeps. On the five files below the catalog
   stage of a 512-square window at reduction 2 went from 3.5 to 8.4 ms
-  down to 0.4 to 3.1 ms. What an opened request still pays there: the
-  selected tile's packets are located again on every request (2.4 ms on
-  a lossless 4096-sample tile with precincts; the tile catalogs are not
-  kept), and the assembly of a tile is set up for every code-block of
-  the tile, kept or not; 1.3 to 2.5 ms of the stage is left on a single
-  tile. The planar and native decodes have the opened form since
+  down to 0.4 to 3.1 ms. Since 2026-12-28 `open` keeps the packet
+  catalog of each tile, up to `OpenOptions.tile_catalog_bytes` (64 MiB
+  by default), so a selected tile's packets are not located again: the
+  stage about halves (1.64 to 0.69 ms on a lossless 4096-sample tile
+  with precincts, 0.10 to 0.04 ms on a 512-sample HT tile). What an
+  opened request still pays there: the tile's geometry and packet plan
+  are built again, and the assembly of a tile is set up for every
+  code-block of the tile, kept or not; 1.3 to 2.5 ms of the stage is
+  left on a single tile. Past it a small request is Tier-1 of whole
+  code-blocks: a 16-square window at reduction 3 of a lossless tile
+  decodes 2.7 ms of blocks. The planar and native decodes have the
+  opened form since
   2026-12-28 (`decodePlanar`, `decodeNative`: a 512-square window at
   reduction 2 of a 3539x5120 grayscale image in 256-sample tiles with
   twelve layers, 11.4 to 4.1 ms on one thread). The sink, upsampled, and
