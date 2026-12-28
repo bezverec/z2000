@@ -7003,10 +7003,23 @@ fn decodeStrictSingleTileNative(
         );
     }
 
+    // With a region, the tile's part of it alone where that pays
+    // (`strictNativeWindowView`): `decode_header` and `decode_catalog` are
+    // then the view's, and every plane below has the view's size.
+    var view: ?StrictWindowView = null;
+    defer if (view) |*found| found.deinit();
+    if (!selection.isEmpty()) {
+        if (requested_region) |requested| {
+            view = try strictNativeWindowView(allocator, kept_header, kept_catalog.*, options, requested);
+        }
+    }
+    const decode_header = if (view) |found| found.header else kept_header;
+    const decode_catalog = if (view) |found| found.catalog else kept_catalog.*;
+
     var max_component_dimension: usize = 0;
-    for (0..kept_header.component_count) |component| {
-        max_component_dimension = @max(max_component_dimension, kept_catalog.component_widths[component]);
-        max_component_dimension = @max(max_component_dimension, kept_catalog.component_heights[component]);
+    for (0..decode_header.component_count) |component| {
+        max_component_dimension = @max(max_component_dimension, decode_catalog.component_widths[component]);
+        max_component_dimension = @max(max_component_dimension, decode_catalog.component_heights[component]);
     }
     if (max_component_dimension == 0 and !selection.isEmpty()) return CodestreamError.InvalidCodestream;
     var workspace = try wavelet_int.Workspace.init(allocator, @max(1, max_component_dimension));
@@ -7015,7 +7028,7 @@ fn decodeStrictSingleTileNative(
     const rct_components = if (selection.isEmpty())
         null
     else
-        try reconstructNativeTransformedComponents(allocator, kept_header, kept_catalog.*, options, &workspace);
+        try reconstructNativeTransformedComponents(allocator, decode_header, decode_catalog, options, &workspace);
     defer if (rct_components) |planes| for (planes) |plane| plane.plane.deinit(allocator);
 
     for (0..header.component_count) |component| {
@@ -7033,12 +7046,12 @@ fn decodeStrictSingleTileNative(
         const from_rct = rct_components != null and kept_component < 3;
         // The requested region holds no sample of this component.
         if (plane_layout.isEmpty() and !from_rct) continue;
-        const component_width = kept_catalog.component_widths[kept_component];
-        const component_height = kept_catalog.component_heights[kept_component];
+        const component_width = decode_catalog.component_widths[kept_component];
+        const component_height = decode_catalog.component_heights[kept_component];
         const reconstructed = if (from_rct)
             rct_components.?[kept_component]
         else
-            try reconstructNativeComponent(allocator, kept_header, kept_catalog.*, kept_component, options, &workspace);
+            try reconstructNativeComponent(allocator, decode_header, decode_catalog, kept_component, options, &workspace);
         defer if (!from_rct) reconstructed.plane.deinit(allocator);
         const inverse = reconstructed.inverse;
         // The reconstruction occupies the top-left `inverse.shape` of its
@@ -7056,14 +7069,14 @@ fn decodeStrictSingleTileNative(
             return CodestreamError.InvalidCodestream;
         }
         if (plane_layout.isEmpty()) continue;
-        // The complete tile is still reconstructed; a selected reference region
-        // only narrows the retained output window on the reduced component grid.
+        // The tile, or the view's part of it, is reconstructed; the region
+        // is the retained output window on the reduced component grid.
         const reduced_source_x0 = reducedGridCoordinate(
-            kept_catalog.component_x0[kept_component],
+            decode_catalog.component_x0[kept_component],
             options.resolution_reduction,
         );
         const reduced_source_y0 = reducedGridCoordinate(
-            kept_catalog.component_y0[kept_component],
+            decode_catalog.component_y0[kept_component],
             options.resolution_reduction,
         );
         if (plane_layout.x0 < reduced_source_x0 or plane_layout.y0 < reduced_source_y0) {
@@ -17511,10 +17524,23 @@ fn decodeStrictMultiTileNativeToSink(
             );
         }
 
+        // With a region, the tile's part of it alone where that pays
+        // (`strictNativeWindowView`): `decode_header` and `decode_catalog`
+        // are then the view's.
+        var view: ?StrictWindowView = null;
+        defer if (view) |*found| found.deinit();
+        if (!selection.isEmpty()) {
+            if (window.pruningRect()) |requested| {
+                view = try strictNativeWindowView(allocator, kept_header, kept_catalog.*, options, requested);
+            }
+        }
+        const decode_header = if (view) |found| found.header else kept_header;
+        const decode_catalog = if (view) |found| found.catalog else kept_catalog.*;
+
         var max_component_dimension: usize = 0;
-        for (0..kept_header.component_count) |component| {
-            max_component_dimension = @max(max_component_dimension, kept_catalog.component_widths[component]);
-            max_component_dimension = @max(max_component_dimension, kept_catalog.component_heights[component]);
+        for (0..decode_header.component_count) |component| {
+            max_component_dimension = @max(max_component_dimension, decode_catalog.component_widths[component]);
+            max_component_dimension = @max(max_component_dimension, decode_catalog.component_heights[component]);
         }
         if (max_component_dimension == 0 and !selection.isEmpty()) return CodestreamError.InvalidCodestream;
         var workspace = try wavelet_int.Workspace.init(allocator, @max(1, max_component_dimension));
@@ -17526,7 +17552,7 @@ fn decodeStrictMultiTileNativeToSink(
         const rct_components = if (selection.isEmpty())
             null
         else
-            try reconstructNativeTransformedComponents(allocator, kept_header, kept_catalog.*, options, &workspace);
+            try reconstructNativeTransformedComponents(allocator, decode_header, decode_catalog, options, &workspace);
         defer if (rct_components) |planes| for (planes) |plane| plane.plane.deinit(allocator);
         for (0..header.component_count) |component| {
             const kept_component = selection.keptIndex(component) orelse {
@@ -17551,7 +17577,7 @@ fn decodeStrictMultiTileNativeToSink(
             const reconstructed = if (from_rct)
                 rct_components.?[kept_component]
             else
-                try reconstructNativeComponent(allocator, kept_header, kept_catalog.*, kept_component, options, &workspace);
+                try reconstructNativeComponent(allocator, decode_header, decode_catalog, kept_component, options, &workspace);
             defer if (!from_rct) reconstructed.plane.deinit(allocator);
             const inverse = reconstructed.inverse;
             const tile_width = inverse.shape.width;
@@ -17559,11 +17585,11 @@ fn decodeStrictMultiTileNativeToSink(
 
             const plane_layout = layout.components[component];
             const reduced_x0 = reducedGridCoordinate(
-                kept_catalog.component_x0[kept_component],
+                decode_catalog.component_x0[kept_component],
                 options.resolution_reduction,
             );
             const reduced_y0 = reducedGridCoordinate(
-                kept_catalog.component_y0[kept_component],
+                decode_catalog.component_y0[kept_component],
                 options.resolution_reduction,
             );
             const overlap_component_x0 = ceilDivU32(overlap.x0, header.component_xrsiz[component]);
@@ -20933,6 +20959,25 @@ fn decodeStrictRpclImageRegionFromBlockCatalog(
         .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null),
         .rect = try strictImageReferenceRect(header),
     };
+}
+
+/// The window view of one tile of a native decode, or null when none
+/// applies (`StrictWindowView.initPlanar`). The native decode places every
+/// plane by the absolute coordinates of its catalog, so the view's header
+/// and catalog stand in for the tile's. The tile's block catalog is checked
+/// whole before a view is used.
+fn strictNativeWindowView(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketBlockCatalog,
+    options: DecodeOptions,
+    requested: tile_grid.Rect,
+) !?StrictWindowView {
+    var view = (try StrictWindowView.initPlanar(allocator, header, catalog, options.resolution_reduction, requested)) orelse
+        return null;
+    errdefer view.deinit();
+    try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
+    return view;
 }
 
 /// Decoded planes and the area of the reference grid they cover.

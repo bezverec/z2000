@@ -631,10 +631,9 @@ Primary public functions:
   through `t1_skipped_blocks`/`t1_skipped_payload_bytes`; packet assembly also
   stops materializing their payload, which
   `packet_catalog_payload_bytes_materialized` reports. Codestream input is still
-  read whole. On the RGB and component-local planar paths the region's part
-  of a tile is synthesized as a tile of its own unless that part is more than
-  half of the tile; the native path still synthesizes a selected tile's full
-  plane.
+  read whole. The region's part of a tile is synthesized as a tile of its own
+  unless that part is more than half of the tile; on the planar and native
+  paths also not when components differ in transform or decomposition levels.
   Like the resolution and quality-layer selectors, region decode
   saturates intermediate samples to the declared range, and only the returned
   window is guaranteed exact.

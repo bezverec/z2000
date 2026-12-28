@@ -16473,6 +16473,208 @@ test "reduced native decode keeps coefficient planes of the reduced size" {
     }
 }
 
+/// Windows of a native decode against the same part of the whole decode,
+/// plane by plane, at three resolutions. The layouts carry each plane's
+/// position on its component's reduced grid. The first window is small and
+/// inside, and `small_peak` receives what that one allocated at most on one
+/// thread at full resolution.
+fn expectNativeWindowsMatchWholeDecode(
+    allocator: std.mem.Allocator,
+    stream: []const u8,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+    random: std.Random,
+    small_peak: *usize,
+) !void {
+    const reduced = struct {
+        fn call(value: u32, step: u32, reduction: u8) u32 {
+            const scale = @as(u32, 1) << @intCast(reduction);
+            return ((value + step - 1) / step + scale - 1) / scale;
+        }
+    }.call;
+    for ([_]u8{ 0, 1, 2 }) |reduction| {
+        var whole = try codestream.decodeLosslessNativeWithOptions(
+            allocator,
+            stream,
+            .{ .threads = 3, .resolution_reduction = reduction },
+            .{},
+        );
+        defer whole.deinit();
+        for (0..10) |index| {
+            // Seventeen reference samples leave every component one of its
+            // own at a sampling step of four and a reduction of two.
+            var region = codestream.DecodeRegion{ .x0 = origin_x + 300, .y0 = origin_y + 220, .width = 40, .height = 36 };
+            if (index != 0) {
+                region.width = 17 + random.uintLessThan(u32, width / 3);
+                region.height = 17 + random.uintLessThan(u32, height / 3);
+                region.x0 = origin_x + random.uintLessThan(u32, width - region.width + 1);
+                region.y0 = origin_y + random.uintLessThan(u32, height - region.height + 1);
+                switch (random.uintLessThan(u8, 6)) {
+                    0 => region.x0 = origin_x,
+                    1 => region.y0 = origin_y,
+                    2 => region.x0 = origin_x + width - region.width,
+                    3 => region.y0 = origin_y + height - region.height,
+                    else => {},
+                }
+            }
+            const threads: u8 = if (index == 0) 1 else ([_]u8{ 1, 2, 5 })[index % 3];
+            // The tracker's counters are not safe for the decoder's worker
+            // threads: it measures the one-thread window only.
+            var tracker = PeakAllocator{ .parent = allocator };
+            var window = try codestream.decodeLosslessNativeWithOptions(
+                if (threads == 1) tracker.allocator() else allocator,
+                stream,
+                .{ .threads = threads, .resolution_reduction = reduction, .reference_region = region },
+                .{},
+            );
+            defer window.deinit();
+            if (index == 0 and reduction == 0) small_peak.* = tracker.peak;
+            try std.testing.expectEqual(whole.planes.len, window.planes.len);
+            for (whole.planes, window.planes) |all, part| {
+                const x0 = reduced(region.x0, all.layout.x_step, reduction);
+                const y0 = reduced(region.y0, all.layout.y_step, reduction);
+                const x1 = reduced(region.x0 + region.width, all.layout.x_step, reduction);
+                const y1 = reduced(region.y0 + region.height, all.layout.y_step, reduction);
+                try std.testing.expectEqual(x0, part.layout.x0);
+                try std.testing.expectEqual(y0, part.layout.y0);
+                try std.testing.expectEqual(@as(usize, x1 - x0), part.layout.width);
+                try std.testing.expectEqual(@as(usize, y1 - y0), part.layout.height);
+                for (0..part.layout.height) |row| {
+                    try std.testing.expectEqualSlices(
+                        i64,
+                        all.samples[(y0 - all.layout.y0 + row) * all.layout.width + (x0 - all.layout.x0) ..][0..part.layout.width],
+                        part.samples[row * part.layout.width ..][0..part.layout.width],
+                    );
+                }
+            }
+        }
+    }
+}
+
+test "a window of a native decode works in planes of the window's size" {
+    const allocator = std.testing.allocator;
+    // The native decode was the last to decode a window into the coefficient
+    // planes of each whole tile it meets. A region's part of a tile is now
+    // decoded as a tile of its own there too (`strictNativeWindowView`), on
+    // every path the native decode has: 5/3 and 9/7, with and without a
+    // component transform, sub-sampled components at an image origin, and
+    // components too deep for 32 bits, whose code-blocks at the view's edge
+    // are clipped in 64 bits. Every window below must equal the same part of
+    // the whole decode, sample for sample, and a small one must do so
+    // without the planes of the tile.
+    const width = 640;
+    const height = 480;
+    var prng = std.Random.DefaultPrng.init(0x6e6174697665);
+    const random = prng.random();
+
+    const samples = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(samples);
+    for (samples, 0..) |*sample, index| {
+        const pixel = index / 3;
+        const x = pixel % width;
+        const y = pixel / width;
+        // Gradients, edges, and noise: every band carries coefficients.
+        const edge: usize = if ((x / 37 + y / 23) % 2 == 0) 60 else 0;
+        sample.* = @intCast((x / 3 + y / 2 + (index % 3) * 17 + edge + random.uintLessThan(usize, 24)) & 0xff);
+    }
+    const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
+    const cases = [_]codestream.LosslessOptions{
+        .{ .levels = 2 },
+        .{ .levels = 2, .mct = .none, .high_throughput = true, .block_width = 32, .block_height = 32 },
+        .{ .levels = 2, .transform = .irreversible_9_7, .mct = .ict, .quantization = .scalar_expounded },
+        .{ .levels = 3, .transform = .irreversible_9_7, .mct = .none, .quantization = .scalar_derived, .block_width = 16, .block_height = 64 },
+        .{ .levels = 2, .tile_width = 400, .tile_height = 300 },
+        .{ .levels = 3, .tile_width = 200, .tile_height = 160, .block_width = 16, .block_height = 16, .high_throughput = true },
+    };
+    for (cases) |options| {
+        const stream = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(stream);
+        var small_peak: usize = 0;
+        try expectNativeWindowsMatchWholeDecode(allocator, stream, 0, 0, width, height, random, &small_peak);
+        // The tile's three integer planes alone are three times
+        // `tile_plane_bytes`.
+        const tile_plane_bytes = @as(usize, @min(width, options.tile_width)) * @min(height, options.tile_height) * @sizeOf(i32);
+        if (options.levels == 2 and options.block_width >= 32) {
+            try std.testing.expect(small_peak < tile_plane_bytes * 3 / 2);
+        }
+    }
+
+    // Components on grids of their own at an image origin.
+    const sampling = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 2, .yrsiz = 1 },
+        .{ .xrsiz = 1, .yrsiz = 2 },
+        .{ .xrsiz = 4, .yrsiz = 2 },
+        .{ .xrsiz = 1, .yrsiz = 1 },
+    };
+    var sampled = try sampledEncodeTestPlanesAtOrigin(allocator, width, height, 7, 9, &sampling);
+    defer sampled.deinit();
+    for (sampled.planes, 0..) |plane, component| {
+        const plane_width = sampled.componentDimensions(component).?[0];
+        for (plane, 0..) |*sample, index| {
+            const x = index % plane_width;
+            const y = index / plane_width;
+            const edge: usize = if ((x / 29 + y / 19) % 2 == 0) 60 else 0;
+            sample.* = @intCast((x / 3 + y / 2 + component * 17 + edge + random.uintLessThan(usize, 24)) & 0xff);
+        }
+    }
+    for ([_]u32{ 4096, 290 }) |tile_size| {
+        const stream = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, sampled, &sampling, .{
+            .levels = 2,
+            .mct = .none,
+            .image_origin_x = 7,
+            .image_origin_y = 9,
+            .tile_origin_x = 3,
+            .tile_origin_y = 2,
+            .tile_width = tile_size,
+            .tile_height = tile_size,
+            .tile_part_divisions = null,
+        });
+        defer allocator.free(stream);
+        var small_peak: usize = 0;
+        try expectNativeWindowsMatchWholeDecode(allocator, stream, 7, 9, width, height, random, &small_peak);
+    }
+
+    // Thirty-bit signed components: coefficients in 64 bits.
+    var components: [2]native_samples.ComponentLayout = undefined;
+    for (&components) |*layout| layout.* = .{ .precision = 30, .signed = true, .x0 = 0, .y0 = 0, .x_step = 1, .y_step = 1, .width = width, .height = height };
+    var deep = try native_samples.SamplePlanes.initFromLayout(allocator, .{
+        .allocator = allocator,
+        .capabilities = 0,
+        .reference_x0 = 0,
+        .reference_y0 = 0,
+        .reference_x1 = width,
+        .reference_y1 = height,
+        .tile_width = width,
+        .tile_height = height,
+        .tile_origin_x = 0,
+        .tile_origin_y = 0,
+        .components = &components,
+    }, .{});
+    defer deep.deinit();
+    for (deep.planes, 0..) |plane, component| {
+        for (plane.samples, 0..) |*sample, index| {
+            const x: i64 = @intCast(index % width);
+            const y: i64 = @intCast(index / width);
+            const edge: i64 = if (@mod(@divFloor(x, 37) + @divFloor(y, 23), 2) == 0) 300_000_000 else -200_000_000;
+            const noise: i64 = random.intRangeLessThan(i64, -5_000_000, 5_000_000);
+            sample.* = x * 300_000 - y * 250_000 + edge + noise + @as(i64, @intCast(component)) * 1_000_000;
+        }
+    }
+    const deep_cases = [_]codestream.LosslessOptions{
+        .{ .levels = 3, .mct = .none },
+        .{ .levels = 2, .mct = .none, .high_throughput = true },
+        .{ .levels = 2, .mct = .none, .tile_width = 400, .tile_height = 300 },
+    };
+    for (deep_cases) |options| {
+        const stream = try codestream.encodeNativeLosslessWithOptions(allocator, deep, options);
+        defer allocator.free(stream);
+        var small_peak: usize = 0;
+        try expectNativeWindowsMatchWholeDecode(allocator, stream, 0, 0, width, height, random, &small_peak);
+    }
+}
+
 test "reduced RGB decode keeps coefficient planes of the reduced size" {
     const allocator = std.testing.allocator;
     // A reduced decode used to allocate, clear, and fault in the coefficient

@@ -1323,9 +1323,12 @@ What is left, in the order of expected gain:
 - The planar and native decoders have the reduced planes of the RGB
   path since 2026-12-28 (a 3539x5120 grayscale 9/7 image at reduction 3:
   planar 69 to 39 ms on one thread and 149 to 13 MiB, native 72 to
-  56 ms and 156 to 20 MiB). The planar decode of components with a
-  transform of their own still uses whole planes for a reduction, and
-  the native decoder has no view.
+  56 ms and 156 to 20 MiB), and the native decoder the window view of
+  the planar one (a 512-square window of a 3539x5120 RGB 5/3 image:
+  1846 to 143 ms on one thread, 246 to 41 MiB). Components with a
+  transform or decomposition levels of their own still decode whole
+  tiles for a region, and the planar decode of such components whole
+  planes for a reduction.
 - With a view the block stage is most of what is left beside the catalog.
   The region's block windows are exact now, so what remains there is the
   block decoder itself and 64-sample blocks decoded whole for the few

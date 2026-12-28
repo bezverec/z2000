@@ -5,6 +5,51 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Window Of A Native Decode Decodes As A Tile Of Its Own (0.3.0 line)
+
+- The native decode (`decodeLosslessNativeWithOptions`, `j2k-to-zraw`,
+  `j2k-to-pgx`) was the last to decode a `reference_region` into the
+  coefficient planes of each whole tile the region meets and copy the
+  window out. It now takes the window view of the planar decode
+  (`StrictWindowView.initPlanar` through `strictNativeWindowView`): the
+  region's part of a tile is decoded as a tile of its own, in a single
+  tile and in each tile of a tiled image, on every native path (5/3 in
+  32 and 64 bits, 9/7 in f32 and f64, RCT and ICT). The native decode
+  already placed its planes by the absolute component coordinates of
+  the block catalog, so the view's header and catalog stand in for the
+  tile's and nothing else moves. The tile's block catalog is still
+  checked whole first, so a malformed tile fails as it did.
+- As on the planar path there is no view when the region's part is more
+  than half of the tile, or when components differ in transform or in
+  decomposition levels; those decode the tile as before.
+- Output unchanged. The same 220 files and 20 damaged copies of each as
+  in the entry below, 139,404 requests in ReleaseSafe: 40,539 decode to
+  the same samples as before the two entries, the rest fail with the
+  same error; a view was taken 11,091 times. 2,904 regions of the
+  undamaged files equal the same part of the whole decode. The command
+  line gives the same bytes or the same error in 5,058 runs. A new test
+  holds windows of colour, sub-sampled (at an image origin), tiled, HT,
+  and 30-bit streams to the same part of the whole native decode at
+  three resolutions, and a small window to less memory than the tile's
+  planes.
+- 3539x5120 (Kakadu 8.4.1), `j2k-to-zraw`, wall time of the process,
+  median of five, and peak working set, against v0.3.0-rc.2 (the rows
+  with a reduction include the entry below):
+
+  | stream, window | one thread | four threads | peak |
+  |---|---|---|---|
+  | gray 5/3, 512 square | 650 to 68 ms | 681 to 34 ms | 89 to 20 MiB |
+  | gray 9/7, 512 square | 164 to 62 ms | 126 to 43 ms | 156 to 22 MiB |
+  | gray 9/7, 512 square, reduction 2 | 60 to 25 ms | 58 to 31 ms | 154 to 16 MiB |
+  | gray 9/7, 2048 square | 530 to 421 ms | 227 to 149 ms | 188 to 90 MiB |
+  | RGB 5/3 with RCT, 512 square | 1846 to 143 ms | 1980 to 78 ms | 246 to 41 MiB |
+  | RGB 5/3 with RCT, 2048 square | 2659 to 1212 ms | 2199 to 672 ms | 342 to 186 MiB |
+  | RGB 9/7 with ICT, 512 square | 442 to 92 ms | 386 to 49 ms | 443 to 41 MiB |
+  | RGB 9/7 with ICT, 512 square, reduction 2 | 138 to 42 ms | 127 to 33 ms | 437 to 24 MiB |
+
+  In 1024-sample tiles a 512-square window is within noise (69 to
+  58 ms, 31 to 33 ms): the tiles were already small.
+
 ### A Reduced Native Decode Works In Planes Of The Reduced Size (0.3.0 line)
 
 - The native decode (`decodeLosslessNativeWithOptions`, `j2k-to-zraw`,
@@ -37,9 +82,6 @@ entries are grouped by development milestone rather than semantic version.
   | RGB 5/3 with RCT, 2 | 350 to 310 ms | 216 to 163 ms | 265 to 71 MiB |
   | RGB 5/3 with RCT, 3 | 143 to 90 ms | 103 to 57 ms | 244 to 41 MiB |
   | RGB 9/7 with ICT, 3 | 194 to 114 ms | 146 to 64 ms | 443 to 35 MiB |
-
-  A region of a native decode still synthesizes each tile it meets
-  whole.
 
 ### A Reduced Planar Decode Works In Planes Of The Reduced Size (0.3.0 line)
 
