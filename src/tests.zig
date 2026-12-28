@@ -16254,6 +16254,141 @@ test "a window of a planar decode works in planes of the window's size" {
     }
 }
 
+test "reduced planar decode keeps coefficient planes of the reduced size" {
+    const allocator = std.testing.allocator;
+    // The decodes that return a plane per component still allocated,
+    // cleared, and transformed the coefficient planes of the whole
+    // tile-component for a reduced decode (for 9/7 a float plane beside the
+    // integer one) and kept the retained corner. Their planes now have the
+    // retained resolution's size, as the RGB decode's do. The RGB decode of
+    // the same three components without a component transform is the
+    // reference here, and a one-component stream of the first of them must
+    // give that component's plane.
+    const width = 512;
+    const height = 384;
+    const samples = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(samples);
+    for (samples, 0..) |*sample, index| {
+        const pixel = index / 3;
+        const x = pixel % width;
+        const y = pixel / width;
+        sample.* = @intCast((x / 2 + y / 3 + (index % 3) * 20 + ((x * 7 + y * 13) & 3)) & 0xff);
+    }
+    const rgb = image.RgbImage{ .allocator = allocator, .width = width, .height = height, .bit_depth = 8, .samples = samples };
+    var gray = try color.SamplePlanes.init(allocator, width, height, 8, 1);
+    defer gray.deinit();
+    for (gray.planes[0], 0..) |*sample, index| sample.* = samples[index * 3];
+    const full_plane_bytes = width * height * @sizeOf(i32);
+
+    const cases = [_]codestream.LosslessOptions{
+        .{ .levels = 5, .mct = .none },
+        .{ .levels = 5, .mct = .none, .high_throughput = true },
+        .{ .levels = 5, .mct = .none, .transform = .irreversible_9_7, .quantization = .scalar_expounded },
+        .{ .levels = 5, .mct = .none, .transform = .irreversible_9_7, .quantization = .scalar_derived, .block_width = 16, .block_height = 32 },
+        .{ .levels = 4, .mct = .none, .tile_width = 200, .tile_height = 144 },
+        .{ .levels = 4, .mct = .none, .tile_width = 300, .tile_height = 384, .transform = .irreversible_9_7, .quantization = .scalar_expounded },
+    };
+    for (cases) |options| {
+        const colour_stream = try codestream.encodeLosslessWithOptions(allocator, rgb, options);
+        defer allocator.free(colour_stream);
+        const gray_stream = try codestream.encodeLosslessPlanarWithOptions(allocator, gray, options);
+        defer allocator.free(gray_stream);
+        for ([_]u8{ 1, 2, 3, options.levels }) |reduction| {
+            const shift: u6 = @intCast(reduction);
+            const reduced_width = (width + (@as(usize, 1) << shift) - 1) >> shift;
+            const reduced_height = (height + (@as(usize, 1) << shift) - 1) >> shift;
+            var reference = try codestream.decodeLosslessTemporaryWithOptions(
+                allocator,
+                colour_stream,
+                .{ .threads = 2, .resolution_reduction = reduction },
+            );
+            defer reference.deinit();
+            try std.testing.expectEqual(reduced_width, reference.width);
+            try std.testing.expectEqual(reduced_height, reference.height);
+
+            var planar = try codestream.decodeLosslessPlanarWithOptions(
+                allocator,
+                colour_stream,
+                .{ .threads = 1, .resolution_reduction = reduction },
+            );
+            defer planar.deinit();
+            try std.testing.expectEqual(@as(usize, 3), planar.planes.len);
+            for (planar.planes, 0..) |plane, component| {
+                try std.testing.expectEqual(reduced_width * reduced_height, plane.len);
+                for (plane, 0..) |sample, index| {
+                    try std.testing.expectEqual(reference.samples[index * 3 + component], sample);
+                }
+            }
+
+            var tracker = PeakAllocator{ .parent = allocator };
+            var serial = try codestream.decodeLosslessPlanarWithOptions(
+                tracker.allocator(),
+                gray_stream,
+                .{ .threads = 1, .resolution_reduction = reduction },
+            );
+            const peak = tracker.peak;
+            defer serial.deinit();
+            try std.testing.expectEqual(@as(usize, 1), serial.planes.len);
+            try std.testing.expectEqualSlices(u16, planar.planes[0], serial.planes[0]);
+            // One integer plane of the tile alone was `full_plane_bytes`.
+            const tile_plane_bytes = @as(usize, @min(width, options.tile_width)) * @min(height, options.tile_height) * @sizeOf(i32);
+            if (reduction >= 2 and tile_plane_bytes == full_plane_bytes) try std.testing.expect(peak < full_plane_bytes / 2);
+            for ([_]u8{ 2, 8 }) |threads| {
+                var parallel = try codestream.decodeLosslessPlanarWithOptions(
+                    allocator,
+                    gray_stream,
+                    .{ .threads = threads, .resolution_reduction = reduction },
+                );
+                defer parallel.deinit();
+                try std.testing.expectEqualSlices(u16, serial.planes[0], parallel.planes[0]);
+            }
+        }
+    }
+
+    // Components on grids of their own at an image origin: the native
+    // decode, which keeps whole planes, is the reference.
+    const sampling = [_]codestream.ComponentSampling{
+        .{ .xrsiz = 1, .yrsiz = 1 },
+        .{ .xrsiz = 2, .yrsiz = 2 },
+        .{ .xrsiz = 2, .yrsiz = 1 },
+    };
+    var sampled = try sampledEncodeTestPlanesAtOrigin(allocator, 301, 233, 5, 3, &sampling);
+    defer sampled.deinit();
+    for ([_]u32{ 4096, 130 }) |tile_size| {
+        const stream = try codestream.encodeLosslessSampledPlanarWithOptions(allocator, sampled, &sampling, .{
+            .levels = 3,
+            .mct = .none,
+            .image_origin_x = 5,
+            .image_origin_y = 3,
+            .tile_origin_x = 1,
+            .tile_origin_y = 2,
+            .tile_width = tile_size,
+            .tile_height = tile_size,
+            .tile_part_divisions = null,
+        });
+        defer allocator.free(stream);
+        for ([_]u8{ 1, 2, 3 }) |reduction| {
+            var native = try codestream.decodeLosslessNativeWithOptions(allocator, stream, .{ .threads = 2, .resolution_reduction = reduction }, .{});
+            defer native.deinit();
+            for ([_]u8{ 1, 3 }) |threads| {
+                var planar = try codestream.decodeLosslessPlanarWithOptions(
+                    allocator,
+                    stream,
+                    .{ .threads = threads, .resolution_reduction = reduction },
+                );
+                defer planar.deinit();
+                try std.testing.expectEqual(native.planes.len, planar.planes.len);
+                for (native.planes, planar.planes) |expected, actual| {
+                    try std.testing.expectEqual(expected.samples.len, actual.len);
+                    for (expected.samples, actual) |value, sample| {
+                        try std.testing.expectEqual(value, @as(i64, sample));
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "reduced RGB decode keeps coefficient planes of the reduced size" {
     const allocator = std.testing.allocator;
     // A reduced decode used to allocate, clear, and fault in the coefficient

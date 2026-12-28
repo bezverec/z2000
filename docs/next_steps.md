@@ -1320,12 +1320,11 @@ What is left, in the order of expected gain:
   JP2 wrapper and the codestream reader each scan the packets for
   markers, and a stream without packet lengths in one tile has its
   headers read twice.
-- The planar decoder still uses whole-tile planes for a whole-image
-  reduction: a 3539x5120 grayscale 9/7 image at reduction 3 takes 79 ms
-  on one thread where the RGB decode of the colour image takes 82 ms for
-  three components. The compact reduced planes of the RGB path
-  (`prepareStrictComponentFill` with a plane of the required size) are
-  the model. The native decoder has neither a view nor reduced planes.
+- The planar decoder has the reduced planes of the RGB path since
+  2026-12-28 (a 3539x5120 grayscale 9/7 image at reduction 3: 69 to
+  39 ms on one thread, 149 to 13 MiB). Components with a transform of
+  their own and the native decoder still use whole planes for a
+  reduction, and the native decoder has no view.
 - With a view the block stage is most of what is left beside the catalog.
   The region's block windows are exact now, so what remains there is the
   block decoder itself and 64-sample blocks decoded whole for the few

@@ -5,6 +5,45 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Reduced Planar Decode Works In Planes Of The Reduced Size (0.3.0 line)
+
+- The decodes that return a plane per component allocated, cleared, and
+  faulted in the coefficient plane of the whole tile-component for a
+  reduced decode (for 9/7 a float plane beside the integer one), ran the
+  retained levels of the inverse transform over it with the whole
+  plane's row stride, and kept the corner. Their planes now have the
+  retained resolution's size, as the RGB decode's have had: that
+  resolution is a tile-component of its own with `reduction` fewer
+  levels, whose origin and every coarser level's are the
+  tile-component's, so each lifting step is the one the whole plane's
+  reduced transform ran. Blocks keep their rectangles and the coverage
+  check stays the tile-component's. This holds for one tile, every tile
+  of a tiled image, and a window view at a reduction. Components with a
+  transform of their own (one 5/3 beside one 9/7) and a component with
+  fewer levels than the reduction keep whole planes.
+- Output unchanged: the 159,772 and 18,440 requests of the entry below,
+  damaged copies included, give the same samples and the same errors as
+  the build before both changes, in ReleaseSafe, and the command line
+  the same bytes or error in 5,058 runs. A new test holds the reduced
+  planar decode of three components without a component transform to
+  the RGB decode of the same stream (5/3, HT, 9/7, tiles), a
+  one-component stream to that component, and sub-sampled components at
+  an image origin to the native decode.
+- 3539x5120 grayscale (Kakadu 8.4.1), `decode-temp-jp2 --timings`,
+  median of seven, in ms on one thread and on four:
+
+  | request | 9/7, one tile | 5/3, one tile | 9/7, 1024-sample tiles |
+  |---|---|---|---|
+  | whole, reduction 1 | 460 to 406, 182 to 156 | 547 to 558, 178 to 157 | 467 to 437, 189 to 174 |
+  | whole, reduction 2 | 162 to 132, 80 to 55 | 164 to 151, 63 to 53 | 172 to 145, 89 to 61 |
+  | whole, reduction 3 | 69 to 39, 48 to 21 | 54 to 39, 33 to 21 | 77 to 47, 59 to 31 |
+  | whole, reduction 5 | 41 to 9, 38 to 12 | 26 to 10, 24 to 12 | 48 to 19, 47 to 18 |
+  | 2048 window, reduction 2 | 94 to 60, 59 to 27 | 82 to 70, 45 to 29 | 77 to 60, 45 to 33 |
+
+  Peak working set of the whole image at reduction 3 on one thread:
+  9/7 149 to 13 MiB, 5/3 86 to 18 MiB. What is left of a reduced decode
+  is Tier-1 of the retained blocks (31 of 43 ms at reduction 3).
+
 ### A Window Of A Planar Decode Decodes As A Tile Of Its Own (0.3.0 line)
 
 - The decodes that return a plane per component (grayscale, sub-sampled
@@ -50,8 +89,7 @@ entries are grouped by development milestone rather than semantic version.
   | 64 window, reduction 1 | 76 to 26, 69 to 13 | 47 to 22, 40 to 12 | 24 to 17, 15 to 8 |
   | 2048 window, reduction 1 | 207 to 163, 107 to 71 | 217 to 194, 85 to 65 | 189 to 180, 82 to 74 |
 
-  A whole-image planar decode at a reduction still works in planes of
-  the whole tile, and the native decode has no view.
+  The native decode has no view.
 
 ## 0.3.0-rc.2 — 2026-12-26
 

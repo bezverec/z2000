@@ -8595,22 +8595,73 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         // Component-local COC decomposition counts apply here exactly as they do
         // on the native path; without a COC this is the header level count.
         const component_levels = componentLevelsForHeader(header, component);
-        coefficient_planes[component] = try reconstructStrictComponentCoefficientsFromBlockCatalog(
-            allocator,
+        // A reduced decode works in a plane of the retained resolution
+        // alone, as the RGB decode does (`prepareStrictComponentFill`,
+        // `inverseStrictCommonCompactPlanes53`): that resolution is a
+        // tile-component of its own with `reduction` fewer levels.
+        const reduction = options.resolution_reduction;
+        const reduced_width = try reducedGridLength(
+            catalog.component_x0[component],
             catalog.component_widths[component],
-            catalog.component_heights[component],
-            component_levels,
-            catalog,
-            component,
-            componentRoiShiftForHeader(header, component),
-            options,
-            timings,
+            reduction,
         );
-        initialized += 1;
+        const reduced_height = try reducedGridLength(
+            catalog.component_y0[component],
+            catalog.component_heights[component],
+            reduction,
+        );
+        const reduced_plane = reduction != 0 and reduction <= component_levels and
+            reduced_width != 0 and reduced_height != 0;
+        if (reduced_plane) {
+            coefficient_planes[component] = try allocator.alloc(i32, try std.math.mul(usize, reduced_width, reduced_height));
+            initialized += 1;
+            try fillStrictComponentCoefficientsFromBlockCatalog(
+                allocator,
+                catalog.component_widths[component],
+                catalog.component_heights[component],
+                component_levels,
+                catalog,
+                component,
+                componentRoiShiftForHeader(header, component),
+                options,
+                coefficient_planes[component],
+                if (timings) |t| &t.t1_pass_stats else null,
+                timings,
+            );
+        } else {
+            coefficient_planes[component] = try reconstructStrictComponentCoefficientsFromBlockCatalog(
+                allocator,
+                catalog.component_widths[component],
+                catalog.component_heights[component],
+                component_levels,
+                catalog,
+                component,
+                componentRoiShiftForHeader(header, component),
+                options,
+                timings,
+            );
+            initialized += 1;
+        }
         if (timings) |t| t.block_payload_ns += elapsedNs(payload_start);
 
         const wavelet_start = monotonicNs();
-        if (options.resolution_reduction == 0) {
+        if (reduced_plane) {
+            const reduced = try wavelet_int.inverse53ReducedWithWorkspaceOrigin(
+                &workspace,
+                coefficient_planes[component],
+                reduced_width,
+                reduced_height,
+                component_levels - reduction,
+                0,
+                reducedGridCoordinate(catalog.component_x0[component], reduction),
+                reducedGridCoordinate(catalog.component_y0[component], reduction),
+            );
+            if (reduced.width != reduced_width or reduced.height != reduced_height) {
+                return CodestreamError.InvalidCodestream;
+            }
+            decoded_component_widths[component] = reduced_width;
+            decoded_component_heights[component] = reduced_height;
+        } else if (options.resolution_reduction == 0) {
             try wavelet_int.inverse53WithWorkspaceOrigin(
                 &workspace,
                 coefficient_planes[component],
@@ -18577,13 +18628,33 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         return decodeIrreversiblePlanarStreamed97(allocator, header, catalog, options, component_depths, timings);
     }
 
+    // A reduced decode works in planes of the retained resolution alone, as
+    // the RGB decode does (`IrreversibleReconstruction.init`): that
+    // resolution is a tile-component of its own with `reduction` fewer
+    // levels, and the bands and block rectangles stay the tile-component's.
+    const reduction = options.resolution_reduction;
+    const plane_widths = try allocator.alloc(usize, header.component_count);
+    defer allocator.free(plane_widths);
+    const plane_heights = try allocator.alloc(usize, header.component_count);
+    defer allocator.free(plane_heights);
+    var compact = reduction != 0;
+    for (plane_widths, plane_heights, 0..) |*plane_width, *plane_height, component| {
+        plane_width.* = try reducedGridLength(catalog.component_x0[component], catalog.component_widths[component], reduction);
+        plane_height.* = try reducedGridLength(catalog.component_y0[component], catalog.component_heights[component], reduction);
+        if (plane_width.* == 0 or plane_height.* == 0) compact = false;
+    }
+    if (!compact) {
+        @memcpy(plane_widths, catalog.component_widths[0..header.component_count]);
+        @memcpy(plane_heights, catalog.component_heights[0..header.component_count]);
+    }
+
     var quantized = try color.RctPlanes.initWithComponentLayouts(
         allocator,
         header.width,
         header.height,
         component_depths,
-        catalog.component_widths[0..header.component_count],
-        catalog.component_heights[0..header.component_count],
+        plane_widths,
+        plane_heights,
     );
     defer quantized.deinit();
     const payload_start = monotonicNs();
@@ -18616,8 +18687,8 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         header.width,
         header.height,
         component_depths,
-        catalog.component_widths[0..header.component_count],
-        catalog.component_heights[0..header.component_count],
+        plane_widths,
+        plane_heights,
     );
     defer reconstructed.deinit();
 
@@ -18645,14 +18716,15 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         jobs[component] = .{
             .quantized = quantized.planes[component],
             .plane = reconstructed.planes[component],
-            .width = catalog.component_widths[component],
-            .height = catalog.component_heights[component],
-            .levels = header.levels,
-            .x0 = catalog.component_x0[component],
-            .y0 = catalog.component_y0[component],
+            .width = plane_widths[component],
+            .height = plane_heights[component],
+            .levels = if (compact) header.levels - reduction else header.levels,
+            .x0 = if (compact) reducedGridCoordinate(catalog.component_x0[component], reduction) else catalog.component_x0[component],
+            .y0 = if (compact) reducedGridCoordinate(catalog.component_y0[component], reduction) else catalog.component_y0[component],
             .bands = component_bands[component],
             .deltas = component_deltas[component],
-            .reduction = options.resolution_reduction,
+            .reduction = if (compact) 0 else reduction,
+            .discarded_levels = if (compact) reduction else 0,
             .blocks = irreversibleMidpointBlocks(header, catalog, component),
         };
     }
@@ -18714,7 +18786,7 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         // Uniform sampling makes the three colour planes share one shape.
         try color.inverseIctIntoPlanes(
             reconstructed.planes[0..3],
-            catalog.component_widths[0],
+            plane_widths[0],
             output.planes[0..3],
             output_widths[0],
             output_heights[0],
@@ -18727,7 +18799,7 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         const max_sample = (@as(i32, 1) << @as(u5, @intCast(bit_depth))) - 1;
         const max_float: f32 = @floatFromInt(max_sample);
         const level_shift: f32 = @floatFromInt(@as(i32, 1) << @as(u5, @intCast(bit_depth - 1)));
-        const source_stride = catalog.component_widths[component];
+        const source_stride = plane_widths[component];
         for (0..output_heights[component]) |row| {
             for (0..output_widths[component]) |column| {
                 const value = reconstructed.planes[component][row * source_stride + column] + level_shift;
