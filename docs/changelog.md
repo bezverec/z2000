@@ -5,6 +5,62 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### An Opened Codestream Answers Planar And Native Requests (0.3.0 line)
+
+- New: `OpenedCodestream.decodePlanar(allocator, options)`,
+  `decodePlanarProfiled(allocator, options, timings)`, and
+  `decodeNative(allocator, options, limits)`. They answer as
+  `decodeLosslessPlanarWithOptions` and
+  `decodeLosslessNativeWithOptions` do, without reading the packet
+  headers of every tile again at each request: a request does not read
+  the tiles it does not select, and in the tiles it selects passes over
+  the packets that hold nothing it keeps. Only the interleaved RGB
+  decode had this form.
+- Changed: `open` no longer refuses an image because the RGB decode
+  does not take it. It takes every codestream the native decode's reader
+  takes (signed components, precisions to 38 bits, components on grids
+  of their own) and still refuses a damaged one. A decode that does not
+  take the image refuses it at the request, with the error of its one
+  call: `decodeRgb` of a grayscale image returns `UnsupportedPayload`
+  where `open` did. A codestream that is both damaged and outside a
+  decode's profile is refused by `open` as damaged, where that decode's
+  one call names the profile.
+- A tile the request does not select is not read, but its coding
+  parameters are still held against the request as the one call holds
+  them (a reduction past the tile's decomposition levels, a layer limit
+  past its layers, for the native decode the tile's own profile), in
+  tile order, so a request is refused in the same place with the same
+  error.
+- The same answers: the 220 files of the entries below and 20 damaged
+  copies of each, 4,012 codestreams, 433,296 requests in ReleaseSafe
+  (whole image, reductions, layer limits, tiles, regions, one and four
+  threads; each as RGB, planar, and native, put to the one call and
+  twice to one opened codestream). 81,750 decode to the same samples
+  (11,335 RGB, 30,069 planar, 40,346 native), 217,842 are refused by
+  both with the same error, and the 133,704 on the 1,238 codestreams
+  that `open` refuses are refused by the one call too. No request was
+  answered by one and refused by the other.
+- Tests: `an opened codestream answers planar and native requests as
+  the one calls do` (eleven streams: grayscale, 4:2:0 with and without
+  an origin and POC, sampled 9/7, tile COC and QCC, signed, 29-bit, and
+  28-bit components, RGB; 45 requests each put twice to both decodes;
+  which decode takes which stream; damage in the last tile found at
+  `open`; four threads on one opened codestream).
+- One call against an opened codestream, 3539x5120 grayscale (Kakadu
+  8.4.1), median of fifteen requests in ms, planar and then native:
+
+  | stream, threads | 512 window, reduction 2 | 128 window, full size | 16 window, reduction 3 | open |
+  |---|---|---|---|---|
+  | 9/7, 256-sample tiles, twelve layers, one | 11.4 to 4.1, 13.8 to 3.8 | 15.6 to 8.5, 19.2 to 12.0 | 6.3 to 0.3, 6.7 to 0.3 | 9.6 |
+  | the same, four | 11.0 to 1.9, 10.5 to 2.2 | 13.4 to 3.8, 12.9 to 4.2 | 9.7 to 0.4, 10.9 to 0.4 | 9.2 |
+  | 5/3, 512-sample tiles with precincts, one | 10.4 to 7.3, 10.1 to 7.8 | 12.9 to 11.0, 13.5 to 10.6 | 2.8 to 0.4, 4.2 to 0.4 | 4.7 |
+  | the same, four | 4.6 to 2.2, 5.0 to 2.7 | 7.0 to 3.1, 7.6 to 4.1 | 2.5 to 0.3, 2.6 to 0.2 | 3.4 |
+  | 9/7, one tile, four | 5.3 to 3.8, 6.2 to 3.5 | 6.3 to 5.1, 6.4 to 5.2 | | 2.1 |
+  | 9/7, 1024-sample tiles, four | 3.2 to 2.1, 3.3 to 2.0 | 4.4 to 3.5, 4.6 to 3.4 | | 1.0 |
+
+  With one layer and no precincts (the last two rows) a tile has few
+  packets and there was little to save.
+
 ### A Window Of A Native Decode Decodes As A Tile Of Its Own (0.3.0 line)
 
 - The native decode (`decodeLosslessNativeWithOptions`, `j2k-to-zraw`,

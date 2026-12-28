@@ -5602,15 +5602,20 @@ fn assembleSingleTileCodestream(
     return out.toOwnedSlice(allocator);
 }
 
-/// A codestream read and checked once, for any number of interleaved RGB
-/// decode requests.
+/// A codestream read and checked once, for any number of decode requests:
+/// interleaved RGB (`decodeRgb`), a plane per component (`decodePlanar`),
+/// or native planes (`decodeNative`).
 ///
-/// `decodeLosslessTemporaryWithOptions` checks the whole codestream on every
-/// call: it reads the packet headers of every tile, also of those a region
+/// `decodeLosslessTemporaryWithOptions`, `decodeLosslessPlanarWithOptions`,
+/// and `decodeLosslessNativeWithOptions` check the whole codestream on every
+/// call: they read the packet headers of every tile, also of those a region
 /// or tile selection leaves out, which is nearly all a small request costs.
 /// `open` does that once. A request then reads the tiles it selects only,
-/// and accepts and returns what the one call would: the two differ in when
+/// and accepts and returns what its one call would: the two differ in when
 /// a damaged codestream is refused, at `open` instead of at each request.
+/// `open` does not know which decode will be asked for, so it takes every
+/// codestream the native decode's reader takes; a decode that does not take
+/// the image refuses it at the request, as its one call does.
 ///
 /// `bytes` is borrowed and must outlive the opened codestream. Requests do
 /// not change it, so several threads may decode from one at a time, each
@@ -5618,6 +5623,13 @@ fn assembleSingleTileCodestream(
 pub const OpenedCodestream = struct {
     bytes: []const u8,
     state: State,
+    /// Why the reader of the RGB and planar decodes refuses the main header
+    /// that the native decode's reader took (a signed component, a
+    /// precision past sixteen bits): what those requests return. Where both
+    /// readers take a header they return the same one.
+    legacy_refusal: ?LegacyRefusal = null,
+
+    const LegacyRefusal = @typeInfo(@typeInfo(@TypeOf(readStrictCodestreamMetadata)).@"fn".return_type.?).error_union.error_set;
 
     const State = union(enum) {
         /// A stream with the private sidecar: every request takes the one
@@ -5646,14 +5658,21 @@ pub const OpenedCodestream = struct {
             allocator.free(payload);
             return .{ .bytes = bytes, .state = .one_call };
         }
-        var header = try readStrictCodestreamMetadata(allocator, bytes);
+        var header = try readStrictNativeCodestreamMetadata(allocator, bytes);
         errdefer header.deinit();
-        try checkStrictRgbProfile(header, .{});
+        const legacy_refusal: ?LegacyRefusal = refusal: {
+            var legacy = readStrictCodestreamMetadata(allocator, bytes) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break :refusal err,
+            };
+            legacy.deinit();
+            break :refusal null;
+        };
         if (header.tile_width != 0 or header.tile_height != 0) {
             var context = try readStrictMultiTileContext(allocator, bytes, header);
             errdefer context.deinit();
             const fewest_levels = try checkStrictMultiTilePacketHeaders(allocator, bytes, header, context);
-            return .{ .bytes = bytes, .state = .{ .tiles = .{
+            return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .tiles = .{
                 .header = header,
                 .context = context,
                 .fewest_levels = fewest_levels,
@@ -5663,7 +5682,7 @@ pub const OpenedCodestream = struct {
         errdefer catalog.deinit();
         _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, header, catalog, 0, 0);
         catalog.headers_checked = true;
-        return .{ .bytes = bytes, .state = .{ .single_tile = .{ .header = header, .catalog = catalog } } };
+        return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .single_tile = .{ .header = header, .catalog = catalog } } };
     }
 
     pub fn deinit(self: *OpenedCodestream) void {
@@ -5714,10 +5733,12 @@ pub const OpenedCodestream = struct {
         switch (self.state) {
             .one_call => return decodeLosslessTemporaryWithOptionsMeasured(allocator, self.bytes, options, timings),
             .single_tile => |single| {
+                if (self.legacy_refusal) |refusal| return refusal;
                 try checkStrictRgbProfile(single.header, options);
                 return decodeStrictSingleTileImageMeasured(allocator, self.bytes, single.header, options, timings, single.catalog);
             },
             .tiles => |tiles| {
+                if (self.legacy_refusal) |refusal| return refusal;
                 try checkStrictRgbProfile(tiles.header, options);
                 // What the one call finds in a tile it does not select.
                 if (options.resolution_reduction > tiles.fewest_levels or
@@ -5738,6 +5759,109 @@ pub const OpenedCodestream = struct {
                     &assembling,
                 );
                 return assembling.take();
+            },
+        }
+    }
+
+    /// What `decodeLosslessPlanarWithOptions` returns for these options.
+    pub fn decodePlanar(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+    ) !color.SamplePlanes {
+        return self.decodePlanarMeasured(allocator, options, null);
+    }
+
+    pub fn decodePlanarProfiled(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+        timings: *DecodeTimings,
+    ) !color.SamplePlanes {
+        timings.* = .{};
+        return self.decodePlanarMeasured(allocator, options, timings);
+    }
+
+    fn decodePlanarMeasured(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+        timings: ?*DecodeTimings,
+    ) !color.SamplePlanes {
+        const total_start = monotonicNs();
+        defer {
+            if (timings) |t| t.total_ns = elapsedNs(total_start);
+        }
+        if (options.threads == 0) return CodestreamError.InvalidCodestream;
+        switch (self.state) {
+            .one_call => return decodeLosslessPlanarWithOptionsMeasured(allocator, self.bytes, options, timings),
+            .single_tile => |single| {
+                if (self.legacy_refusal) |refusal| return refusal;
+                try checkStrictPlanarProfile(single.header, options, .output_components);
+                return decodeStrictSingleTilePlanarMeasured(
+                    allocator,
+                    self.bytes,
+                    single.header,
+                    options,
+                    .output_components,
+                    timings,
+                    single.catalog,
+                );
+            },
+            .tiles => |tiles| {
+                if (self.legacy_refusal) |refusal| return refusal;
+                try checkStrictPlanarProfile(tiles.header, options, .output_components);
+                var assembling = AssemblingPlanarTileSink{ .allocator = allocator };
+                errdefer assembling.deinit();
+                try decodeStrictMultiTilePlanarToSinkWithContext(
+                    allocator,
+                    self.bytes,
+                    tiles.header,
+                    tiles.context,
+                    true,
+                    options,
+                    .output_components,
+                    timings,
+                    &assembling,
+                );
+                return assembling.take();
+            },
+        }
+    }
+
+    /// What `decodeLosslessNativeWithOptions` returns for these options and
+    /// limits.
+    pub fn decodeNative(
+        self: *const OpenedCodestream,
+        allocator: std.mem.Allocator,
+        options: DecodeOptions,
+        limits: NativeSampleLimits,
+    ) !NativeSamplePlanes {
+        if (options.threads == 0) return CodestreamError.InvalidCodestream;
+        switch (self.state) {
+            .one_call => return decodeLosslessNativeWithOptions(allocator, self.bytes, options, limits),
+            .single_tile => |single| {
+                try checkStrictNativeProfile(single.header, options);
+                return decodeStrictSingleTileNative(allocator, self.bytes, single.header, options, limits, single.catalog);
+            },
+            .tiles => |tiles| {
+                try checkStrictNativeProfile(tiles.header, options);
+                var assembling = AssemblingNativeTileSink{ .allocator = allocator, .limits = limits };
+                errdefer assembling.deinit();
+                try decodeStrictMultiTileNativeToSinkWithContext(
+                    allocator,
+                    self.bytes,
+                    tiles.header,
+                    tiles.context,
+                    true,
+                    options,
+                    limits,
+                    &assembling,
+                );
+                var output = assembling.take();
+                errdefer output.deinit();
+                try output.validateSamples();
+                return output;
             },
         }
     }
@@ -6087,6 +6211,7 @@ fn decodeLosslessPlanarToSinkMeasured(
         options,
         .output_components,
         timings,
+        null,
     );
     defer decoded.deinit();
     try emitStrictSingleTilePlanarRegion(header, options, decoded, sink);
@@ -6193,7 +6318,7 @@ pub fn decodeLosslessNativeWithOptions(
     if (header.tile_width != 0 or header.tile_height != 0) {
         return decodeStrictMultiTileNative(allocator, bytes, header, options, limits);
     }
-    return decodeStrictSingleTileNative(allocator, bytes, header, options, limits);
+    return decodeStrictSingleTileNative(allocator, bytes, header, options, limits, null);
 }
 
 /// Push-based native decode over the same bounded profile, selectors, limits,
@@ -6234,7 +6359,7 @@ pub fn decodeLosslessNativeToSink(
         return decodeStrictMultiTileNativeToSink(allocator, bytes, header, options, limits, sink);
     }
 
-    var decoded = try decodeStrictSingleTileNative(allocator, bytes, header, options, limits);
+    var decoded = try decodeStrictSingleTileNative(allocator, bytes, header, options, limits, null);
     defer decoded.deinit();
     try emitWholeNativePlanesRegion(allocator, decoded, sink);
 }
@@ -6935,12 +7060,15 @@ fn reconstructNativeIctComponents(
     return planes;
 }
 
+/// `opened_catalog` is the packet catalog of an `OpenedCodestream`, which
+/// found the packets once; without it they are found here.
 fn decodeStrictSingleTileNative(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     options: DecodeOptions,
     limits: NativeSampleLimits,
+    opened_catalog: ?StrictPacketCatalog,
 ) !NativeSamplePlanes {
     const requested_region = try strictSingleTileReferenceRect(header, options);
     if (options.tile_index) |selected| {
@@ -6966,7 +7094,7 @@ fn decodeStrictSingleTileNative(
         requested_region,
         null,
         options.threads,
-        null,
+        opened_catalog,
     );
     defer catalog.deinit();
     if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
@@ -8232,9 +8360,12 @@ fn decodeLosslessPlanarWithOptionsModeMeasured(
         options,
         output_mode,
         timings,
+        null,
     );
 }
 
+/// `opened_catalog` is the packet catalog of an `OpenedCodestream`, which
+/// found the packets once; without it they are found here.
 fn decodeStrictSingleTilePlanarMeasured(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -8242,6 +8373,7 @@ fn decodeStrictSingleTilePlanarMeasured(
     options: DecodeOptions,
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
+    opened_catalog: ?StrictPacketCatalog,
 ) !color.SamplePlanes {
     const requested_region = try strictSingleTileReferenceRect(header, options);
     if (options.tile_index) |selected| {
@@ -8258,7 +8390,7 @@ fn decodeStrictSingleTilePlanarMeasured(
         requested_region,
         timings,
         options.threads,
-        null,
+        opened_catalog,
     );
     defer catalog.deinit();
     // A component with no samples at this resolution is set aside, as in a
@@ -16219,8 +16351,44 @@ const StrictMultiTileContext = struct {
         header: TemporaryHeader,
         tile: tile_grid.Tile,
     ) !TemporaryHeader {
-        const tile_width = @as(usize, tile.rect.width());
-        const tile_height = @as(usize, tile.rect.height());
+        const coding = try self.tileCoding(header, tile);
+        var tile_header = coding.header;
+        const tile_plan = try makeAggregatePacketPlanForTile(
+            allocator,
+            tile,
+            tile_header.levels,
+            tile_header.component_count,
+            coding.options,
+            header.component_xrsiz,
+            header.component_yrsiz,
+            tile_header.component_coding,
+        );
+        tile_header.width = @as(usize, tile.rect.width());
+        tile_header.height = @as(usize, tile.rect.height());
+        tile_header.reference_x0 = tile.rect.x0;
+        tile_header.reference_y0 = tile.rect.y0;
+        tile_header.tile_width = 0;
+        tile_header.tile_height = 0;
+        tile_header.tile_part_divisions = null;
+        tile_header.tile_part_plan_count = 0;
+        tile_header.tile_part_plan = @as([33]u8, @splat(0));
+        tile_header.packet_plan_count = tile_plan.resolution_count;
+        tile_header.packet_plan = tile_plan.resolutions;
+        tile_header.packet_count = tile_plan.packets;
+        return tile_header;
+    }
+
+    const TileCoding = struct {
+        header: TemporaryHeader,
+        options: LosslessOptions,
+    };
+
+    /// The tile's coding parameters in a copy of `header`: its COD, QCD,
+    /// and component overrides, and the decomposition levels they give.
+    /// The geometry and the packet plan are still the image's. It is what a
+    /// request checks of a tile it does not select once the tile's packet
+    /// headers were read at `OpenedCodestream.open`.
+    fn tileCoding(self: StrictMultiTileContext, header: TemporaryHeader, tile: tile_grid.Tile) !TileCoding {
         const tile_index = std.math.cast(usize, tile.index) orelse return CodestreamError.InvalidCodestream;
         if (tile_index >= self.tile_coding_overrides.len) return CodestreamError.InvalidCodestream;
         const component_count = @as(usize, header.component_count);
@@ -16262,29 +16430,7 @@ const StrictMultiTileContext = struct {
         var max_levels: u8 = 0;
         for (tile_header.component_coding) |coding| max_levels = @max(max_levels, coding.levels);
         tile_header.levels = max_levels;
-        const tile_plan = try makeAggregatePacketPlanForTile(
-            allocator,
-            tile,
-            tile_header.levels,
-            tile_header.component_count,
-            tile_options,
-            header.component_xrsiz,
-            header.component_yrsiz,
-            tile_header.component_coding,
-        );
-        tile_header.width = tile_width;
-        tile_header.height = tile_height;
-        tile_header.reference_x0 = tile.rect.x0;
-        tile_header.reference_y0 = tile.rect.y0;
-        tile_header.tile_width = 0;
-        tile_header.tile_height = 0;
-        tile_header.tile_part_divisions = null;
-        tile_header.tile_part_plan_count = 0;
-        tile_header.tile_part_plan = @as([33]u8, @splat(0));
-        tile_header.packet_plan_count = tile_plan.resolution_count;
-        tile_header.packet_plan = tile_plan.resolutions;
-        tile_header.packet_count = tile_plan.packets;
-        return tile_header;
+        return .{ .header = tile_header, .options = tile_options };
     }
 };
 
@@ -16872,6 +17018,14 @@ fn decodeStrictMultiTilePlanarToSink(
     timings: ?*DecodeTimings,
     sink: anytype,
 ) !void {
+    try checkStrictMultiTilePlanarLayout(header);
+    var context = try readStrictMultiTileContext(allocator, bytes, header);
+    defer context.deinit();
+    return decodeStrictMultiTilePlanarToSinkWithContext(allocator, bytes, header, context, false, options, output_mode, timings, sink);
+}
+
+/// The layouts the per-tile planar decode takes.
+fn checkStrictMultiTilePlanarLayout(header: TemporaryHeader) !void {
     const sampled_rct = header.component_count == 3 and header.mct == .rct and
         headerHasUniformComponentSampling(header);
     const reversible = header.transform == .reversible_5_3 and header.quantization == .none;
@@ -16894,9 +17048,23 @@ fn decodeStrictMultiTilePlanarToSink(
     {
         return CodestreamError.UnsupportedPayload;
     }
+}
 
-    var context = try readStrictMultiTileContext(allocator, bytes, header);
-    defer context.deinit();
+/// `tiles_checked` says the packet headers of every tile were read when the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread.
+fn decodeStrictMultiTilePlanarToSinkWithContext(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    header: TemporaryHeader,
+    context: StrictMultiTileContext,
+    tiles_checked: bool,
+    options: DecodeOptions,
+    output_mode: PlanarOutputMode,
+    timings: ?*DecodeTimings,
+    sink: anytype,
+) !void {
+    try checkStrictMultiTilePlanarLayout(header);
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
 
@@ -16980,7 +17148,19 @@ fn decodeStrictMultiTilePlanarToSink(
     var tile_index: u32 = 0;
     while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
-        const tile_header = try context.tileHeader(header, tile);
+        const tile_selected = window.includes(tile_index, tile.rect);
+        if (!tile_selected and tiles_checked) {
+            // Its packet headers were read at `open`. What reading them for
+            // this request would add is the request's own bounds.
+            const coding = try context.tileCoding(header, tile);
+            if (options.resolution_reduction > coding.header.levels or
+                options.quality_layer_limit > coding.header.layers)
+            {
+                return CodestreamError.InvalidCodestream;
+            }
+            continue;
+        }
+        const tile_header = try context.tileHeaderWith(allocator, header, tile);
         const tile_plan = temporaryPacketPlan(tile_header);
         var effective_poc_records: std.ArrayList(poc.Record) = .empty;
         defer effective_poc_records.deinit(allocator);
@@ -17006,8 +17186,9 @@ fn decodeStrictMultiTilePlanarToSink(
             true,
         );
         defer catalog.deinit();
+        catalog.headers_checked = tiles_checked;
 
-        if (!window.includes(tile_index, tile.rect)) {
+        if (!tile_selected) {
             const discarded = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
                 tile_header,
@@ -17374,6 +17555,25 @@ fn decodeStrictMultiTileNativeToSink(
 
     var context = try readStrictMultiTileContext(allocator, bytes, header);
     defer context.deinit();
+    return decodeStrictMultiTileNativeToSinkWithContext(allocator, bytes, header, context, false, options, limits, sink);
+}
+
+/// `tiles_checked` says the packet headers of every tile were read when the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread.
+fn decodeStrictMultiTileNativeToSinkWithContext(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    header: TemporaryHeader,
+    context: StrictMultiTileContext,
+    tiles_checked: bool,
+    options: DecodeOptions,
+    limits: NativeSampleLimits,
+    sink: anytype,
+) !void {
+    if (options.resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
+    try checkStrictNativeProfile(header, options);
+
     const window = try strictTileDecodeWindow(context, header, options);
 
     var layout = try inspectNativeCodestreamLayout(allocator, bytes, limits);
@@ -17423,7 +17623,15 @@ fn decodeStrictMultiTileNativeToSink(
     var tile_index: u32 = 0;
     while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
-        const tile_header = try context.tileHeader(header, tile);
+        const tile_selected = window.includes(tile_index, tile.rect);
+        // The packet headers of a tile the request does not select were
+        // read at `open`: its coding parameters are all the checks below
+        // need, and the request's own bounds all they would add.
+        const tile_unread = !tile_selected and tiles_checked;
+        const tile_header = if (tile_unread)
+            (try context.tileCoding(header, tile)).header
+        else
+            try context.tileHeaderWith(allocator, header, tile);
         if (options.resolution_reduction > tile_header.levels) return CodestreamError.InvalidCodestream;
         // A tile may override COD/QCD, so its own header decides the profile.
         try checkStrictNativeProfile(tile_header, options);
@@ -17433,6 +17641,10 @@ fn decodeStrictMultiTileNativeToSink(
                     return CodestreamError.InvalidCodestream;
                 }
             }
+        }
+        if (tile_unread) {
+            if (options.quality_layer_limit > tile_header.layers) return CodestreamError.InvalidCodestream;
+            continue;
         }
         const tile_plan = temporaryPacketPlan(tile_header);
         var effective_poc_records: std.ArrayList(poc.Record) = .empty;
@@ -17458,7 +17670,8 @@ fn decodeStrictMultiTileNativeToSink(
             true,
         );
         defer catalog.deinit();
-        if (!window.includes(tile_index, tile.rect)) {
+        catalog.headers_checked = tiles_checked;
+        if (!tile_selected) {
             _ = try auditStrictPacketCatalogHeadersDiscardingPayload(
                 allocator,
                 tile_header,

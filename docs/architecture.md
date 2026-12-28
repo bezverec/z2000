@@ -299,16 +299,24 @@ reports one region, so the contract is total across tile layouts.
 Every one of those calls validates the whole codestream: the stateful T2 walk
 visits the packet headers of every tile, selected or not. `OpenedCodestream`
 keeps that rule and moves the walk to `open`, for callers that put many
-requests to one codestream. It holds the parsed header and either the
-multi-tile context (tile-part spans, per-tile coding) or the single tile's
-packet catalog, and its RGB requests run the same loops with two things
-switched off: `decodeStrictMultiTileImageToSinkWithContext` does not read a
+requests to one codestream. It holds the header as the native decode's
+reader parses it (where the RGB and planar decodes' reader takes the
+codestream too, it returns the same header; where it does not, its refusal
+is kept and is what those requests return) and either the multi-tile context
+(tile-part spans, per-tile coding) or the single tile's packet catalog. Its
+RGB, planar, and native requests run the same loops with two things
+switched off: the `...ToSinkWithContext` loops do not read a
 tile the window leaves out, and a catalog marked `headers_checked` lets
 `assembleStrictCatalogEntry` pass over a packet none of whose code-blocks the
 request keeps, or whose layer is past the request's last. A precinct is
 passed over in all its layers or read from its first, so the tag trees and
 `Lblock` state of what is read are complete. What the request decodes is
-checked as before; what it does not decode was checked at `open`.
+checked as before; what it does not decode was checked at `open`. What a
+one call checks of an unselected tile against the request itself (the
+reduction against the tile's levels, the layer limit, the native profile of
+the tile's own coding) the planar and native loops still check, in tile
+order, from `StrictMultiTileContext.tileCoding`, so a request is refused
+where the one call refuses it.
 
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at

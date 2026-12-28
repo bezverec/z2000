@@ -1297,8 +1297,12 @@ What is left, in the order of expected gain:
   a lossless 4096-sample tile with precincts; the tile catalogs are not
   kept), and the assembly of a tile is set up for every code-block of
   the tile, kept or not; 1.3 to 2.5 ms of the stage is left on a single
-  tile. Only the RGB decode has an opened form; the one call, and with
-  it the command line, is as described next.
+  tile. The planar and native decodes have the opened form since
+  2026-12-28 (`decodePlanar`, `decodeNative`: a 512-square window at
+  reduction 2 of a 3539x5120 grayscale image in 256-sample tiles with
+  twelve layers, 11.4 to 4.1 ms on one thread). The sink, upsampled, and
+  banded planar entry points have none; the one call, and with it the
+  command line, is as described next.
 - The packet headers of every tile are still read on every request of
   the one call: 4.4
   to 8.5 ms of a request is this stage (4.4 ms on a single 9/7 tile,

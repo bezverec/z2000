@@ -32878,6 +32878,219 @@ test "an opened codestream answers requests as the one call does" {
     try std.testing.expect(!try expectOpenedLikeOneCall(allocator, sidecar[0 .. sidecar.len - 3], &opened_cut, .{}));
 }
 
+/// One request as a planar and as a native decode, each through its one
+/// call and through an opened codestream: a pair decodes the same planes or
+/// refuses with the same error. Returns how many of the two decoded.
+fn expectOpenedPlanesLikeOneCalls(
+    allocator: std.mem.Allocator,
+    j2k: []const u8,
+    opened: *const codestream.OpenedCodestream,
+    options: codestream.DecodeOptions,
+) !usize {
+    var decoded: usize = 0;
+    planar: {
+        var one = codestream.decodeLosslessPlanarWithOptions(allocator, j2k, options) catch |expected| {
+            try std.testing.expectError(expected, opened.decodePlanar(allocator, options));
+            break :planar;
+        };
+        defer one.deinit();
+        var other = try opened.decodePlanar(allocator, options);
+        defer other.deinit();
+        try std.testing.expectEqual(one.width, other.width);
+        try std.testing.expectEqual(one.height, other.height);
+        try std.testing.expectEqual(one.bit_depth, other.bit_depth);
+        try std.testing.expectEqual(one.planes.len, other.planes.len);
+        for (one.planes, other.planes, 0..) |expected, actual, component| {
+            try std.testing.expectEqual(one.componentDimensions(component), other.componentDimensions(component));
+            try std.testing.expectEqualSlices(u16, expected, actual);
+        }
+        decoded += 1;
+    }
+    native: {
+        var one = codestream.decodeLosslessNativeWithOptions(allocator, j2k, options, .{}) catch |expected| {
+            try std.testing.expectError(expected, opened.decodeNative(allocator, options, .{}));
+            break :native;
+        };
+        defer one.deinit();
+        var other = try opened.decodeNative(allocator, options, .{});
+        defer other.deinit();
+        try std.testing.expectEqual(one.reference_x0, other.reference_x0);
+        try std.testing.expectEqual(one.reference_y0, other.reference_y0);
+        try std.testing.expectEqual(one.reference_x1, other.reference_x1);
+        try std.testing.expectEqual(one.reference_y1, other.reference_y1);
+        try std.testing.expectEqual(one.planes.len, other.planes.len);
+        for (one.planes, other.planes) |expected, actual| {
+            try std.testing.expectEqual(expected.layout, actual.layout);
+            try std.testing.expectEqualSlices(i64, expected.samples, actual.samples);
+        }
+        decoded += 1;
+    }
+    return decoded;
+}
+
+test "an opened codestream answers planar and native requests as the one calls do" {
+    const allocator = std.testing.allocator;
+    // `OpenedCodestream` served the interleaved RGB decode alone, and `open`
+    // refused every image that decode does not take. It now takes what the
+    // native decode's reader takes and serves the planar and the native
+    // decode too; a decode that does not take the image refuses it at the
+    // request, with its one call's error.
+    const Fixture = struct { name: []const u8, bytes: []const u8, jp2: bool, planar: bool, rgb: bool = false };
+    const fixtures = [_]Fixture{
+        .{ .name = "gray tiles", .bytes = @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"), .jp2 = true, .planar = true },
+        .{ .name = "4:2:0 tiles", .bytes = @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"), .jp2 = true, .planar = true },
+        .{ .name = "4:2:0 tiles at an origin with POC", .bytes = @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"), .jp2 = true, .planar = true },
+        .{ .name = "sampled 9/7 tiles", .bytes = @embedFile("testdata/kakadu-sampled-97-multitile.j2c"), .jp2 = false, .planar = true },
+        .{ .name = "tile COC and QCC", .bytes = @embedFile("testdata/kakadu-tile-coc-qcc-pltless.j2c"), .jp2 = false, .planar = true, .rgb = true },
+        .{ .name = "empty tail layers", .bytes = @embedFile("testdata/kakadu-empty-tail-layers-tiles.j2c"), .jp2 = false, .planar = true },
+        .{ .name = "signed tiles", .bytes = @embedFile("testdata/kakadu-signed-8bit-multitile.j2c"), .jp2 = false, .planar = false },
+        .{ .name = "29-bit signed tiles", .bytes = @embedFile("testdata/kakadu-signed-29bit-multitile.j2c"), .jp2 = false, .planar = false },
+        .{ .name = "28-bit 9/7", .bytes = @embedFile("testdata/kakadu-97-unsigned28.j2c"), .jp2 = false, .planar = false },
+        .{ .name = "RGB tiles", .bytes = @embedFile("testdata/kakadu-sop-eph-multitile-inline.jp2"), .jp2 = true, .planar = false, .rgb = true },
+        .{ .name = "RGB in one tile", .bytes = @embedFile("testdata/kakadu-singletile-rlc-tileparts-poc-plt.jp2"), .jp2 = true, .planar = true, .rgb = true },
+    };
+    var decoded_requests: usize = 0;
+    var requests_made: usize = 0;
+    for (fixtures) |fixture| {
+        errdefer std.debug.print("opened codestream case failed: {s}\n", .{fixture.name});
+        const j2k = if (fixture.jp2) try jp2.extractParsedCodestream(fixture.bytes) else fixture.bytes;
+        // SIZ: Xsiz, Ysiz, XOsiz, YOsiz.
+        const ox = std.mem.readInt(u32, j2k[16..20], .big);
+        const oy = std.mem.readInt(u32, j2k[20..24], .big);
+        const width = std.mem.readInt(u32, j2k[8..12], .big) - ox;
+        const height = std.mem.readInt(u32, j2k[12..16], .big) - oy;
+        var opened = try codestream.OpenedCodestream.open(allocator, j2k);
+        defer opened.deinit();
+
+        var requests: std.ArrayList(codestream.DecodeOptions) = .empty;
+        defer requests.deinit(allocator);
+        try requests.append(allocator, .{});
+        try requests.append(allocator, .{ .threads = 4 });
+        for ([_]u8{ 1, 2, 9 }) |reduction| try requests.append(allocator, .{ .resolution_reduction = reduction });
+        for ([_]u16{ 1, 2, 99 }) |layers| try requests.append(allocator, .{ .quality_layer_limit = layers });
+        for ([_]u32{ 0, 1, 3, 1024 }) |tile| {
+            try requests.append(allocator, .{ .tile_index = tile });
+            try requests.append(allocator, .{ .tile_index = tile, .resolution_reduction = 1 });
+            try requests.append(allocator, .{ .tile_index = tile, .resolution_reduction = 7 });
+            try requests.append(allocator, .{ .tile_index = tile, .quality_layer_limit = 99 });
+        }
+        for ([_][4]u32{
+            .{ 0, 0, 1, 1 },
+            .{ 0, 0, width, height },
+            .{ width - 1, height - 1, 1, 1 },
+            .{ 3, 5, 9, 4 },
+            .{ width / 2 - 1, height / 2 - 1, 2, 2 },
+            .{ 7, 0, 5, height },
+            .{ width, 0, 4, 4 },
+        }) |r| {
+            const region = codestream.DecodeRegion{ .x0 = ox + r[0], .y0 = oy + r[1], .width = r[2], .height = r[3] };
+            try requests.append(allocator, .{ .reference_region = region });
+            try requests.append(allocator, .{ .reference_region = region, .resolution_reduction = 1, .threads = 3 });
+            try requests.append(allocator, .{ .reference_region = region, .quality_layer_limit = 1 });
+        }
+        for (requests.items) |options| {
+            // Twice: a request leaves the opened codestream as it was.
+            for (0..2) |_| {
+                decoded_requests += try expectOpenedPlanesLikeOneCalls(allocator, j2k, &opened, options);
+                requests_made += 2;
+            }
+        }
+        // The whole image, to see that each decode takes what the table
+        // says: the native decode all of them, the others their own.
+        var native = try opened.decodeNative(allocator, .{}, .{});
+        native.deinit();
+        if (opened.decodePlanar(allocator, .{})) |planes| {
+            var owned = planes;
+            owned.deinit();
+            try std.testing.expect(fixture.planar);
+        } else |_| try std.testing.expect(!fixture.planar);
+        if (opened.decodeRgb(allocator, .{})) |decoded| {
+            var owned = decoded;
+            owned.deinit();
+            try std.testing.expect(fixture.rgb);
+        } else |err| {
+            try std.testing.expect(!fixture.rgb);
+            try std.testing.expectError(err, codestream.decodeLosslessTemporaryWithOptions(allocator, j2k, .{}));
+        }
+    }
+    try std.testing.expect(decoded_requests > 600);
+    try std.testing.expect(requests_made - decoded_requests > 200);
+
+    // Damage is found when the codestream is opened, also in a tile the
+    // request does not select; what a one call still decodes, the opened
+    // codestream decodes the same.
+    const sound: []const u8 = @embedFile("testdata/kakadu-sampled-97-multitile.j2c");
+    const damaged = try allocator.dupe(u8, sound);
+    defer allocator.free(damaged);
+    const first_tile = codestream.DecodeOptions{ .tile_index = 0 };
+    var refused_at_open: usize = 0;
+    var still_decoded: usize = 0;
+    var offset: usize = sound.len - 2;
+    while (offset > sound.len - 400) : (offset -= 7) {
+        @memcpy(damaged, sound);
+        damaged[offset] ^= 0x10;
+        var opened = codestream.OpenedCodestream.open(allocator, damaged) catch {
+            if (codestream.decodeLosslessPlanarWithOptions(allocator, damaged, first_tile)) |decoded| {
+                var owned = decoded;
+                owned.deinit();
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            if (codestream.decodeLosslessNativeWithOptions(allocator, damaged, first_tile, .{})) |decoded| {
+                var owned = decoded;
+                owned.deinit();
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            refused_at_open += 1;
+            continue;
+        };
+        defer opened.deinit();
+        still_decoded += try expectOpenedPlanesLikeOneCalls(allocator, damaged, &opened, first_tile);
+        _ = try expectOpenedPlanesLikeOneCalls(allocator, damaged, &opened, .{});
+    }
+    try std.testing.expect(refused_at_open > 0);
+    try std.testing.expect(still_decoded > 0);
+
+    // Requests do not change an opened codestream: threads share one, each
+    // with a decode of its own kind.
+    {
+        const tiled = try jp2.extractParsedCodestream(@embedFile("testdata/kakadu-rpcl-420-multitile.jp2"));
+        var opened = try codestream.OpenedCodestream.open(allocator, tiled);
+        defer opened.deinit();
+        const Shared = struct {
+            opened: *const codestream.OpenedCodestream,
+            bytes: []const u8,
+            options: codestream.DecodeOptions,
+            failed: bool = false,
+
+            fn run(self: *@This()) void {
+                for (0..6) |_| {
+                    const decoded = expectOpenedPlanesLikeOneCalls(std.heap.smp_allocator, self.bytes, self.opened, self.options) catch {
+                        self.failed = true;
+                        return;
+                    };
+                    if (decoded != 2) self.failed = true;
+                }
+            }
+        };
+        var shared = [_]Shared{
+            .{ .opened = &opened, .bytes = tiled, .options = .{} },
+            .{ .opened = &opened, .bytes = tiled, .options = .{ .tile_index = 1 } },
+            .{ .opened = &opened, .bytes = tiled, .options = .{ .reference_region = .{ .x0 = 3, .y0 = 5, .width = 9, .height = 4 } } },
+            .{ .opened = &opened, .bytes = tiled, .options = .{ .resolution_reduction = 1, .threads = 2 } },
+        };
+        var threads: [shared.len]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&shared, &threads) |*job, *thread| {
+            thread.* = try std.Thread.spawn(.{}, Shared.run, .{job});
+            started += 1;
+        }
+        for (threads[0..started]) |thread| thread.join();
+        started = 0;
+        for (shared) |job| try std.testing.expect(!job.failed);
+    }
+}
+
 test "decoded planes carry the size of the request on the reference grid" {
     const allocator = std.testing.allocator;
     // `SamplePlanes.width` and `height` are the requested window on the
