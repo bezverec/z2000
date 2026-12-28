@@ -1320,11 +1320,12 @@ What is left, in the order of expected gain:
   JP2 wrapper and the codestream reader each scan the packets for
   markers, and a stream without packet lengths in one tile has its
   headers read twice.
-- The planar decoder has the reduced planes of the RGB path since
-  2026-12-28 (a 3539x5120 grayscale 9/7 image at reduction 3: 69 to
-  39 ms on one thread, 149 to 13 MiB). Components with a transform of
-  their own and the native decoder still use whole planes for a
-  reduction, and the native decoder has no view.
+- The planar and native decoders have the reduced planes of the RGB
+  path since 2026-12-28 (a 3539x5120 grayscale 9/7 image at reduction 3:
+  planar 69 to 39 ms on one thread and 149 to 13 MiB, native 72 to
+  56 ms and 156 to 20 MiB). The planar decode of components with a
+  transform of their own still uses whole planes for a reduction, and
+  the native decoder has no view.
 - With a view the block stage is most of what is left beside the catalog.
   The region's block windows are exact now, so what remains there is the
   block decoder itself and 64-sample blocks decoded whole for the few

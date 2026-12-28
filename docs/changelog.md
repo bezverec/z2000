@@ -5,6 +5,42 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Reduced Native Decode Works In Planes Of The Reduced Size (0.3.0 line)
+
+- The native decode (`decodeLosslessNativeWithOptions`, `j2k-to-zraw`,
+  `j2k-to-pgx`) was the last to allocate, clear, and transform the
+  coefficient plane of the whole tile-component for a reduced decode,
+  for 9/7 with a float plane beside it, and with a component transform
+  three such pairs at once. Its planes now have the retained
+  resolution's size (`NativePlaneGeometry`), on all of its paths: 5/3 in
+  32 and 64 bits, 9/7 in f32 and f64, with RCT and ICT, in one tile and
+  in each tile of a tiled image.
+- Output unchanged. The native decode of 220 files (the fixtures and
+  the streams of the two entries below) and 20 damaged copies of each,
+  139,404 requests (whole image, reductions, layer limits, tiles,
+  regions, one and four threads) in ReleaseSafe: 40,539 decode to the
+  same samples as the previous build, the rest fail with the same
+  error. 2,904 regions of the undamaged files equal the same part of
+  the whole decode. The command line gives the same bytes or the same
+  error in 5,058 runs. A new test holds the reduced native decode to
+  the RGB decode of the same stream, to the sample for 5/3 and to one
+  step for 9/7, on one, two, and eight threads.
+- 3539x5120 (Kakadu 8.4.1), `j2k-to-zraw`, wall time of the process,
+  median of five, and peak working set, on one thread and on four:
+
+  | stream, reduction | one thread | four threads | peak |
+  |---|---|---|---|
+  | gray 5/3, 3 | 61 to 40 ms | 39 to 28 ms | 87 to 20 MiB |
+  | gray 9/7, 3 | 72 to 56 ms | 61 to 40 ms | 156 to 20 MiB |
+  | gray 9/7, 5 | 50 to 22 ms | 50 to 25 ms | 153 to 16 MiB |
+  | gray 9/7 in 1024-sample tiles, 3 | 97 to 48 ms | 83 to 41 ms | 26 to 19 MiB |
+  | RGB 5/3 with RCT, 2 | 350 to 310 ms | 216 to 163 ms | 265 to 71 MiB |
+  | RGB 5/3 with RCT, 3 | 143 to 90 ms | 103 to 57 ms | 244 to 41 MiB |
+  | RGB 9/7 with ICT, 3 | 194 to 114 ms | 146 to 64 ms | 443 to 35 MiB |
+
+  A region of a native decode still synthesizes each tile it meets
+  whole.
+
 ### A Reduced Planar Decode Works In Planes Of The Reduced Size (0.3.0 line)
 
 - The decodes that return a plane per component allocated, cleared, and

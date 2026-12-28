@@ -6329,28 +6329,108 @@ const NativeComponentInverse = struct {
     shape: wavelet_int.ResolutionShape,
 };
 
+/// The plane a native component is decoded and synthesized in. Without a
+/// reduction it is the tile-component's. With one it holds the retained
+/// resolution alone, as the planes of the RGB and planar decodes do: that
+/// resolution is a tile-component of its own with `discarded` fewer levels,
+/// whose origin and every coarser level's are the tile-component's (ceiling
+/// divisions nest), so each lifting step is the one a reduced transform of
+/// the whole plane runs. The bands and the block rectangles stay the whole
+/// tile-component's; the retained ones lie in the plane.
+const NativePlaneGeometry = struct {
+    /// Row stride and rows of the plane.
+    width: usize,
+    height: usize,
+    /// Decomposition levels the plane holds.
+    levels: u8,
+    /// Finest of those levels that are not synthesized.
+    reduction: u8,
+    /// Finest levels of the tile-component the plane leaves out.
+    discarded: u8,
+    x0: u32,
+    y0: u32,
+
+    fn of(catalog: StrictPacketBlockCatalog, component: usize, levels: u8, reduction: u8) !NativePlaneGeometry {
+        const width = catalog.component_widths[component];
+        const height = catalog.component_heights[component];
+        const x0 = catalog.component_x0[component];
+        const y0 = catalog.component_y0[component];
+        if (reduction != 0 and reduction <= levels) {
+            const reduced_width = try reducedGridLength(x0, width, reduction);
+            const reduced_height = try reducedGridLength(y0, height, reduction);
+            if (reduced_width != 0 and reduced_height != 0) return .{
+                .width = reduced_width,
+                .height = reduced_height,
+                .levels = levels - reduction,
+                .reduction = 0,
+                .discarded = reduction,
+                .x0 = reducedGridCoordinate(x0, reduction),
+                .y0 = reducedGridCoordinate(y0, reduction),
+            };
+        }
+        return .{ .width = width, .height = height, .levels = levels, .reduction = reduction, .discarded = 0, .x0 = x0, .y0 = y0 };
+    }
+
+    /// The tile-component's decomposition levels.
+    fn componentLevels(self: NativePlaneGeometry) u8 {
+        return self.levels + self.discarded;
+    }
+
+    /// The plane, with the component's code-blocks decoded into it
+    /// (`prepareStrictComponentFill` takes a plane of the retained
+    /// resolution's size for one).
+    fn decodeBlocks(
+        self: NativePlaneGeometry,
+        comptime Coefficient: type,
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        component: usize,
+        options: DecodeOptions,
+    ) ![]Coefficient {
+        if (component >= catalog.component_count) return CodestreamError.InvalidCodestream;
+        const plane = try allocator.alloc(Coefficient, try std.math.mul(usize, self.width, self.height));
+        errdefer allocator.free(plane);
+        try fillStrictComponentCoefficientsFromBlockCatalog(
+            allocator,
+            catalog.component_widths[component],
+            catalog.component_heights[component],
+            self.componentLevels(),
+            catalog,
+            component,
+            componentRoiShiftForHeader(header, component),
+            options,
+            plane,
+            null,
+            null,
+        );
+        return plane;
+    }
+};
+
 fn inverseNativeComponentPlane(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     catalog: StrictPacketBlockCatalog,
     component: usize,
     plane: NativeCoefficientPlane,
-    width: usize,
-    height: usize,
-    levels: u8,
-    reduction: u8,
+    geometry: NativePlaneGeometry,
     workspace: *wavelet_int.Workspace,
     threads: u8,
 ) !NativeComponentInverse {
-    const x0 = catalog.component_x0[component];
-    const y0 = catalog.component_y0[component];
+    const width = geometry.width;
+    const height = geometry.height;
+    const levels = geometry.levels;
+    const reduction = geometry.reduction;
+    const x0 = geometry.x0;
+    const y0 = geometry.y0;
     const coefficients = switch (plane) {
         .narrow => |narrow| narrow,
         // Only reversible components take the wide path, through the checked
         // scalar i64 5/3.
         .wide => |wide| {
             if (componentTransformForHeader(header, component) == .irreversible_9_7) {
-                const synthesized = try inverseNativeIrreversiblePlaneF64(allocator, header, catalog, component, wide, width, height, levels, reduction);
+                const synthesized = try inverseNativeIrreversiblePlaneF64(allocator, header, catalog, component, wide, geometry);
                 defer allocator.free(synthesized.plane);
                 for (0..synthesized.shape.height) |row| {
                     const base = row * width;
@@ -6389,10 +6469,7 @@ fn inverseNativeComponentPlane(
                 catalog,
                 component,
                 coefficients,
-                width,
-                height,
-                levels,
-                reduction,
+                geometry,
             );
             defer allocator.free(synthesized.plane);
             for (0..synthesized.shape.height) |row| {
@@ -6408,7 +6485,7 @@ fn inverseNativeComponentPlane(
 
 /// One irreversible component after dequantization and 9/7 synthesis, before
 /// rounding. The samples occupy the top-left `shape` of `plane` (row stride is
-/// the component width); the caller owns `plane`.
+/// the geometry's width); the caller owns `plane`.
 const NativeIrreversiblePlane = struct {
     plane: []f32,
     shape: wavelet_int.ResolutionShape,
@@ -6420,13 +6497,14 @@ fn inverseNativeIrreversiblePlane(
     catalog: StrictPacketBlockCatalog,
     component: usize,
     coefficients: []const i32,
-    width: usize,
-    height: usize,
-    levels: u8,
-    reduction: u8,
+    geometry: NativePlaneGeometry,
 ) !NativeIrreversiblePlane {
+    // The bands and their steps are the whole tile-component's.
     const x0 = catalog.component_x0[component];
     const y0 = catalog.component_y0[component];
+    const width = catalog.component_widths[component];
+    const height = catalog.component_heights[component];
+    const levels = geometry.componentLevels();
     const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
     const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
     const x1 = std.math.add(u32, x0, width_u32) catch return CodestreamError.InvalidCodestream;
@@ -6444,19 +6522,22 @@ fn inverseNativeIrreversiblePlane(
             try irreversibleBandStepSizeFor(.{ .style = header.quantization }, depth, band.kind, band.level, levels);
         delta.* = irreversibleBandDelta(depth, band.kind, step);
     }
-    const plane = try allocator.alloc(f32, try std.math.mul(usize, width, height));
+    const pixels = try std.math.mul(usize, geometry.width, geometry.height);
+    if (coefficients.len != pixels) return CodestreamError.InvalidCodestream;
+    const plane = try allocator.alloc(f32, pixels);
     errdefer allocator.free(plane);
     var job = IrreversibleInversePlaneJob{
         .quantized = coefficients,
         .plane = plane,
-        .width = width,
-        .height = height,
-        .levels = levels,
-        .x0 = x0,
-        .y0 = y0,
+        .width = geometry.width,
+        .height = geometry.height,
+        .levels = geometry.levels,
+        .x0 = geometry.x0,
+        .y0 = geometry.y0,
         .bands = bands,
         .deltas = deltas,
-        .reduction = reduction,
+        .reduction = geometry.reduction,
+        .discarded_levels = geometry.discarded,
         .blocks = irreversibleMidpointBlocks(header, catalog, component),
     };
     try irreversibleInversePlane(&job);
@@ -6485,15 +6566,18 @@ fn inverseNativeIrreversiblePlaneF64(
     catalog: StrictPacketBlockCatalog,
     component: usize,
     coefficients: []const i64,
-    width: usize,
-    height: usize,
-    levels: u8,
-    reduction: u8,
+    geometry: NativePlaneGeometry,
 ) !NativeIrreversiblePlaneF64 {
+    // The bands and their steps are the whole tile-component's; `width` and
+    // `height` below are the plane's.
     const x0 = catalog.component_x0[component];
     const y0 = catalog.component_y0[component];
-    const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
-    const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
+    const levels = geometry.componentLevels();
+    const reduction = geometry.reduction + geometry.discarded;
+    const width = geometry.width;
+    const height = geometry.height;
+    const width_u32 = std.math.cast(u32, catalog.component_widths[component]) orelse return CodestreamError.InvalidCodestream;
+    const height_u32 = std.math.cast(u32, catalog.component_heights[component]) orelse return CodestreamError.InvalidCodestream;
     const x1 = std.math.add(u32, x0, width_u32) catch return CodestreamError.InvalidCodestream;
     const y1 = std.math.add(u32, y0, height_u32) catch return CodestreamError.InvalidCodestream;
     const bands = try subband.makeBandsForRegion(allocator, x0, y0, x1, y1, levels);
@@ -6545,7 +6629,7 @@ fn inverseNativeIrreversiblePlaneF64(
             }
         }
     }
-    const shape = try wavelet.inverse97ReducedOriginF64(allocator, plane, width, height, levels, reduction, x0, y0);
+    const shape = try wavelet.inverse97ReducedOriginF64(allocator, plane, width, height, geometry.levels, geometry.reduction, geometry.x0, geometry.y0);
     return .{ .plane = plane, .shape = .{ .width = shape.width, .height = shape.height, .x0 = shape.x0, .y0 = shape.y0 } };
 }
 
@@ -6572,28 +6656,15 @@ fn reconstructNativeIctComponentsF64(
     errdefer for (planes[0..built]) |plane| plane.plane.deinit(allocator);
     while (built < planes.len) : (built += 1) {
         const component = built;
-        const levels = componentLevelsForHeader(header, component);
-        const width = catalog.component_widths[component];
-        const height = catalog.component_heights[component];
-        const coefficients = try reconstructStrictComponentCoefficientsAs(
-            i64,
-            allocator,
-            width,
-            height,
-            levels,
-            catalog,
-            component,
-            componentRoiShiftForHeader(header, component),
-            options,
-            null,
-        );
-        const synthesized = inverseNativeIrreversiblePlaneF64(allocator, header, catalog, component, coefficients, width, height, levels, options.resolution_reduction) catch |err| {
+        const geometry = try NativePlaneGeometry.of(catalog, component, componentLevelsForHeader(header, component), options.resolution_reduction);
+        const coefficients = try geometry.decodeBlocks(i64, allocator, header, catalog, component, options);
+        const synthesized = inverseNativeIrreversiblePlaneF64(allocator, header, catalog, component, coefficients, geometry) catch |err| {
             allocator.free(coefficients);
             return err;
         };
         planes[component] = .{
             .plane = .{ .wide = coefficients },
-            .stride = width,
+            .stride = geometry.width,
             .inverse = .{ .shape = synthesized.shape },
         };
         floats[component] = synthesized.plane;
@@ -6694,14 +6765,12 @@ fn reconstructNativeComponent(
     options: DecodeOptions,
     workspace: *wavelet_int.Workspace,
 ) !NativeReconstructedComponent {
-    const levels = componentLevelsForHeader(header, component);
-    const width = catalog.component_widths[component];
-    const height = catalog.component_heights[component];
-    const roi_shift = componentRoiShiftForHeader(header, component);
+    if (component >= catalog.component_count) return CodestreamError.InvalidCodestream;
+    const geometry = try NativePlaneGeometry.of(catalog, component, componentLevelsForHeader(header, component), options.resolution_reduction);
     const plane: NativeCoefficientPlane = if (nativeComponentNeedsWidePlane(header, catalog, component))
-        .{ .wide = try reconstructStrictComponentCoefficientsAs(i64, allocator, width, height, levels, catalog, component, roi_shift, options, null) }
+        .{ .wide = try geometry.decodeBlocks(i64, allocator, header, catalog, component, options) }
     else
-        .{ .narrow = try reconstructStrictComponentCoefficientsAs(i32, allocator, width, height, levels, catalog, component, roi_shift, options, null) };
+        .{ .narrow = try geometry.decodeBlocks(i32, allocator, header, catalog, component, options) };
     errdefer plane.deinit(allocator);
     const inverse = try inverseNativeComponentPlane(
         allocator,
@@ -6709,14 +6778,11 @@ fn reconstructNativeComponent(
         catalog,
         component,
         plane,
-        width,
-        height,
-        levels,
-        options.resolution_reduction,
+        geometry,
         workspace,
         options.threads,
     );
-    return .{ .plane = plane, .stride = width, .inverse = inverse };
+    return .{ .plane = plane, .stride = geometry.width, .inverse = inverse };
 }
 
 /// The inverse RCT (ISO/IEC 15444-1 G.2.2) over reconstructed Y/Db/Dr planes
@@ -6821,37 +6887,22 @@ fn reconstructNativeIctComponents(
     errdefer for (planes[0..built]) |plane| plane.plane.deinit(allocator);
     while (built < planes.len) : (built += 1) {
         const component = built;
-        const levels = componentLevelsForHeader(header, component);
-        const width = catalog.component_widths[component];
-        const height = catalog.component_heights[component];
-        const coefficients = try reconstructStrictComponentCoefficientsFromBlockCatalog(
-            allocator,
-            width,
-            height,
-            levels,
-            catalog,
-            component,
-            componentRoiShiftForHeader(header, component),
-            options,
-            null,
-        );
+        const geometry = try NativePlaneGeometry.of(catalog, component, componentLevelsForHeader(header, component), options.resolution_reduction);
+        const coefficients = try geometry.decodeBlocks(i32, allocator, header, catalog, component, options);
         const synthesized = inverseNativeIrreversiblePlane(
             allocator,
             header,
             catalog,
             component,
             coefficients,
-            width,
-            height,
-            levels,
-            options.resolution_reduction,
+            geometry,
         ) catch |err| {
             allocator.free(coefficients);
             return err;
         };
         planes[component] = .{
             .plane = .{ .narrow = coefficients },
-            .stride = width,
+            .stride = geometry.width,
             .inverse = .{ .shape = synthesized.shape },
         };
         floats[component] = synthesized.plane;
@@ -6990,12 +7041,12 @@ fn decodeStrictSingleTileNative(
             try reconstructNativeComponent(allocator, kept_header, kept_catalog.*, kept_component, options, &workspace);
         defer if (!from_rct) reconstructed.plane.deinit(allocator);
         const inverse = reconstructed.inverse;
-        // The reconstruction occupies the top-left `inverse.shape` of the
-        // component plane, row stride `component_width`.
+        // The reconstruction occupies the top-left `inverse.shape` of its
+        // plane, row stride `reconstructed.stride`.
         const decoded_width = inverse.shape.width;
         const decoded_height = inverse.shape.height;
         if (decoded_width > component_width or decoded_height > component_height or
-            reconstructed.stride != component_width)
+            decoded_width > reconstructed.stride)
         {
             return CodestreamError.InvalidCodestream;
         }
@@ -7035,7 +7086,7 @@ fn decodeStrictSingleTileNative(
         const maximum = try plane_layout.maximumSample();
         switch (reconstructed.plane) {
             inline else => |coefficients| for (0..plane_layout.height) |row| {
-                const source_row = coefficients[(source_y + row) * component_width + source_x ..][0..plane_layout.width];
+                const source_row = coefficients[(source_y + row) * reconstructed.stride + source_x ..][0..plane_layout.width];
                 const destination_row = output.planes[component].samples[row * plane_layout.width ..][0..plane_layout.width];
                 for (source_row, destination_row) |coefficient, *sample| {
                     const value = @as(i64, coefficient) + level_shift;
@@ -17496,7 +17547,6 @@ fn decodeStrictMultiTileNativeToSink(
                 _ = try windows.reserve(component, empty_layout);
                 continue;
             };
-            const source_width = kept_catalog.component_widths[kept_component];
             const from_rct = rct_components != null and kept_component < 3;
             const reconstructed = if (from_rct)
                 rct_components.?[kept_component]
@@ -17581,7 +17631,7 @@ fn decodeStrictMultiTileNativeToSink(
             const maximum = try plane_layout.maximumSample();
             switch (reconstructed.plane) {
                 inline else => |coefficients| for (0..copy_height) |row| {
-                    const source_start = (source_y + row) * source_width + source_x;
+                    const source_start = (source_y + row) * reconstructed.stride + source_x;
                     const source_row = coefficients[source_start..][0..copy_width];
                     const destination_row = samples[row * copy_width ..][0..copy_width];
                     for (source_row, destination_row) |coefficient, *sample| {
