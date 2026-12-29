@@ -335,6 +335,36 @@ a request past them takes the loop over every tile, which checks each in
 tile order from `StrictMultiTileContext.tileCoding`, so it is refused
 where the one call refuses it.
 
+A region request on a tile whose geometry is kept also leaves the
+code-blocks outside its window alone. The one call sets up an entry of
+the tile's assembly for every code-block before the walk and copies every
+one into the block catalog after it, whichever packets the walk reads;
+on a tile of thousands of code-blocks that was more than the window's own
+work. The window view (`StrictWindowView`) is what tells the blocks
+apart, and it is made after the catalog, so its decision is taken first:
+`StrictWindowFrame.predict` runs the parts of `StrictWindowView.init`
+and `initPlanar` that read only the tile's extents, and yields the
+tile's and the view's bands for every component the decode keeps. With a
+frame the walk uses lazy assemblies (`StrictComponentAssembly.initLazy`):
+a bit per block says whether its data is kept, one record per band what a
+block of it starts with, and a block's entry is made when a packet first
+holds data of it (`StrictLazyAssemblyBlocks.touch`). What the walk reads
+and checks is the same. `strictPartialBlockCatalogFromAssemblies` then
+lists, per component, only the blocks the view holds, each as the whole
+catalog has it (`StrictPacketBlockCatalog.partial`), after the checks the
+whole build makes of every block a packet held data of. The view is
+still made by `init` or `initPlanar`, of that catalog, and the check of
+the tile's code-blocks before a view
+(`validateStrictBlockCatalogForWindowView`) reads them from the geometry
+(`geometry_blocks`), where their bands and places are. Where the frame
+and the view could disagree the request does not guess: a region that
+needs a block outside the frame's view gets the whole catalog
+(`StrictComponentAssembly.materialize` gives the assemblies the one call
+has), a partial catalog is never decoded as a whole tile, and a view
+that placed a block otherwise would fail its own coverage check. The
+one call takes none of this, so it stays the reference the opened
+requests are held to.
+
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
 `floor(reference/XRsiz)`, which for a subsampled component sits one sample

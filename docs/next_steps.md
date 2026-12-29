@@ -1322,15 +1322,25 @@ What is left, in the order of expected gain:
   tile). Since 2026-12-29 a request also visits only the tiles under
   its window, where it walked the grid four times: a 16-square window
   of a 9/7 image in 17,760 tiles of 32 samples takes 0.06 ms (1.34
-  before). What an opened request still pays in the stage: the
-  assembly of a tile is set up, and its block catalog filled, for every
-  code-block of the tile, kept or not, about 5% of a small request on a
-  4096-sample tile (assemblies that hold only the window's code-blocks
-  would remove it); the copy of the kept code-blocks' bytes into the
+  before). Since 2026-12-29 a region request on a tile whose geometry
+  is kept also sets up and lists only the code-blocks its window view
+  holds, where it set up an assembly entry and a catalog entry for
+  every code-block of the tile: on a single 3539x5120 tile the stage of
+  a 16-square window went from 0.4 to 0.1 ms (gray) and from 1.3 or 1.6
+  to 0.3 ms (RGB), which on an HT image is the request from 1.6 to
+  0.46 ms. What an opened request still pays in the stage: three passes
+  over a bit or a record per code-block of the tile (which the region
+  keeps, which the view holds, and the check that the tile's
+  code-blocks cover its bands, which depends on the geometry and the
+  reduction alone and could be answered once per opened codestream),
+  together 15 to 20% of a 16-square HT request on a tile of 5,900 to
+  17,700 code-blocks; the copy of the kept code-blocks' bytes into the
   request's buffer takes four times as long in some processes, 0.2 ms
   of a 512-square window on 8-layer tiles, by where the allocator puts
-  the buffers (cause not found, see the changelog); 0.4 to 1.3 ms of
-  the stage is left on a single 3539x5120 tile. The one call still
+  the buffers (cause not found, see the changelog). A request whose
+  view would be more than half the tile, and a tile whose geometry did
+  not fit `kept_tile_bytes`, take the whole assembly as before. The one
+  call still
   derives a tile's geometry twice, in the tile's reader and in the walk
   over its packets, where `open` now derives it once. Tiles of 32
   samples are slower on four threads than on one (a 512-square window

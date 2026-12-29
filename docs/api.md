@@ -844,7 +844,11 @@ Primary public functions:
   hold something it keeps, and returns what its one call returns for the
   same options, or refuses with the same error.
   A request visits only the tiles its window can meet, so what it costs
-  does not grow with the number of tiles in the image.
+  does not grow with the number of tiles in the image. A region request
+  that decodes a window of a tile (at most half of it) also leaves the
+  tile's other code-blocks alone where the tile's geometry is kept, so a
+  small window of an image in one tile costs little more than its own
+  code-blocks.
   `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
   bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
   catalog (a record of about 80 bytes per packet, and a copy of the packets

@@ -5,6 +5,100 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Region Request On An Opened Codestream Leaves The Tile's Other Code-Blocks Alone (0.3.0 line)
+
+- A region request on an opened codestream read only the packets that
+  hold something it keeps, but around that walk it still worked on
+  every code-block of the tile: an entry of the tile's assembly was set
+  up for each before the walk (about 180 bytes), and each was copied
+  into the block catalog after it (about 110 bytes), where the request
+  marked, compacted, placed, and checked them all. On a tile of
+  thousands of code-blocks that decode fast this was most of a small
+  request: a 16-square window at reduction 3 of a 3539x5120 RGB HT
+  image in one tile, 17,700 code-blocks, took 1.6 ms, about 0.5 ms of
+  it in the window's own code-blocks.
+- Such a request now sets up an entry when a packet first holds data
+  of its code-block, and lists in the block catalog only the
+  code-blocks its window view holds. The view decides which those are,
+  and it used to be made of the finished catalog, so what it decides
+  before it looks at a block is now found first, from the tile's
+  extents and the kept geometry (`StrictWindowFrame`). The walk reads,
+  checks, and keeps what it did; every check the whole catalog's
+  build makes of a code-block a packet held data of is still made; and
+  the check that the tile's code-blocks cover its bands reads them from
+  the geometry.
+- Who takes it: a request with a region, on a tile whose geometry
+  `open` kept (a codestream that is one tile always, a tile of many up
+  to `OpenOptions.kept_tile_bytes`), when a window view applies, which
+  is when the view is at most half the tile. Every other request, and
+  the one call, and with it the command line, sets up and lists every
+  code-block as before. Where the prediction cannot stand in for the
+  catalog (the region needs a code-block outside the view) the request
+  makes the whole assembly and catalog of what it read; no stream
+  among the tests needs that. A profiled request counts in
+  `packet_catalog_payload_bytes_discarded` the listed code-blocks
+  alone.
+- The same answers. The 220 files of the entries below and 20 damaged
+  copies of each, as RGB, planar, and native requests with regions,
+  tiles, layer limits, and reductions, one call against an opened
+  codestream that kept everything and one that kept about half, three
+  quarters, or nothing, in ReleaseSafe: 529,584 requests, 85,553
+  decoded the same, 280,615 refused by all with the same error,
+  163,416 refused at `open` and by the one call, none answered by one
+  and refused by another; these are the totals of the entry below, as
+  they must be. Nine 3539x5120 images, three of them HT in one tile:
+  1,188 requests, 440 decoded the same and 748 refused alike. The
+  command line gives the same bytes or error in 5,058 runs. A new test
+  builds, for 26 fixtures and damaged copies of them, the lazy
+  assemblies and the partial catalog beside the whole ones for random
+  small windows, reductions, layer limits, thread counts, and both
+  views: the walks count the same, lazy assemblies made whole give the
+  whole catalog, and every listed code-block equals its entry in the
+  whole catalog, payload included (1,836 partial catalogs with 24,483
+  code-blocks listed, 2,282 of them without data, 24,980 left out, and
+  224 components set aside). The existing tests of the opened
+  codestream decode through a partial catalog more than a thousand
+  times, in all three kinds of request.
+- 3539x5120 images made with Kakadu 8.4.1, a request on an opened
+  codestream before and after, on one thread, five interleaved runs of
+  40 to 3,000 requests each: the catalog stage of the request (median
+  of the runs' means) and, in brackets, the whole request (best) in ms.
+  The window is at reduction 3 and 2, in the last file, whose tiles
+  have two levels, at 0 and 2.
+
+  | file | tiles | 16 window | 512 window |
+  |---|---|---|---|
+  | RGB 5/3 HT, one tile | 1 | 1.64 to 0.24 (1.60 to 0.46) | 1.69 to 0.35 (2.76 to 1.65) |
+  | RGB 9/7 HT, one tile | 1 | 1.61 to 0.27 (1.94 to 0.81) | 1.74 to 0.38 (3.93 to 2.75) |
+  | gray 5/3 HT, one tile | 1 | 0.55 to 0.09 (0.54 to 0.17) | 0.44 to 0.13 (0.90 to 0.59) |
+  | gray 5/3, one tile | 1 | 0.43 to 0.12 (2.89 to 2.56) | 0.49 to 0.22 (10.3 to 9.9) |
+  | RGB 9/7, one tile | 1 | 1.34 to 0.32 (13.0 to 12.0) | 1.53 to 0.58 (33.2 to 31.9) |
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 2 | 0.36 to 0.10 (2.83 to 2.55) | 0.41 to 0.15 (10.2 to 9.9) |
+  | RGB 5/3, 1024-sample tiles, precincts, 8 layers | 20 | 0.12 to 0.06 (2.94 to 2.88) | 0.56 to 0.23 (16.5 to 15.9) |
+  | RGB 9/7 HT, 512-sample tiles | 70 | 0.036 to 0.036 (0.075 to 0.075) | 0.24 to 0.26 (1.19 to 1.17) |
+  | gray 5/3, 64-sample tiles | 4,480 | 0.008 to 0.009 (0.25 to 0.24) | 0.37 to 0.39 (2.80 to 2.77) |
+
+  The stage before was 1.0 to 1.6 ms from run to run on the first two
+  files: the request allocated and filled about 5 MiB for the
+  code-blocks it did not decode. A 256-square window at full resolution
+  of those two: 1.87 to 0.71 (6.7 to 5.6) and 1.97 to 0.68 (8.3 to
+  7.2). The native request, which reports no stages, on the gray HT
+  image: 0.46 to 0.17 ms for the 16 window. On four threads the stage
+  is the same, so the whole request gains more: the 16 window of the
+  RGB 5/3 HT image takes 1.03 to 0.31 ms, of the gray one 0.40 to 0.12,
+  of the RGB 9/7 image without HT 4.6 to 3.7, and of the 4096-sample
+  tiles 1.15 to 0.82 ms.
+- Tiles of few code-blocks have nothing to gain and lose nothing that
+  can be measured: a tile that the window covers by more than half is
+  set aside before anything is predicted. The 512 window over RGB 9/7
+  256-sample tiles with twelve layers measured 0.42 to 0.55 ms in the
+  stage, which is the two-valued copy of the entry below: over seven
+  heap arrangements each build takes 0.33 to 0.57 ms, 0.44 on average
+  for both.
+- `open` is as it was (best of 21 in three interleaved runs: 5.5 ms for
+  the RGB 5/3 HT image, 1.1 to 1.3 for the 4096-sample tiles, 53 to 57
+  for the 4,480 tiles, before and after).
+
 ### A Request On An Opened Codestream Visits Only Its Tiles (0.3.0 line)
 
 - A request on an opened tiled codestream walked the whole tile grid

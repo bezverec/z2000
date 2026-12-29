@@ -4014,6 +4014,18 @@ pub const StrictPacketBlockCatalog = struct {
     /// (`StrictPacketBlock.coded_width`), which only the plane fill
     /// (`fillStrictComponentsCoefficientsFromBlockCatalog`) decodes.
     window_view: bool = false,
+    /// Set by `strictPartialBlockCatalogFromAssemblies`: `components` list,
+    /// of every tile-component, only the blocks a `StrictWindowView` of the
+    /// request holds, in the tile's order. Only such a view is made of it.
+    /// The blocks left out hold no payload the request keeps; a packet may
+    /// have held data of one, which `DecodeTimings`'
+    /// `packet_catalog_payload_bytes_discarded` then does not count.
+    partial: bool = false,
+    /// With `partial`, per component every code-block of the tile-component
+    /// as its geometry has it, for what a decode checks of all of them
+    /// (`validateStrictBlockCatalogForWindowView`). Borrowed from the
+    /// geometry an `OpenedCodestream` keeps.
+    geometry_blocks: [][]const subband.CodeBlock = &.{},
 
     fn init(allocator: std.mem.Allocator, component_count: u16) !StrictPacketBlockCatalog {
         if (component_count == 0) return CodestreamError.UnsupportedPayload;
@@ -4071,6 +4083,7 @@ pub const StrictPacketBlockCatalog = struct {
         if (self.component_y0.len > 0) self.allocator.free(self.component_y0);
         if (self.components.len > 0) self.allocator.free(self.components);
         if (self.payloads.len > 0) self.allocator.free(self.payloads);
+        if (self.geometry_blocks.len > 0) self.allocator.free(self.geometry_blocks);
         self.* = undefined;
     }
 
@@ -4434,6 +4447,66 @@ const StrictComponentAssembly = struct {
     /// list once per contribution, and an arena turns those thousands of
     /// small allocations into bumps, all released with the assembly.
     payload_arena: std.heap.ArenaAllocator,
+    /// Set instead of `blocks`, which is then empty, by a walk that sets a
+    /// block up when a packet first holds data of it (`initLazy`).
+    lazy: ?StrictLazyAssemblyBlocks = null,
+
+    /// An assembly for a walk that reads a few of the tile-component's
+    /// packets, as a region request on an opened codestream does: setting
+    /// every block up first, and copying every one into the block catalog
+    /// after, was most of such a request on a tile of many blocks whose
+    /// code-blocks decode fast. `initializeStrictLazyAssembliesGeometry`
+    /// comes next.
+    fn initLazy(allocator: std.mem.Allocator, source: []const subband.CodeBlock, band_count: usize) !StrictComponentAssembly {
+        if (source.len >= StrictLazyAssemblyBlocks.unset) return CodestreamError.InvalidCodestream;
+        const slots = try allocator.alloc(u32, source.len);
+        errdefer allocator.free(slots);
+        @memset(slots, StrictLazyAssemblyBlocks.unset);
+        const retained = try allocator.alloc(usize, (source.len + @bitSizeOf(usize) - 1) / @bitSizeOf(usize));
+        errdefer allocator.free(retained);
+        @memset(retained, 0);
+        const bands = try allocator.alloc(StrictLazyAssemblyBlocks.BandStart, band_count);
+        for (bands) |*band| band.* = .{};
+        return .{
+            .allocator = allocator,
+            .blocks = &.{},
+            .payload_arena = std.heap.ArenaAllocator.init(allocator),
+            .lazy = .{ .source = source, .slots = slots, .retained = retained, .bands = bands },
+        };
+    }
+
+    /// The number of code-blocks of the tile-component.
+    fn blockCount(self: *const StrictComponentAssembly) usize {
+        return if (self.lazy) |lazy| lazy.source.len else self.blocks.len;
+    }
+
+    /// Whether the walk keeps the data of block `block_index`.
+    fn retains(self: *const StrictComponentAssembly, block_index: usize) bool {
+        if (self.lazy) |lazy| return lazy.isRetained(block_index);
+        return self.blocks[block_index].payload_retained;
+    }
+
+    /// Block `block_index` to add a packet's contribution to.
+    fn blockFor(self: *StrictComponentAssembly, block_index: usize) !*StrictRpclBlockAssembly {
+        if (self.lazy) |*lazy| return lazy.touch(self.payload_arena.allocator(), block_index);
+        return &self.blocks[block_index];
+    }
+
+    /// Turns a lazy assembly into the one a walk that set every block up
+    /// first would have left: the blocks no packet held data of are as that
+    /// set them.
+    fn materialize(self: *StrictComponentAssembly) !void {
+        const lazy = self.lazy orelse return;
+        const blocks = try self.allocator.alloc(StrictRpclBlockAssembly, lazy.source.len);
+        for (blocks, 0..) |*block, index| {
+            block.* = if (lazy.touched(index)) |set| set.* else lazy.start(index);
+        }
+        self.allocator.free(lazy.slots);
+        self.allocator.free(lazy.retained);
+        self.allocator.free(lazy.bands);
+        self.lazy = null;
+        self.blocks = blocks;
+    }
 
     fn init(allocator: std.mem.Allocator, block_count: usize, use_component_payloads: bool) !StrictComponentAssembly {
         const assembly = try initBlocksUnset(allocator, block_count, use_component_payloads);
@@ -4463,8 +4536,84 @@ const StrictComponentAssembly = struct {
         for (self.chunk_arenas.items) |*arena| arena.deinit();
         self.chunk_arenas.deinit(self.allocator);
         self.payloads.deinit(self.allocator);
+        if (self.lazy) |lazy| {
+            // The chunks of blocks were in the arena.
+            self.allocator.free(lazy.slots);
+            self.allocator.free(lazy.retained);
+            self.allocator.free(lazy.bands);
+        }
         self.allocator.free(self.blocks);
         self.* = undefined;
+    }
+};
+
+/// The blocks of a `StrictComponentAssembly.initLazy` assembly: those a
+/// packet held data of, in chunks that stay where they are, and for every
+/// block of the tile-component where its entry is and whether the walk keeps
+/// its data.
+const StrictLazyAssemblyBlocks = struct {
+    /// The tile-component's code-blocks, of its geometry.
+    source: []const subband.CodeBlock,
+    /// Per block: its place in `chunks`, or `unset`.
+    slots: []u32,
+    chunks: std.ArrayList([]StrictRpclBlockAssembly) = .empty,
+    count: u32 = 0,
+    /// A bit per block: `StrictRpclBlockAssembly.payload_retained`.
+    retained: []usize,
+    /// Per band: what a block of the band starts with.
+    bands: []BandStart,
+
+    const unset = std.math.maxInt(u32);
+    const chunk_blocks = 64;
+
+    const BandStart = struct {
+        known: bool = false,
+        nominal_bitplanes: u8 = 0,
+        code_block_style: ebcot.CodeBlockStyle = .{},
+    };
+
+    fn isRetained(self: *const StrictLazyAssemblyBlocks, block_index: usize) bool {
+        const bits = @bitSizeOf(usize);
+        return (self.retained[block_index / bits] >> @intCast(block_index % bits)) & 1 != 0;
+    }
+
+    fn setRetained(self: *StrictLazyAssemblyBlocks, block_index: usize) void {
+        const bits = @bitSizeOf(usize);
+        self.retained[block_index / bits] |= @as(usize, 1) << @intCast(block_index % bits);
+    }
+
+    /// The block as the walk found it, or null when no packet held data of
+    /// it.
+    fn touched(self: *const StrictLazyAssemblyBlocks, block_index: usize) ?*StrictRpclBlockAssembly {
+        const slot = self.slots[block_index];
+        if (slot == unset) return null;
+        return &self.chunks.items[slot / chunk_blocks][slot % chunk_blocks];
+    }
+
+    /// What `initializeStrictAssemblyGeometryRange` sets the block to.
+    fn start(self: *const StrictLazyAssemblyBlocks, block_index: usize) StrictRpclBlockAssembly {
+        const source = self.source[block_index];
+        const band = self.bands[source.band_index];
+        return .{
+            .band_index = source.band_index,
+            .rect = source.rect,
+            .payload_retained = self.isRetained(block_index),
+            .nominal_bitplanes = band.nominal_bitplanes,
+            .code_block_style = band.code_block_style,
+        };
+    }
+
+    fn touch(self: *StrictLazyAssemblyBlocks, arena: std.mem.Allocator, block_index: usize) !*StrictRpclBlockAssembly {
+        if (self.touched(block_index)) |block| return block;
+        const slot = self.count;
+        if (slot % chunk_blocks == 0) {
+            try self.chunks.append(arena, try arena.alloc(StrictRpclBlockAssembly, chunk_blocks));
+        }
+        const block = &self.chunks.items[slot / chunk_blocks][slot % chunk_blocks];
+        block.* = self.start(block_index);
+        self.slots[block_index] = slot;
+        self.count += 1;
+        return block;
     }
 };
 
@@ -4504,6 +4653,29 @@ const StrictComponentAssemblySet = struct {
                 try StrictComponentAssembly.init(allocator, block_counts[component], use_component_payloads)
             else
                 try StrictComponentAssembly.initBlocksUnset(allocator, block_counts[component], use_component_payloads);
+            set.initialized += 1;
+        }
+        return set;
+    }
+
+    /// `StrictComponentAssembly.initLazy` for every component of the tile.
+    fn initLazy(
+        allocator: std.mem.Allocator,
+        component_count: u16,
+        geometries: *const StrictComponentGeometrySet,
+        use_component_payloads: bool,
+    ) !StrictComponentAssemblySet {
+        if (component_count < 1) return CodestreamError.UnsupportedPayload;
+        const assemblies = try allocator.alloc(StrictComponentAssembly, component_count);
+        var set = StrictComponentAssemblySet{
+            .allocator = allocator,
+            .assemblies = assemblies,
+        };
+        errdefer set.deinit();
+        for (0..component_count) |component| {
+            const geometry = try geometries.geometryFor(component);
+            set.assemblies[component] = try StrictComponentAssembly.initLazy(allocator, geometry.blocks, geometry.bands.len);
+            set.assemblies[component].use_component_payloads = use_component_payloads;
             set.initialized += 1;
         }
         return set;
@@ -7351,6 +7523,7 @@ fn decodeStrictSingleTileNative(
         null,
         options.threads,
         opened_catalog,
+        .planar,
     );
     defer catalog.deinit();
     if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
@@ -8370,6 +8543,15 @@ const StrictTileComponentSelection = struct {
         errdefer kept_catalog.deinit();
         kept_catalog.payloads_borrowed = source.payloads_borrowed;
         kept_catalog.window_view = source.window_view;
+        kept_catalog.partial = source.partial;
+        if (source.geometry_blocks.len != 0) {
+            if (source.geometry_blocks.len != count) return CodestreamError.InvalidCodestream;
+            kept_catalog.geometry_blocks = try allocator.alloc([]const subband.CodeBlock, kept);
+            for (indexes, 0..) |slot, component| {
+                const target = slot orelse continue;
+                kept_catalog.geometry_blocks[target] = source.geometry_blocks[component];
+            }
+        }
         for (indexes, 0..) |slot, component| {
             const target = slot orelse continue;
             bit_depths[target] = tile_header.component_bit_depths[component];
@@ -8647,6 +8829,7 @@ fn decodeStrictSingleTilePlanarMeasured(
         timings,
         options.threads,
         opened_catalog,
+        .planar,
     );
     defer catalog.deinit();
     // A component with no samples at this resolution is set aside, as in a
@@ -9312,6 +9495,7 @@ fn decodeStrictSingleTileImageMeasured(
         timings,
         options.threads,
         opened_catalog,
+        .rgb,
     );
     defer strict_catalog.deinit();
     if (requested_region) |requested| {
@@ -9640,7 +9824,7 @@ fn readStrictPacketBlockCatalogWithHeader(
     bytes: []const u8,
     header: TemporaryHeader,
 ) !StrictPacketBlockCatalog {
-    return readStrictPacketBlockCatalogWithHeaderProfiled(allocator, bytes, header, 0, 0, null, null, 1, null);
+    return readStrictPacketBlockCatalogWithHeaderProfiled(allocator, bytes, header, 0, 0, null, null, 1, null, null);
 }
 
 fn readStrictPacketBlockCatalogWithHeaderProfiled(
@@ -9653,6 +9837,9 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
     timings: ?*DecodeTimings,
     threads: u8,
     opened_catalog: ?StrictPacketCatalog,
+    /// The view the caller makes of a region, where it makes one: with it
+    /// the catalog may be a partial one (`StrictWindowFrame`).
+    view_kind: ?StrictWindowFrame.Kind,
 ) !StrictPacketBlockCatalog {
     const scan_start = monotonicNs();
     var scanned: StrictPacketCatalog = .{};
@@ -9677,6 +9864,11 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
     if (timings) |t| t.packet_catalog_scan_ns += elapsedNs(scan_start);
 
     const header_start = monotonicNs();
+    var frame = if (view_kind) |kind|
+        try StrictWindowFrame.predict(allocator, header, catalog, resolution_reduction, region, kind)
+    else
+        null;
+    defer if (frame) |*found| found.deinit();
     var audit = StrictPacketHeaderAudit{};
     var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
         allocator,
@@ -9688,14 +9880,16 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
         region,
         &audit,
         threads,
+        frame != null,
     );
     defer assemblies.deinit();
     if (timings) |t| t.packet_catalog_header_ns += elapsedNs(header_start);
 
     const finalize_start = monotonicNs();
-    var build = try strictPacketBlockCatalogFromAssembliesCheckedThreaded(
+    var build = try strictPacketBlockCatalogFromAssembliesForFrame(
         allocator,
         assemblies.assemblies[0..assemblies.initialized],
+        if (frame) |*found| found else null,
         threads,
     );
     errdefer build.catalog.deinit();
@@ -12809,13 +13003,18 @@ fn assembleStrictPacketCatalogHeaders(
     region: ?tile_grid.Rect,
     audit: *StrictPacketHeaderAudit,
 ) !StrictComponentAssemblySet {
-    return assembleStrictPacketCatalogHeadersThreaded(allocator, header, catalog, resolution_reduction, quality_layer_limit, retain_payloads, region, audit, 1);
+    return assembleStrictPacketCatalogHeadersThreaded(allocator, header, catalog, resolution_reduction, quality_layer_limit, retain_payloads, region, audit, 1, false);
 }
 
 /// `assembleStrictPacketCatalogHeaders` that, for a single-layer stream with
 /// several components, reads each component's packet headers on its own
 /// thread: their precinct state, blocks, and payload buffers are disjoint,
 /// and each keeps its packets in catalog order, so the result is the same.
+///
+/// With `lazy` the assemblies are `StrictComponentAssembly.initLazy` ones:
+/// what the walk reads, checks, and keeps is the same, and
+/// `StrictComponentAssembly.materialize` gives the assemblies it leaves
+/// without.
 fn assembleStrictPacketCatalogHeadersThreaded(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
@@ -12826,6 +13025,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
     region: ?tile_grid.Rect,
     audit: *StrictPacketHeaderAudit,
     threads: u8,
+    lazy: bool,
 ) !StrictComponentAssemblySet {
     if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
     const retained_layer_count = if (quality_layer_limit == 0)
@@ -12850,15 +13050,22 @@ fn assembleStrictPacketCatalogHeadersThreaded(
 
     // Every block is set by `initializeStrictAssemblyGeometry`, on several
     // threads when there are any.
-    var assemblies = try StrictComponentAssemblySet.initBlocks(
-        allocator,
-        header.component_count,
-        block_counts,
-        header.layers == 1,
-        false,
-    );
+    var assemblies = if (lazy)
+        try StrictComponentAssemblySet.initLazy(allocator, header.component_count, geometries, header.layers == 1)
+    else
+        try StrictComponentAssemblySet.initBlocks(
+            allocator,
+            header.component_count,
+            block_counts,
+            header.layers == 1,
+            false,
+        );
     errdefer assemblies.deinit();
-    try initializeStrictAssembliesGeometry(allocator, geometries, assemblies.assemblies, header, resolution_reduction, region, threads);
+    if (lazy) {
+        try initializeStrictLazyAssembliesGeometry(geometries, assemblies.assemblies, header, resolution_reduction, region);
+    } else {
+        try initializeStrictAssembliesGeometry(allocator, geometries, assemblies.assemblies, header, resolution_reduction, region, threads);
+    }
 
     const persistent_precinct_state = packetCatalogRevisitsPrecincts(catalog.entries);
     const by_component = threads > 1 and header.component_count > 1;
@@ -12975,8 +13182,8 @@ fn assembleStrictCatalogEntry(
         // the request's last is the end of what the request reads of its
         // precinct.
         const keeps_block = entry.packet.layer < retained_layer_count and for (selected) |block_index| {
-            if (block_index >= assemblies[entry.packet.component].blocks.len) return CodestreamError.InvalidCodestream;
-            if (assemblies[entry.packet.component].blocks[block_index].payload_retained) break true;
+            if (block_index >= assemblies[entry.packet.component].blockCount()) return CodestreamError.InvalidCodestream;
+            if (assemblies[entry.packet.component].retains(block_index)) break true;
         } else false;
         if (!keeps_block) {
             audit.skipped_packets += 1;
@@ -13412,12 +13619,12 @@ fn appendStrictPacketAuditBlock(
     payload: []const u8,
     payload_target: StrictPayloadTarget,
 ) !void {
-    if (block_index >= assembly.blocks.len or block_index >= source_blocks.len) {
+    if (block_index >= assembly.blockCount() or block_index >= source_blocks.len) {
         return CodestreamError.InvalidCodestream;
     }
     if (!decoded.included or payload.len != decoded.byte_length) return CodestreamError.InvalidCodestream;
 
-    var block = &assembly.blocks[block_index];
+    var block = try assembly.blockFor(block_index);
     if (!block.metadata_ready) {
         if (!decoded.first_inclusion) return CodestreamError.InvalidCodestream;
         if (decoded.zero_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
@@ -13564,7 +13771,7 @@ fn initializeStrictAssemblyGeometry(
 
 fn setStrictAssemblyExtent(assembly: *StrictComponentAssembly, width: usize, height: usize, x0: u32, y0: u32) !void {
     // An empty tile-component (ISO B.3) has no samples and no code-blocks.
-    if ((width == 0 or height == 0) and assembly.blocks.len != 0) return CodestreamError.InvalidCodestream;
+    if ((width == 0 or height == 0) and assembly.blockCount() != 0) return CodestreamError.InvalidCodestream;
     assembly.width = width;
     assembly.height = height;
     assembly.x0 = x0;
@@ -13593,25 +13800,7 @@ fn initializeStrictAssemblyGeometryRange(
         if (source_blocks.len != 0) return CodestreamError.InvalidCodestream;
         return;
     }
-    // A selected region derives the same per-resolution windows the block
-    // catalog uses later, so payload for blocks it cannot reach is never
-    // appended to this component's owned buffer.
-    const windows = if (region) |rect| windows: {
-        const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
-        const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
-        break :windows try StrictRegionBandWindows.init(
-            bands,
-            x0,
-            y0,
-            std.math.add(u32, x0, width_u32) catch return CodestreamError.InvalidCodestream,
-            std.math.add(u32, y0, height_u32) catch return CodestreamError.InvalidCodestream,
-            resolution_reduction,
-            rect,
-            header.component_xrsiz[component],
-            header.component_yrsiz[component],
-            componentTransformForHeader(header, component),
-        );
-    } else StrictRegionBandWindows.inactive;
+    const windows = try strictAssemblyRegionWindows(bands, width, height, x0, y0, header, component, resolution_reduction, region);
     for (assembly.blocks[begin..end], source_blocks[begin..end]) |*block, source| {
         block.* = .{};
         if (source.band_index >= bands.len) return CodestreamError.InvalidCodestream;
@@ -13633,6 +13822,95 @@ fn initializeStrictAssemblyGeometryRange(
             componentCodeBlockStyleForHeader(header, component),
             bands[source.band_index].kind,
         );
+    }
+}
+
+/// The windows of a selected region in one tile-component, which decide
+/// the blocks an assembly keeps the data of. They are the windows the block
+/// catalog uses later, so payload for blocks the region cannot reach is
+/// never appended to the component's owned buffer.
+fn strictAssemblyRegionWindows(
+    bands: []const subband.Band,
+    width: usize,
+    height: usize,
+    x0: u32,
+    y0: u32,
+    header: TemporaryHeader,
+    component: usize,
+    resolution_reduction: u8,
+    region: ?tile_grid.Rect,
+) !StrictRegionBandWindows {
+    const rect = region orelse return StrictRegionBandWindows.inactive;
+    const width_u32 = std.math.cast(u32, width) orelse return CodestreamError.InvalidCodestream;
+    const height_u32 = std.math.cast(u32, height) orelse return CodestreamError.InvalidCodestream;
+    return StrictRegionBandWindows.init(
+        bands,
+        x0,
+        y0,
+        std.math.add(u32, x0, width_u32) catch return CodestreamError.InvalidCodestream,
+        std.math.add(u32, y0, height_u32) catch return CodestreamError.InvalidCodestream,
+        resolution_reduction,
+        rect,
+        header.component_xrsiz[component],
+        header.component_yrsiz[component],
+        componentTransformForHeader(header, component),
+    );
+}
+
+/// `initializeStrictAssembliesGeometry` for lazy assemblies: which blocks
+/// the walk keeps the data of, and what a block of each band starts with.
+/// Nothing is written per block but a bit; what fails, fails as there, for
+/// the same block.
+fn initializeStrictLazyAssembliesGeometry(
+    geometries: *const StrictComponentGeometrySet,
+    assemblies: []StrictComponentAssembly,
+    header: TemporaryHeader,
+    resolution_reduction: u8,
+    region: ?tile_grid.Rect,
+) !void {
+    for (assemblies, 0..) |*assembly, component| {
+        const geometry = try geometries.geometryFor(component);
+        if (assembly.blockCount() != geometry.blocks.len) return CodestreamError.InvalidCodestream;
+        try setStrictAssemblyExtent(assembly, geometry.width, geometry.height, geometry.x0, geometry.y0);
+    }
+    for (assemblies, 0..) |*assembly, component| {
+        const geometry = try geometries.geometryFor(component);
+        const lazy = &assembly.lazy.?;
+        const bands = geometry.bands;
+        if (lazy.bands.len != bands.len) return CodestreamError.InvalidCodestream;
+        if (geometry.width == 0 or geometry.height == 0) {
+            if (geometry.blocks.len != 0) return CodestreamError.InvalidCodestream;
+            continue;
+        }
+        const windows = try strictAssemblyRegionWindows(
+            bands,
+            geometry.width,
+            geometry.height,
+            geometry.x0,
+            geometry.y0,
+            header,
+            component,
+            resolution_reduction,
+            region,
+        );
+        const levels = dwtLevelsFromBands(bands);
+        const style = componentCodeBlockStyleForHeader(header, component);
+        for (geometry.blocks, 0..) |source, block_index| {
+            if (source.band_index >= bands.len) return CodestreamError.InvalidCodestream;
+            const band = bands[source.band_index];
+            if (strictBandRequiredForReduction(band, resolution_reduction) and
+                try windows.retainsBlock(band, source.rect))
+            {
+                lazy.setRetained(block_index);
+            }
+            const start = &lazy.bands[source.band_index];
+            if (start.known) continue;
+            start.* = .{
+                .known = true,
+                .nominal_bitplanes = try bandNominalBitplanesForHeader(header, component, band.kind, band.level, levels),
+                .code_block_style = codeBlockStyleForBand(style, band.kind),
+            };
+        }
     }
 }
 
@@ -13914,6 +14192,437 @@ fn strictPacketBlockCatalogFromAssembliesCheckedThreaded(
         .catalog = catalog,
         .stats = stats,
     };
+}
+
+/// The block catalog of a tile's assemblies for a request: with a `frame`
+/// and lazy assemblies the partial one where it can be made, else the whole
+/// one, of the assemblies made whole first.
+fn strictPacketBlockCatalogFromAssembliesForFrame(
+    allocator: std.mem.Allocator,
+    assemblies: []StrictComponentAssembly,
+    frame: ?*const StrictWindowFrame,
+    threads: u8,
+) !StrictPacketBlockCatalogBuild {
+    if (frame) |view| {
+        if (try strictPartialBlockCatalogFromAssemblies(allocator, assemblies, view)) |build| return build;
+    }
+    for (assemblies) |*assembly| try assembly.materialize();
+    return strictPacketBlockCatalogFromAssembliesCheckedThreaded(allocator, assemblies, threads);
+}
+
+/// `strictPacketBlockCatalogFromAssembliesChecked` for lazy assemblies and
+/// the view `frame` foresees: a catalog that lists, of every component, the
+/// blocks the view holds and no other (`StrictPacketBlockCatalog.partial`),
+/// each as the whole catalog has it. The blocks left out are ones the
+/// region does not need, so they hold no payload, and every check made here
+/// of a block a packet held data of is made of them too. Statistics are of
+/// all the blocks, as there.
+///
+/// Null, with nothing changed, when no such catalog stands in for the whole
+/// one: the region needs a block the view does not hold, the view holds no
+/// block of a component, or a block's place cannot be told. The caller then
+/// builds the whole catalog, which decides.
+fn strictPartialBlockCatalogFromAssemblies(
+    allocator: std.mem.Allocator,
+    assemblies: []StrictComponentAssembly,
+    frame: *const StrictWindowFrame,
+) !?StrictPacketBlockCatalogBuild {
+    if (assemblies.len < 1 or assemblies.len > std.math.maxInt(u16)) return CodestreamError.UnsupportedPayload;
+    if (frame.kept.len != assemblies.len) return null;
+    for (assemblies) |assembly| {
+        if (assembly.lazy == null or assembly.borrowed_payloads != null) return null;
+    }
+
+    const Tally = struct {
+        /// A bit per block: the view holds it.
+        listed: []usize,
+        listed_count: usize = 0,
+        payload_total: usize = 0,
+        segment_total: usize = 0,
+    };
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const tallies = try scratch.allocator().alloc(Tally, assemblies.len);
+    const word_bits = @bitSizeOf(usize);
+
+    // Every component's checks first, in block order, so that giving up
+    // leaves the assemblies as they were.
+    var stats = StrictAssemblyStats{};
+    for (assemblies, tallies, 0..) |*assembly, *tally, component| {
+        const lazy = &assembly.lazy.?;
+        if ((assembly.width == 0 or assembly.height == 0) and lazy.source.len != 0) {
+            return CodestreamError.InvalidCodestream;
+        }
+        tally.* = .{ .listed = try scratch.allocator().alloc(usize, (lazy.source.len + word_bits - 1) / word_bits) };
+        @memset(tally.listed, 0);
+        const kept = frame.kept[component];
+        for (lazy.source, 0..) |source, block_index| {
+            const touched = lazy.touched(block_index);
+            if (touched) |block| {
+                const payload_length = strictAssemblyBlockPayloadLength(assembly.*, block.*);
+                const retained_payload_length = strictAssemblyBlockRetainedPayloadLength(assembly.*, block.*);
+                if (block.payload_retained) {
+                    if (retained_payload_length != payload_length) return CodestreamError.InvalidCodestream;
+                    tally.payload_total = try std.math.add(usize, tally.payload_total, payload_length);
+                } else if (retained_payload_length != 0) {
+                    return CodestreamError.InvalidCodestream;
+                }
+                if (block.cumulative_bytes != 0 or block.cumulative_passes != 0) {
+                    if (payload_length != block.cumulative_bytes) return CodestreamError.InvalidCodestream;
+                    if (!block.metadata_ready or block.rect.width == 0 or block.rect.height == 0) {
+                        return CodestreamError.InvalidCodestream;
+                    }
+                    if (block.encoded_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
+                    stats.blocks += 1;
+                    stats.bytes = try std.math.add(u64, stats.bytes, block.cumulative_bytes);
+                    if (block.payload_retained) {
+                        stats.retained_bytes = try std.math.add(u64, stats.retained_bytes, block.cumulative_bytes);
+                    }
+                    stats.passes = try std.math.add(u64, stats.passes, block.cumulative_passes);
+                    stats.t1_ready_blocks += 1;
+                }
+            }
+            // A component set aside is decoded without: none of its blocks
+            // is read past this point.
+            const kept_component = kept orelse continue;
+            if (kept_component >= frame.initialized) return null;
+            const placement = frame.placement(kept_component, source, lazy.isRetained(block_index)) catch return null;
+            switch (placement) {
+                .listed => {
+                    tally.listed[block_index / word_bits] |= @as(usize, 1) << @intCast(block_index % word_bits);
+                    tally.listed_count += 1;
+                    if (touched) |block| tally.segment_total += block.segment_lengths.items.len;
+                },
+                .left_out => {},
+                .missing => return null,
+            }
+        }
+        if (kept != null and tally.listed_count == 0) return null;
+        if (assembly.use_component_payloads and assembly.payloads.items.len != tally.payload_total) {
+            return CodestreamError.InvalidCodestream;
+        }
+    }
+
+    var catalog = try StrictPacketBlockCatalog.init(allocator, @intCast(assemblies.len));
+    errdefer catalog.deinit();
+    catalog.partial = true;
+    catalog.geometry_blocks = try allocator.alloc([]const subband.CodeBlock, assemblies.len);
+    for (catalog.geometry_blocks) |*blocks| blocks.* = &.{};
+    for (assemblies, tallies, 0..) |*assembly, tally, component| {
+        const lazy = &assembly.lazy.?;
+        catalog.component_widths[component] = assembly.width;
+        catalog.component_heights[component] = assembly.height;
+        catalog.component_x0[component] = assembly.x0;
+        catalog.component_y0[component] = assembly.y0;
+        catalog.geometry_blocks[component] = lazy.source;
+        if (frame.kept[component] == null) continue;
+
+        const dest_blocks = try allocator.alloc(StrictPacketBlock, tally.listed_count);
+        catalog.components[component] = dest_blocks;
+        if (tally.segment_total > 0) catalog.segment_pools[component] = try allocator.alloc(u64, tally.segment_total);
+        const segments = catalog.segment_pools[component];
+        catalog.payloads[component] = if (assembly.use_component_payloads)
+            try assembly.payloads.toOwnedSlice(allocator)
+        else if (tally.payload_total > 0)
+            try allocator.alloc(u8, tally.payload_total)
+        else
+            &.{};
+        const payloads = catalog.payloads[component];
+
+        var next: usize = 0;
+        var payload_offset: usize = 0;
+        var segment_cursor: usize = 0;
+        for (0..lazy.source.len) |block_index| {
+            if ((tally.listed[block_index / word_bits] >> @intCast(block_index % word_bits)) & 1 == 0) continue;
+            // A block no packet held data of is as it was set up.
+            const source = if (lazy.touched(block_index)) |block| block.* else lazy.start(block_index);
+            const payload_length = strictAssemblyBlockPayloadLength(assembly.*, source);
+            const source_payload_offset = if (!source.payload_retained)
+                0
+            else if (assembly.use_component_payloads)
+                source.payload_offset
+            else
+                payload_offset;
+            if (assembly.use_component_payloads and source.payload_retained) {
+                const source_payload_end = try std.math.add(usize, source_payload_offset, payload_length);
+                if (source_payload_end > payloads.len) return CodestreamError.InvalidCodestream;
+            }
+            if (!assembly.use_component_payloads and source.payload_retained and payload_length > 0) {
+                if (payload_offset + payload_length > payloads.len) return CodestreamError.InvalidCodestream;
+                if (source.payload_segments.items.len != 0) {
+                    var gathered: usize = 0;
+                    for (source.payload_segments.items) |segment| {
+                        if (gathered + segment.len > payload_length) return CodestreamError.InvalidCodestream;
+                        @memcpy(payloads[payload_offset + gathered ..][0..segment.len], segment);
+                        gathered += segment.len;
+                    }
+                    if (gathered != payload_length) return CodestreamError.InvalidCodestream;
+                } else {
+                    @memcpy(payloads[payload_offset..][0..payload_length], source.payload.items);
+                }
+            }
+            const dest = &dest_blocks[next];
+            next += 1;
+            dest.* = .{
+                .metadata_ready = source.metadata_ready,
+                .band_index = source.band_index,
+                .rect = source.rect,
+                .nominal_bitplanes = source.nominal_bitplanes,
+                .encoded_bitplanes = source.encoded_bitplanes,
+                .code_block_style = source.code_block_style,
+                .cumulative_passes = source.cumulative_passes,
+                .cumulative_bytes = source.cumulative_bytes,
+                .payload_offset = source_payload_offset,
+                .payload_length = payload_length,
+                .payload_retained = source.payload_retained,
+                .ht_cleanup_pass = source.ht_cleanup_pass,
+            };
+            if (source.segment_lengths.items.len != 0) {
+                const count = source.segment_lengths.items.len;
+                if (segment_cursor + count > segments.len) return CodestreamError.InvalidCodestream;
+                const lengths = segments[segment_cursor..][0..count];
+                @memcpy(lengths, source.segment_lengths.items);
+                dest.segment_lengths = lengths;
+                segment_cursor += count;
+            }
+            if (!assembly.use_component_payloads and source.payload_retained) payload_offset += payload_length;
+        }
+        if (next != dest_blocks.len) return CodestreamError.InvalidCodestream;
+        if (!assembly.use_component_payloads and payload_offset != tally.payload_total) return CodestreamError.InvalidCodestream;
+    }
+    return .{ .catalog = catalog, .stats = stats };
+}
+
+test "a partial block catalog holds its view's blocks as the whole catalog has them" {
+    const allocator = std.testing.allocator;
+    const Counts = struct {
+        partial: usize = 0,
+        whole_instead: usize = 0,
+        no_frame: usize = 0,
+        refused: usize = 0,
+        listed: usize = 0,
+        left_out: usize = 0,
+        untouched_listed: usize = 0,
+        set_aside: usize = 0,
+        threaded: usize = 0,
+    };
+    const Check = struct {
+        fn blocksEqual(
+            expected_catalog: StrictPacketBlockCatalog,
+            actual_catalog: StrictPacketBlockCatalog,
+            component: usize,
+            expected_index: usize,
+            actual_index: usize,
+        ) !void {
+            const expected = expected_catalog.components[component][expected_index];
+            const actual = actual_catalog.components[component][actual_index];
+            try std.testing.expectEqual(expected.metadata_ready, actual.metadata_ready);
+            try std.testing.expectEqual(expected.band_index, actual.band_index);
+            try std.testing.expectEqual(expected.rect, actual.rect);
+            try std.testing.expectEqual(expected.nominal_bitplanes, actual.nominal_bitplanes);
+            try std.testing.expectEqual(expected.encoded_bitplanes, actual.encoded_bitplanes);
+            try std.testing.expect(std.meta.eql(expected.code_block_style, actual.code_block_style));
+            try std.testing.expectEqual(expected.cumulative_passes, actual.cumulative_passes);
+            try std.testing.expectEqual(expected.cumulative_bytes, actual.cumulative_bytes);
+            try std.testing.expectEqual(expected.payload_length, actual.payload_length);
+            try std.testing.expectEqual(expected.payload_retained, actual.payload_retained);
+            try std.testing.expectEqual(expected.region_required, actual.region_required);
+            try std.testing.expectEqual(expected.ht_cleanup_pass, actual.ht_cleanup_pass);
+            try std.testing.expectEqualSlices(u64, expected.segment_lengths, actual.segment_lengths);
+            try std.testing.expectEqualSlices(
+                u8,
+                expected_catalog.blockPayload(component, expected_index),
+                actual_catalog.blockPayload(component, actual_index),
+            );
+        }
+
+        /// One tile of an opened codestream, with requests of its own.
+        fn tile(gpa: std.mem.Allocator, header: TemporaryHeader, catalog: StrictPacketCatalog, random: std.Random, counts: *Counts) !void {
+            const geometries = catalog.geometries orelse return;
+            const tile_rect = strictImageReferenceRect(header) catch return;
+            for (0..12) |request| {
+                // Small windows mostly: a view has to be half the tile or less.
+                const most_w = if (request % 4 == 3) tile_rect.width() else @max(1, tile_rect.width() / 8);
+                const most_h = if (request % 4 == 3) tile_rect.height() else @max(1, tile_rect.height() / 8);
+                const x0 = tile_rect.x0 + random.uintLessThan(u32, tile_rect.width());
+                const y0 = tile_rect.y0 + random.uintLessThan(u32, tile_rect.height());
+                const region = tile_grid.Rect{
+                    .x0 = x0,
+                    .y0 = y0,
+                    .x1 = @min(tile_rect.x1, x0 + 1 + random.uintLessThan(u32, most_w)),
+                    .y1 = @min(tile_rect.y1, y0 + 1 + random.uintLessThan(u32, most_h)),
+                };
+                const reduction = random.uintLessThan(u8, header.levels +| 2);
+                const layer_limit: u16 = if (random.boolean()) 0 else random.intRangeAtMost(u16, 1, header.layers +| 1);
+                const threads: u8 = if (random.boolean()) 1 else 3;
+                for ([_]StrictWindowFrame.Kind{ .rgb, .planar }) |kind| {
+                    var frame = (try StrictWindowFrame.predict(gpa, header, catalog, reduction, region, kind)) orelse {
+                        counts.no_frame += 1;
+                        continue;
+                    };
+                    defer frame.deinit();
+
+                    var whole_audit = StrictPacketHeaderAudit{};
+                    var lazy_audit = StrictPacketHeaderAudit{};
+                    var again_audit = StrictPacketHeaderAudit{};
+                    var whole = assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, layer_limit, true, region, &whole_audit, threads, false) catch |err| {
+                        try std.testing.expectError(err, assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, layer_limit, true, region, &lazy_audit, threads, true));
+                        counts.refused += 1;
+                        continue;
+                    };
+                    defer whole.deinit();
+                    var lazy = try assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, layer_limit, true, region, &lazy_audit, threads, true);
+                    defer lazy.deinit();
+                    var again = try assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, layer_limit, true, region, &again_audit, threads, true);
+                    defer again.deinit();
+                    try std.testing.expectEqual(whole_audit, lazy_audit);
+                    if (threads > 1 and header.component_count > 1) counts.threaded += 1;
+
+                    const whole_build = strictPacketBlockCatalogFromAssembliesChecked(gpa, whole.assemblies[0..whole.initialized]) catch |err| {
+                        try std.testing.expectError(err, strictPacketBlockCatalogFromAssembliesForFrame(gpa, lazy.assemblies[0..lazy.initialized], &frame, 1));
+                        counts.refused += 1;
+                        continue;
+                    };
+                    var whole_catalog = whole_build.catalog;
+                    defer whole_catalog.deinit();
+
+                    // Lazy assemblies made whole give the whole catalog.
+                    for (again.assemblies[0..again.initialized]) |*assembly| try assembly.materialize();
+                    const again_build = try strictPacketBlockCatalogFromAssembliesChecked(gpa, again.assemblies[0..again.initialized]);
+                    var again_catalog = again_build.catalog;
+                    defer again_catalog.deinit();
+                    try std.testing.expectEqual(whole_build.stats, again_build.stats);
+                    for (0..header.component_count) |component| {
+                        try std.testing.expectEqual(whole_catalog.components[component].len, again_catalog.components[component].len);
+                        try std.testing.expectEqual(whole_catalog.component_widths[component], again_catalog.component_widths[component]);
+                        try std.testing.expectEqual(whole_catalog.component_x0[component], again_catalog.component_x0[component]);
+                        for (0..whole_catalog.components[component].len) |index| {
+                            try blocksEqual(whole_catalog, again_catalog, component, index, index);
+                        }
+                    }
+
+                    const partial_build = (try strictPartialBlockCatalogFromAssemblies(gpa, lazy.assemblies[0..lazy.initialized], &frame)) orelse {
+                        counts.whole_instead += 1;
+                        continue;
+                    };
+                    var partial = partial_build.catalog;
+                    defer partial.deinit();
+                    try std.testing.expect(partial.partial);
+                    try std.testing.expectEqual(whole_build.stats, partial_build.stats);
+                    for (0..header.component_count) |component| {
+                        const geometry = try geometries.geometryFor(component);
+                        try std.testing.expectEqual(geometry.blocks.len, whole_catalog.components[component].len);
+                        try std.testing.expectEqual(geometry.blocks.ptr, partial.geometry_blocks[component].ptr);
+                        try std.testing.expectEqual(whole_catalog.component_widths[component], partial.component_widths[component]);
+                        try std.testing.expectEqual(whole_catalog.component_heights[component], partial.component_heights[component]);
+                        try std.testing.expectEqual(whole_catalog.component_x0[component], partial.component_x0[component]);
+                        try std.testing.expectEqual(whole_catalog.component_y0[component], partial.component_y0[component]);
+                        const kept = frame.kept[component] orelse {
+                            try std.testing.expectEqual(@as(usize, 0), partial.components[component].len);
+                            counts.set_aside += 1;
+                            continue;
+                        };
+                        var next: usize = 0;
+                        for (geometry.blocks, 0..) |source, index| {
+                            const expected = whole_catalog.components[component][index];
+                            switch (try frame.placement(kept, source, expected.payload_retained)) {
+                                .listed => {
+                                    try std.testing.expect(next < partial.components[component].len);
+                                    try blocksEqual(whole_catalog, partial, component, index, next);
+                                    next += 1;
+                                    counts.listed += 1;
+                                    if (expected.cumulative_passes == 0) counts.untouched_listed += 1;
+                                },
+                                .left_out => {
+                                    try std.testing.expect(!expected.payload_retained);
+                                    counts.left_out += 1;
+                                },
+                                .missing => return error.TestUnexpectedResult,
+                            }
+                        }
+                        try std.testing.expectEqual(next, partial.components[component].len);
+                    }
+                    counts.partial += 1;
+                }
+            }
+        }
+    };
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-gray.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-causal-b8.j2c"),
+        @embedFile("testdata/kakadu-ht-mixed-roi.j2c"),
+        @embedFile("testdata/kakadu-odd-origin-layers.j2c"),
+        @embedFile("testdata/kakadu-empty-tail-layers.j2c"),
+        @embedFile("testdata/kakadu-empty-tail-layers-tiles.j2c"),
+        @embedFile("testdata/kakadu-bypass-multilayer-tiles.jp2"),
+        @embedFile("testdata/kakadu-sampled-97-multitile.j2c"),
+        @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-tile-qcd-lrcp.j2c"),
+        @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/kakadu-five-component-ict-tiles.j2c"),
+        @embedFile("testdata/kakadu-12bit-gray-97-tiles.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-signed-sampled-multitile.j2c"),
+        @embedFile("testdata/kakadu-poc-multipart-ppm.jp2"),
+        @embedFile("testdata/kakadu-mixed-transform-tile.j2c"),
+        @embedFile("testdata/kakadu-mixed-signed-5-12-19.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-53.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-97.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c"),
+        @embedFile("testdata/kakadu-97-narrow-tiles.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-empty-resolution.jp2"),
+    };
+    const rounds: usize = if (builtin.mode == .debug) 3 else 10;
+    var prng = std.Random.DefaultPrng.init(0x7061_7274);
+    const random = prng.random();
+    var counts = Counts{};
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const first_sot = std.mem.indexOfPos(u8, fixture, soc, "\xff\x90") orelse return error.TestUnexpectedResult;
+        const bytes = try allocator.dupe(u8, fixture[soc..]);
+        defer allocator.free(bytes);
+        // The stream as it is, then with a few bytes of its tile-parts
+        // changed.
+        for (0..rounds) |round| {
+            @memcpy(bytes, fixture[soc..]);
+            if (round != 0) {
+                for (0..random.intRangeAtMost(usize, 1, 3)) |_| {
+                    const at = random.intRangeLessThan(usize, first_sot - soc, bytes.len);
+                    bytes[at] = switch (random.uintLessThan(u8, 4)) {
+                        0 => bytes[at] ^ (@as(u8, 1) << random.int(u3)),
+                        1 => 0xff,
+                        2 => 0,
+                        else => random.int(u8),
+                    };
+                }
+            }
+            var opened = OpenedCodestream.open(allocator, bytes) catch continue;
+            defer opened.deinit();
+            switch (opened.state) {
+                .one_call => {},
+                .single_tile => |single| try Check.tile(allocator, single.header, single.catalog, random, &counts),
+                .tiles => |tiles| {
+                    for (tiles.catalogs, 0..) |kept, tile_index| {
+                        const catalog = kept orelse continue;
+                        const tile = tiles.context.grid.tile(@intCast(tile_index)) catch continue;
+                        const tile_header = tiles.context.tileHeaderWith(allocator, tiles.header, tile) catch continue;
+                        try Check.tile(allocator, tile_header, catalog, random, &counts);
+                    }
+                },
+            }
+        }
+    }
+    // Partial catalogs must be common, with blocks listed that no packet
+    // held data of, blocks left out, components set aside, and tiles the
+    // walk refuses; `whole_instead` counts requests whose region needs a
+    // block outside the view, which no stream here has.
+    try std.testing.expect(counts.partial > 60 * rounds and counts.no_frame > 60 * rounds);
+    try std.testing.expect(counts.listed > 500 * rounds and counts.left_out > 500 * rounds);
+    try std.testing.expect(counts.untouched_listed > 50 * rounds and counts.set_aside > 5 * rounds);
+    try std.testing.expect(counts.refused > 5 * rounds and counts.threaded > 20 * rounds);
 }
 
 fn deinitStrictPacketAuditBandGroups(
@@ -17571,8 +18280,17 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
             continue;
         }
 
+        var frame = try StrictWindowFrame.predict(
+            allocator,
+            tile_header,
+            catalog,
+            options.resolution_reduction,
+            window.pruningRect(),
+            .planar,
+        );
+        defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeaders(
+        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
             allocator,
             tile_header,
             catalog,
@@ -17581,11 +18299,15 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
             true,
             window.pruningRect(),
             &audit,
+            1,
+            frame != null,
         );
         defer assemblies.deinit();
-        const build = try strictPacketBlockCatalogFromAssembliesChecked(
+        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
             allocator,
             assemblies.assemblies[0..assemblies.initialized],
+            if (frame) |*found| found else null,
+            1,
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
@@ -18048,8 +18770,17 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
             );
             continue;
         }
+        var frame = try StrictWindowFrame.predict(
+            allocator,
+            tile_header,
+            catalog,
+            options.resolution_reduction,
+            window.pruningRect(),
+            .planar,
+        );
+        defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeaders(
+        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
             allocator,
             tile_header,
             catalog,
@@ -18058,11 +18789,15 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
             true,
             window.pruningRect(),
             &audit,
+            1,
+            frame != null,
         );
         defer assemblies.deinit();
-        const build = try strictPacketBlockCatalogFromAssembliesChecked(
+        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
             allocator,
             assemblies.assemblies[0..assemblies.initialized],
+            if (frame) |*found| found else null,
+            1,
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
@@ -18443,8 +19178,17 @@ fn decodeStrictMultiTileImageToSinkWithContext(
             continue;
         }
 
+        var frame = try StrictWindowFrame.predict(
+            allocator,
+            tile_header,
+            catalog,
+            options.resolution_reduction,
+            window.pruningRect(),
+            .rgb,
+        );
+        defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeaders(
+        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
             allocator,
             tile_header,
             catalog,
@@ -18453,13 +19197,17 @@ fn decodeStrictMultiTileImageToSinkWithContext(
             true,
             window.pruningRect(),
             &audit,
+            1,
+            frame != null,
         );
         defer assemblies.deinit();
         const finalize_start = monotonicNs();
         if (timings) |t| t.packet_catalog_header_ns += finalize_start - header_start;
-        const build = try strictPacketBlockCatalogFromAssembliesChecked(
+        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
             allocator,
             assemblies.assemblies[0..assemblies.initialized],
+            if (frame) |*found| found else null,
+            1,
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
@@ -20746,8 +21494,16 @@ fn strictBlockRequiredForReduction(
     bands: []const subband.Band,
     reduction: u8,
 ) !bool {
-    if (block.band_index >= bands.len) return CodestreamError.InvalidCodestream;
-    return strictBandRequiredForReduction(bands[block.band_index], reduction);
+    return strictBandIndexRequiredForReduction(block.band_index, bands, reduction);
+}
+
+fn strictBandIndexRequiredForReduction(
+    band_index: usize,
+    bands: []const subband.Band,
+    reduction: u8,
+) !bool {
+    if (band_index >= bands.len) return CodestreamError.InvalidCodestream;
+    return strictBandRequiredForReduction(bands[band_index], reduction);
 }
 
 /// Retained resolutions minus the blocks a selected reference region pruned.
@@ -21383,15 +22139,57 @@ const StrictWindowView = struct {
         block: StrictPacketBlock,
     ) !?StrictPacketBlock {
         if (block.band_index >= bands.len or block.clipped()) return CodestreamError.InvalidCodestream;
-        const band = bands[block.band_index];
-        if (!strictBandRequiredForReduction(band, reduction)) return null;
+        const part = (try viewPart(bands, view_bands, reduction, block.band_index, block.rect)) orelse return null;
         const view_band = view_bands[block.band_index];
-        if (block.rect.x < band.rect.x or block.rect.y < band.rect.y) return CodestreamError.InvalidCodestream;
+        const view_x0: u64 = view_band.origin_x;
+        const view_y0: u64 = view_band.origin_y;
+
+        var placed = block;
+        placed.rect = .{
+            .x = view_band.rect.x + @as(usize, @intCast(part.left - view_x0)),
+            .y = view_band.rect.y + @as(usize, @intCast(part.top - view_y0)),
+            .width = @intCast(part.right - part.left),
+            .height = @intCast(part.bottom - part.top),
+        };
+        if (placed.rect.width != block.rect.width or placed.rect.height != block.rect.height) {
+            placed.coded_width = std.math.cast(u16, block.rect.width) orelse return CodestreamError.InvalidCodestream;
+            placed.coded_height = std.math.cast(u16, block.rect.height) orelse return CodestreamError.InvalidCodestream;
+            placed.clip_x = @intCast(part.left - part.block_x0);
+            placed.clip_y = @intCast(part.top - part.block_y0);
+        }
+        return placed;
+    }
+
+    /// The part of a code-block inside its view band, in the band's
+    /// absolute coordinates, with the block's own corner.
+    const ViewPart = struct {
+        left: u64,
+        top: u64,
+        right: u64,
+        bottom: u64,
+        block_x0: u64,
+        block_y0: u64,
+    };
+
+    /// Null when the block's resolution is discarded or it lies outside its
+    /// view band: what decides whether `placeBlock` places it.
+    fn viewPart(
+        bands: []const subband.Band,
+        view_bands: []const subband.Band,
+        reduction: u8,
+        band_index: usize,
+        rect: subband.Rect,
+    ) !?ViewPart {
+        if (band_index >= bands.len) return CodestreamError.InvalidCodestream;
+        const band = bands[band_index];
+        if (!strictBandRequiredForReduction(band, reduction)) return null;
+        const view_band = view_bands[band_index];
+        if (rect.x < band.rect.x or rect.y < band.rect.y) return CodestreamError.InvalidCodestream;
         // The block and the view band in the band's absolute coordinates.
-        const block_x0 = @as(u64, band.origin_x) + (block.rect.x - band.rect.x);
-        const block_y0 = @as(u64, band.origin_y) + (block.rect.y - band.rect.y);
-        const block_x1 = block_x0 + block.rect.width;
-        const block_y1 = block_y0 + block.rect.height;
+        const block_x0 = @as(u64, band.origin_x) + (rect.x - band.rect.x);
+        const block_y0 = @as(u64, band.origin_y) + (rect.y - band.rect.y);
+        const block_x1 = block_x0 + rect.width;
+        const block_y1 = block_y0 + rect.height;
         const view_x0: u64 = view_band.origin_x;
         const view_y0: u64 = view_band.origin_y;
         const left = @max(block_x0, view_x0);
@@ -21399,21 +22197,326 @@ const StrictWindowView = struct {
         const right = @min(block_x1, view_x0 + view_band.rect.width);
         const bottom = @min(block_y1, view_y0 + view_band.rect.height);
         if (right <= left or bottom <= top) return null;
+        return .{ .left = left, .top = top, .right = right, .bottom = bottom, .block_x0 = block_x0, .block_y0 = block_y0 };
+    }
+};
 
-        var placed = block;
-        placed.rect = .{
-            .x = view_band.rect.x + @as(usize, @intCast(left - view_x0)),
-            .y = view_band.rect.y + @as(usize, @intCast(top - view_y0)),
-            .width = @intCast(right - left),
-            .height = @intCast(bottom - top),
-        };
-        if (placed.rect.width != block.rect.width or placed.rect.height != block.rect.height) {
-            placed.coded_width = std.math.cast(u16, block.rect.width) orelse return CodestreamError.InvalidCodestream;
-            placed.coded_height = std.math.cast(u16, block.rect.height) orelse return CodestreamError.InvalidCodestream;
-            placed.clip_x = @intCast(left - block_x0);
-            placed.clip_y = @intCast(top - block_y0);
+/// What `StrictWindowView.init` or `initPlanar` decides of a tile before it
+/// looks at a block, found from the tile's geometry before its packets are
+/// walked: that a view applies, and per component the bands of the tile and
+/// of the view, which say of every code-block whether the view holds it.
+/// With it a region request on an opened codestream sets up and lists only
+/// the blocks its view holds (`strictPartialBlockCatalogFromAssemblies`).
+///
+/// The view itself is still made by `init` or `initPlanar`, of the partial
+/// catalog: this only has to say "a view" where they will. Where it says so
+/// and they would not, the decode refuses the tile rather than decode a
+/// catalog with blocks left out, and a view that disagreed about a block
+/// would fail its own coverage check.
+const StrictWindowFrame = struct {
+    allocator: std.mem.Allocator,
+    reduction: u8,
+    /// Per component of the tile: its place in `components`, or null for
+    /// one `StrictTileComponentSelection` sets aside.
+    kept: []?u16,
+    components: []Component,
+    initialized: usize = 0,
+
+    const Component = struct {
+        bands: []subband.Band,
+        view_bands: []subband.Band,
+        /// The windows `restrictStrictPacketBlockCatalogToRegion` derives.
+        windows: StrictRegionBandWindows,
+    };
+
+    /// Which of the two views the decode makes.
+    const Kind = enum { rgb, planar };
+
+    const Placement = enum {
+        /// The view holds the block.
+        listed,
+        /// It does not, and the region does not need it.
+        left_out,
+        /// The region needs a block outside the view: no view is made.
+        missing,
+    };
+
+    fn deinit(self: *StrictWindowFrame) void {
+        for (self.components[0..self.initialized]) |component| {
+            self.allocator.free(component.bands);
+            self.allocator.free(component.view_bands);
         }
-        return placed;
+        self.allocator.free(self.components);
+        self.allocator.free(self.kept);
+        self.* = undefined;
+    }
+
+    fn initEmpty(allocator: std.mem.Allocator, tile_components: usize, kept_components: usize, reduction: u8) !StrictWindowFrame {
+        const kept = try allocator.alloc(?u16, tile_components);
+        errdefer allocator.free(kept);
+        @memset(kept, null);
+        return .{
+            .allocator = allocator,
+            .reduction = reduction,
+            .kept = kept,
+            .components = try allocator.alloc(Component, kept_components),
+        };
+    }
+
+    fn add(self: *StrictWindowFrame, bands: []const subband.Band, view_bands: []const subband.Band, windows: StrictRegionBandWindows) !void {
+        const own_bands = try self.allocator.dupe(subband.Band, bands);
+        errdefer self.allocator.free(own_bands);
+        self.components[self.initialized] = .{
+            .bands = own_bands,
+            .view_bands = try self.allocator.dupe(subband.Band, view_bands),
+            .windows = windows,
+        };
+        self.initialized += 1;
+    }
+
+    /// The frame of a region request on a tile whose packet headers and
+    /// geometry an `OpenedCodestream` holds, or null: no region, no kept
+    /// geometry, or no view. Whatever else stands in the way is left for
+    /// the decode to find where it always did.
+    fn predict(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        packets: StrictPacketCatalog,
+        reduction: u8,
+        region: ?tile_grid.Rect,
+        kind: Kind,
+    ) !?StrictWindowFrame {
+        const requested = region orelse return null;
+        if (!packets.headers_checked) return null;
+        const geometries = packets.geometries orelse return null;
+        // A view holds what the region has of the tile and is refused past
+        // half the tile, so most tiles under a large window end here.
+        const tile_rect = strictImageReferenceRect(header) catch return null;
+        const met = referenceRectIntersection(tile_rect, requested) orelse return null;
+        if (@as(u64, met.width()) * met.height() > (@as(u64, tile_rect.width()) * tile_rect.height()) / 2) return null;
+        return predictFor(allocator, header, geometries, reduction, requested, kind) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+    }
+
+    fn predictFor(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        geometries: *const StrictComponentGeometrySet,
+        reduction: u8,
+        region: tile_grid.Rect,
+        kind: Kind,
+    ) !?StrictWindowFrame {
+        // A block catalog without blocks: the sizes the decode's own
+        // catalog will have, which is all the decisions below read of it.
+        var extents = try StrictPacketBlockCatalog.init(allocator, header.component_count);
+        defer extents.deinit();
+        for (0..header.component_count) |component| {
+            const geometry = try geometries.geometryFor(component);
+            extents.component_widths[component] = geometry.width;
+            extents.component_heights[component] = geometry.height;
+            extents.component_x0[component] = geometry.x0;
+            extents.component_y0[component] = geometry.y0;
+        }
+        switch (kind) {
+            .rgb => {
+                if (headerHasMixedComponentTransforms(header)) return null;
+                return rgb(allocator, header, extents, reduction, region);
+            },
+            .planar => {
+                var selection = try StrictTileComponentSelection.init(allocator, header, &extents, reduction);
+                defer selection.deinit();
+                if (selection.isEmpty()) return null;
+                const frame = (try planar(allocator, selection.header, selection.keptCatalog().*, reduction, region, header.component_count)) orelse
+                    return null;
+                for (frame.kept, 0..) |*slot, component| {
+                    slot.* = if (selection.keptIndex(component)) |index| @intCast(index) else null;
+                }
+                return frame;
+            },
+        }
+    }
+
+    /// What `StrictWindowView.init` decides before its first block.
+    fn rgb(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        reduction: u8,
+        region: tile_grid.Rect,
+    ) !?StrictWindowFrame {
+        const component_count = 3;
+        if (header.component_count != component_count or catalog.component_count != component_count) return null;
+        if (catalog.components.len != component_count or catalog.payloads.len != component_count or
+            catalog.component_x0.len != component_count or catalog.component_y0.len != component_count or
+            catalog.component_widths.len != component_count or catalog.component_heights.len != component_count or
+            header.component_xrsiz.len < component_count or header.component_yrsiz.len < component_count)
+        {
+            return null;
+        }
+        if (catalog.window_view or reduction >= header.levels or header.packet_plan_count == 0) return null;
+        const full_index: usize = header.packet_plan_count - 1;
+        const x0 = header.reference_x0;
+        const y0 = header.reference_y0;
+        if (header.packet_plan[full_index].x0 != x0 or header.packet_plan[full_index].y0 != y0) return null;
+        for (0..component_count) |component| {
+            if (header.component_xrsiz[component] != 1 or header.component_yrsiz[component] != 1 or
+                catalog.component_x0[component] != x0 or catalog.component_y0[component] != y0 or
+                catalog.component_widths[component] != header.width or
+                catalog.component_heights[component] != header.height)
+            {
+                return null;
+            }
+        }
+        const width = std.math.cast(u32, header.width) orelse return null;
+        const height = std.math.cast(u32, header.height) orelse return null;
+        const x1 = std.math.add(u32, x0, width) catch return null;
+        const y1 = std.math.add(u32, y0, height) catch return null;
+
+        const bands = try subband.makeBandsForRegion(allocator, x0, y0, x1, y1, header.levels);
+        defer allocator.free(bands);
+        const windows = try StrictRegionBandWindows.init(bands, x0, y0, x1, y1, reduction, region, 1, 1, componentTransformForHeader(header, 0));
+        const span_x = windows.viewSpan(&windows.horizontal, x0, x1) orelse return null;
+        const span_y = windows.viewSpan(&windows.vertical, y0, y1) orelse return null;
+        const view_width = span_x.hi - span_x.lo;
+        const view_height = span_y.hi - span_y.lo;
+        const view_area = @as(u64, view_width) * view_height;
+        if (view_area > (@as(u64, width) * height) / 2) return null;
+
+        const view_bands = try subband.makeBandsForRegion(allocator, span_x.lo, span_y.lo, span_x.hi, span_y.hi, header.levels);
+        defer allocator.free(view_bands);
+        if (view_bands.len != bands.len) return null;
+
+        var frame = try initEmpty(allocator, component_count, component_count, reduction);
+        errdefer frame.deinit();
+        for (0..component_count) |component| {
+            frame.kept[component] = @intCast(component);
+            try frame.add(bands, view_bands, try StrictRegionBandWindows.init(
+                bands,
+                x0,
+                y0,
+                x1,
+                y1,
+                reduction,
+                region,
+                header.component_xrsiz[component],
+                header.component_yrsiz[component],
+                componentTransformForHeader(header, component),
+            ));
+        }
+        return frame;
+    }
+
+    /// What `StrictWindowView.initPlanar` decides before its first block,
+    /// of the components `header` and `catalog` describe. `kept` is left
+    /// for the caller.
+    fn planar(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        catalog: StrictPacketBlockCatalog,
+        reduction: u8,
+        region: tile_grid.Rect,
+        tile_components: usize,
+    ) !?StrictWindowFrame {
+        const count: usize = header.component_count;
+        if (count == 0 or catalog.component_count != count) return null;
+        if (catalog.components.len != count or catalog.payloads.len != count or
+            catalog.component_x0.len != count or catalog.component_y0.len != count or
+            catalog.component_widths.len != count or catalog.component_heights.len != count or
+            header.component_xrsiz.len < count or header.component_yrsiz.len < count)
+        {
+            return null;
+        }
+        if (catalog.window_view or reduction >= header.levels or headerHasMixedComponentTransforms(header)) return null;
+        const coding = componentCodingSliceForHeader(header);
+        for (0..count) |component| {
+            if (componentLevelsForHeader(header, component) != header.levels) return null;
+            if (coding) |values| {
+                if (values[component].levels != header.levels) return null;
+            }
+        }
+        const tile_rect = strictImageReferenceRect(header) catch return null;
+        var view_rect = referenceRectIntersection(tile_rect, region) orelse return null;
+
+        for (0..count) |component| {
+            const geometry = (try StrictWindowView.PlanarComponent.of(header, catalog, component, tile_rect)) orelse return null;
+            const bands = try subband.makeBandsForRegion(allocator, geometry.x0, geometry.y0, geometry.x1, geometry.y1, header.levels);
+            defer allocator.free(bands);
+            const windows = try StrictRegionBandWindows.init(
+                bands,
+                geometry.x0,
+                geometry.y0,
+                geometry.x1,
+                geometry.y1,
+                reduction,
+                region,
+                geometry.xrsiz,
+                geometry.yrsiz,
+                componentTransformForHeader(header, component),
+            );
+            const span_x = windows.viewSpan(&windows.horizontal, geometry.x0, geometry.x1) orelse return null;
+            const span_y = windows.viewSpan(&windows.vertical, geometry.y0, geometry.y1) orelse return null;
+            const xrsiz: u64 = geometry.xrsiz;
+            const yrsiz: u64 = geometry.yrsiz;
+            const x0: u64 = if (span_x.lo == geometry.x0) tile_rect.x0 else span_x.lo * xrsiz;
+            const y0: u64 = if (span_y.lo == geometry.y0) tile_rect.y0 else span_y.lo * yrsiz;
+            const x1: u64 = if (span_x.hi == geometry.x1) tile_rect.x1 else (@as(u64, span_x.hi) - 1) * xrsiz + 1;
+            const y1: u64 = if (span_y.hi == geometry.y1) tile_rect.y1 else (@as(u64, span_y.hi) - 1) * yrsiz + 1;
+            if (x0 < tile_rect.x0 or y0 < tile_rect.y0 or x1 > tile_rect.x1 or y1 > tile_rect.y1) return null;
+            view_rect.x0 = @min(view_rect.x0, @as(u32, @intCast(x0)));
+            view_rect.y0 = @min(view_rect.y0, @as(u32, @intCast(y0)));
+            view_rect.x1 = @max(view_rect.x1, @as(u32, @intCast(x1)));
+            view_rect.y1 = @max(view_rect.y1, @as(u32, @intCast(y1)));
+        }
+        const view_area = @as(u64, view_rect.width()) * view_rect.height();
+        if (view_area > (@as(u64, tile_rect.width()) * tile_rect.height()) / 2) return null;
+
+        var frame = try initEmpty(allocator, tile_components, count, reduction);
+        var frame_kept = false;
+        defer if (!frame_kept) frame.deinit();
+        for (0..count) |component| {
+            const geometry = (try StrictWindowView.PlanarComponent.of(header, catalog, component, tile_rect)) orelse return null;
+            const view_x0 = ceilDivU32(view_rect.x0, geometry.xrsiz);
+            const view_y0 = ceilDivU32(view_rect.y0, geometry.yrsiz);
+            const view_x1 = ceilDivU32(view_rect.x1, geometry.xrsiz);
+            const view_y1 = ceilDivU32(view_rect.y1, geometry.yrsiz);
+            if (view_x1 <= view_x0 or view_y1 <= view_y0) return null;
+            const bands = try subband.makeBandsForRegion(allocator, geometry.x0, geometry.y0, geometry.x1, geometry.y1, header.levels);
+            defer allocator.free(bands);
+            const view_bands = try subband.makeBandsForRegion(allocator, view_x0, view_y0, view_x1, view_y1, header.levels);
+            defer allocator.free(view_bands);
+            if (view_bands.len != bands.len) return null;
+            try frame.add(bands, view_bands, try StrictRegionBandWindows.init(
+                bands,
+                geometry.x0,
+                geometry.y0,
+                geometry.x1,
+                geometry.y1,
+                reduction,
+                region,
+                geometry.xrsiz,
+                geometry.yrsiz,
+                componentTransformForHeader(header, component),
+            ));
+        }
+        frame_kept = true;
+        return frame;
+    }
+
+    /// Where the view has code-block `source` of kept component
+    /// `component`; `retained` says the walk kept its data.
+    fn placement(self: *const StrictWindowFrame, component: usize, source: subband.CodeBlock, retained: bool) !Placement {
+        const of = &self.components[component];
+        if ((try StrictWindowView.viewPart(of.bands, of.view_bands, self.reduction, source.band_index, source.rect)) != null) {
+            return .listed;
+        }
+        if (retained) return .missing;
+        const band = of.bands[source.band_index];
+        if (strictBandRequiredForReduction(band, self.reduction) and try of.windows.retainsBlock(band, source.rect)) {
+            return .missing;
+        }
+        return .left_out;
     }
 };
 
@@ -21430,6 +22533,7 @@ fn validateStrictBlockCatalogForWindowView(
     options: DecodeOptions,
 ) !void {
     const component_count: usize = catalog.component_count;
+    if (catalog.partial and catalog.geometry_blocks.len != component_count) return CodestreamError.InvalidCodestream;
     const planes = try allocator.alloc(StrictCoveragePlane, component_count);
     defer allocator.free(planes);
     var prepared: usize = 0;
@@ -21463,7 +22567,31 @@ fn validateStrictBlockCatalogForWindowView(
         };
         prepared += 1;
     }
-    if (options.threads >= 2) {
+    if (catalog.partial) {
+        // The catalog lists the blocks of the view alone; the tile's are
+        // the geometry's, each with the band and the place its entry in a
+        // whole catalog has. What is checked of them is the same: the
+        // coverage check also refuses an empty block and a band the
+        // component does not have.
+        for (planes, catalog.geometry_blocks, 0..) |plane, tile_blocks, index| {
+            // A component with an earlier one's geometry passes as it did.
+            const repeats = for (planes[0..index], catalog.geometry_blocks[0..index]) |earlier, earlier_blocks| {
+                if (earlier_blocks.ptr == tile_blocks.ptr and earlier_blocks.len == tile_blocks.len and
+                    strictCoveragePlaneFramesAlike(earlier, plane)) break true;
+            } else false;
+            if (repeats) continue;
+            try validateStrictBlockCatalogCoverageBits(
+                std.heap.smp_allocator,
+                plane.width,
+                plane.height,
+                plane.required_width,
+                plane.required_height,
+                tile_blocks,
+                plane.bands,
+                plane.reduction,
+            );
+        }
+    } else if (options.threads >= 2) {
         const coverage = try allocator.alloc(anyerror!void, component_count);
         defer allocator.free(coverage);
         try validateStrictCoverageInBands(allocator, planes, coverage, options.threads);
@@ -21531,6 +22659,7 @@ fn decodeStrictRpclImageRegionFromBlockCatalog(
             };
         }
     }
+    if (catalog.partial) return CodestreamError.InvalidCodestream;
     return .{
         .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null),
         .rect = try strictImageReferenceRect(header),
@@ -21549,8 +22678,11 @@ fn strictNativeWindowView(
     options: DecodeOptions,
     requested: tile_grid.Rect,
 ) !?StrictWindowView {
-    var view = (try StrictWindowView.initPlanar(allocator, header, catalog, options.resolution_reduction, requested)) orelse
+    var view = (try StrictWindowView.initPlanar(allocator, header, catalog, options.resolution_reduction, requested)) orelse {
+        // A partial catalog is decoded as a view or not at all.
+        if (catalog.partial) return CodestreamError.InvalidCodestream;
         return null;
+    };
     errdefer view.deinit();
     try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
     return view;
@@ -21584,6 +22716,7 @@ fn decodeStrictPlanarRegionFromBlockCatalog(
             .rect = view.rect,
         };
     }
+    if (catalog.partial) return CodestreamError.InvalidCodestream;
     return .{
         .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, header, catalog, options, output_mode, timings),
         .rect = try strictImageReferenceRect(header),
@@ -21601,7 +22734,8 @@ fn validateStrictBlockCatalogCoverageBits(
     height: usize,
     required_width: usize,
     required_height: usize,
-    blocks: []const StrictPacketBlock,
+    /// `StrictPacketBlock`s, or the `subband.CodeBlock`s of a geometry.
+    blocks: anytype,
     bands: []const subband.Band,
     reduction: u8,
 ) !void {
@@ -21616,7 +22750,7 @@ fn validateStrictBlockCatalogCoverageBits(
     var extent_width: usize = 0;
     var extent_height: usize = 0;
     for (blocks) |block| {
-        if (!(strictBlockRequiredForReduction(block, bands, reduction) catch false)) continue;
+        if (!(strictBandIndexRequiredForReduction(block.band_index, bands, reduction) catch false)) continue;
         extent_width = @max(extent_width, @min(width, block.rect.x +| block.rect.width));
         extent_height = @max(extent_height, @min(height, block.rect.y +| block.rect.height));
     }
@@ -21630,7 +22764,7 @@ fn validateStrictBlockCatalogCoverageBits(
 
     for (blocks) |block| {
         if (block.rect.width == 0 or block.rect.height == 0) return CodestreamError.InvalidCodestream;
-        if (!try strictBlockRequiredForReduction(block, bands, reduction)) continue;
+        if (!try strictBandIndexRequiredForReduction(block.band_index, bands, reduction)) continue;
         try markStrictRectCoveredBits(covered, row_words, width, height, block.rect);
     }
     // Rows or columns of the required area that no block reaches.
@@ -21664,16 +22798,21 @@ const StrictCoveragePlane = struct {
 /// Whether two planes have the same coverage verdict because nothing it
 /// depends on differs: their sizes, the reduction, every block's place and
 /// band, and every band's level. The components of an image usually do.
-fn strictCoveragePlanesAlike(a: StrictCoveragePlane, b: StrictCoveragePlane) bool {
+/// Whether two planes ask the same of their blocks, whatever those are.
+fn strictCoveragePlaneFramesAlike(a: StrictCoveragePlane, b: StrictCoveragePlane) bool {
     if (a.width != b.width or a.height != b.height or a.required_width != b.required_width or
-        a.required_height != b.required_height or a.reduction != b.reduction or
-        a.blocks.len != b.blocks.len or a.bands.len != b.bands.len)
+        a.required_height != b.required_height or a.reduction != b.reduction or a.bands.len != b.bands.len)
     {
         return false;
     }
     for (a.bands, b.bands) |band_a, band_b| {
         if (band_a.kind != band_b.kind or band_a.level != band_b.level) return false;
     }
+    return true;
+}
+
+fn strictCoveragePlanesAlike(a: StrictCoveragePlane, b: StrictCoveragePlane) bool {
+    if (!strictCoveragePlaneFramesAlike(a, b) or a.blocks.len != b.blocks.len) return false;
     if (a.blocks.ptr == b.blocks.ptr) return true;
     for (a.blocks, b.blocks) |block_a, block_b| {
         if (block_a.band_index != block_b.band_index or block_a.rect.x != block_b.rect.x or
