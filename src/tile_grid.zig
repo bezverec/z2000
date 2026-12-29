@@ -59,6 +59,18 @@ pub const Iterator = struct {
     }
 };
 
+/// Columns and rows of a grid, each from its first to one past its last.
+pub const TileSpan = struct {
+    column0: u32,
+    column1: u32,
+    row0: u32,
+    row1: u32,
+
+    pub fn count(self: TileSpan) u64 {
+        return @as(u64, self.column1 - self.column0) * @as(u64, self.row1 - self.row0);
+    }
+};
+
 pub const Grid = struct {
     params: Parameters,
     first_tile_x: u32,
@@ -125,6 +137,20 @@ pub const Grid = struct {
             .row = row,
             .rect = try self.tileRectAt(column, row),
         };
+    }
+
+    pub fn allTiles(self: Grid) TileSpan {
+        return .{ .column0 = 0, .column1 = self.columns, .row0 = 0, .row1 = self.rows };
+    }
+
+    /// The columns and rows whose tiles can share a position with `rect`:
+    /// no tile outside them does, and where `rect` lies in the image every
+    /// tile inside them does. It takes no walk over the tiles.
+    pub fn tilesMeeting(self: Grid, rect: Rect) TileSpan {
+        const columns = axisTilesMeeting(rect.x0, rect.x1, self.params.xtosiz, self.params.xtsiz, self.first_tile_x, self.columns);
+        const rows = axisTilesMeeting(rect.y0, rect.y1, self.params.ytosiz, self.params.ytsiz, self.first_tile_y, self.rows);
+        if (columns[0] == columns[1] or rows[0] == rows[1]) return .{ .column0 = 0, .column1 = 0, .row0 = 0, .row1 = 0 };
+        return .{ .column0 = columns[0], .column1 = columns[1], .row0 = rows[0], .row1 = rows[1] };
     }
 
     pub fn tileRect(self: Grid, tile_index: u64) TileGridError!Rect {
@@ -207,6 +233,18 @@ fn firstTileIndex(image_origin: u32, tile_origin: u32, tile_size: u32) u32 {
 
 fn endTileIndex(image_end: u32, tile_origin: u32, tile_size: u32) u32 {
     return ceilDivU32(image_end - tile_origin, tile_size);
+}
+
+/// Of `count` tiles from tile number `first_tile` on, the ones whose
+/// unclipped extent on one axis meets `lo..hi`.
+fn axisTilesMeeting(lo: u32, hi: u32, tile_origin: u32, tile_size: u32, first_tile: u32, count: u32) [2]u32 {
+    if (hi <= lo or hi <= tile_origin) return .{ 0, 0 };
+    const first = if (lo <= tile_origin) 0 else (lo - tile_origin) / tile_size;
+    const last = (hi - 1 - tile_origin) / tile_size;
+    if (last < first_tile) return .{ 0, 0 };
+    const begin = @min(count, first -| first_tile);
+    const end = @min(count, last - first_tile + 1);
+    return .{ begin, @max(begin, end) };
 }
 
 fn axisStart(tile_origin: u32, tile_size: u32, tile_index: u32) u32 {

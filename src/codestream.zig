@@ -3862,6 +3862,10 @@ pub const StrictPacketCatalog = struct {
     /// keeps the data of some code-blocks only may pass over the packets
     /// that hold none of it without reading their headers.
     headers_checked: bool = false,
+    /// The code-blocks of the tile's components, where the catalog's holder
+    /// keeps them (`OpenedCodestream`): what a walk over the packets would
+    /// otherwise derive from the tile's header first. Borrowed.
+    geometries: ?*const StrictComponentGeometrySet = null,
 
     pub fn deinit(self: *StrictPacketCatalog) void {
         if (self.entries.len > 0) self.allocator.free(self.entries);
@@ -4737,9 +4741,9 @@ const StrictComponentGeometry = struct {
         self.* = undefined;
     }
 
-    fn localPacket(self: StrictComponentGeometry, packet: packet_plan.Packet) !packet_plan.Packet {
+    fn localPacket(self: *const StrictComponentGeometry, packet: packet_plan.Packet) !packet_plan.Packet {
         if (packet.resolution >= self.plan.resolution_count) return CodestreamError.InvalidCodestream;
-        const resolution = self.plan.resolutions[packet.resolution];
+        const resolution = &self.plan.resolutions[packet.resolution];
         if (packet.precinct_index >= resolution.precincts) return CodestreamError.InvalidCodestream;
         return .{
             .sequence = packet.sequence,
@@ -4852,6 +4856,34 @@ const StrictComponentGeometrySet = struct {
             set.initialized += 1;
         }
         return set;
+    }
+
+    /// A set of its own on the heap, for a holder that outlives the call.
+    fn create(allocator: std.mem.Allocator, header: TemporaryHeader) !*StrictComponentGeometrySet {
+        const set = try allocator.create(StrictComponentGeometrySet);
+        errdefer allocator.destroy(set);
+        set.* = try init(allocator, header);
+        return set;
+    }
+
+    fn destroy(self: *StrictComponentGeometrySet) void {
+        const allocator = self.allocator;
+        self.deinit();
+        allocator.destroy(self);
+    }
+
+    /// The memory the set owns.
+    fn heldBytes(self: *const StrictComponentGeometrySet) usize {
+        var held: usize = @sizeOf(StrictComponentGeometrySet);
+        held +|= self.geometries.len *| @sizeOf(StrictComponentGeometry);
+        held +|= self.component_geometry_indexes.len *| @sizeOf(usize);
+        for (self.geometries[0..self.initialized]) |geometry| {
+            held +|= geometry.bands.len *| @sizeOf(subband.Band);
+            held +|= geometry.blocks.len *| @sizeOf(subband.CodeBlock);
+            held +|= geometry.rpcl_index.cells.len *| @sizeOf(RpclBlockIndexCell);
+            for (geometry.rpcl_index.cells) |cell| held +|= cell.indexes.capacity *| @sizeOf(usize);
+        }
+        return held;
     }
 
     fn geometryFor(self: *const StrictComponentGeometrySet, component: usize) !*const StrictComponentGeometry {
@@ -5650,6 +5682,9 @@ pub const OpenedCodestream = struct {
         header: TemporaryHeader,
         /// Where every packet is; its headers were read at `open`.
         catalog: StrictPacketCatalog,
+        /// The code-blocks of every component, which `catalog` lends to the
+        /// requests.
+        geometries: ?*StrictComponentGeometrySet,
     };
 
     const Tiles = struct {
@@ -5658,25 +5693,48 @@ pub const OpenedCodestream = struct {
         /// The fewest decomposition levels of any tile: a reduction beyond
         /// them is refused whichever tiles the request selects.
         fewest_levels: u8,
+        /// The same for the native decode, which asks them of every
+        /// component of a tile.
+        fewest_native_levels: u8,
+        /// Whether every tile's coding is one the native decode takes.
+        native_profile: bool,
         /// Where every packet of a tile is, for the tiles whose catalogs
-        /// `OpenOptions.tile_catalog_bytes` had room for. A request locates
+        /// `OpenOptions.kept_tile_bytes` had room for. A request locates
         /// the packets of the other tiles it selects again.
         catalogs: []?StrictPacketCatalog,
-        catalog_bytes: usize,
+        /// The code-blocks of a tile's components, for the tiles that have
+        /// a catalog here and whose geometry there was room for as well;
+        /// the tile's catalog lends it to the requests. A request derives
+        /// the geometry of the other tiles it selects again.
+        geometries: []?*StrictComponentGeometrySet,
+        kept_bytes: usize,
+
+        fn opened(self: *const Tiles) StrictOpenedTiles {
+            return .{
+                .catalogs = self.catalogs,
+                .fewest_levels = self.fewest_levels,
+                .fewest_native_levels = self.fewest_native_levels,
+                .native_profile = self.native_profile,
+            };
+        }
     };
 
     pub const OpenOptions = struct {
-        /// The most memory `open` keeps in packet catalogs of a tiled
-        /// codestream's tiles (a record per packet, and a copy of the
+        /// The most memory `open` keeps of a tiled codestream's tiles: a
+        /// tile's packet catalog (a record per packet, and a copy of the
         /// packets of a tile whose packet headers are packed in PPM or PPT
-        /// or whose parts do not follow one another). Tiles are taken in
-        /// order while their catalogs fit; a request on another tile reads
-        /// its catalog again, and decodes the same. Zero keeps none. The
-        /// catalog of a codestream that is one tile is always kept.
-        tile_catalog_bytes: usize = default_tile_catalog_bytes,
+        /// or whose parts do not follow one another) and the geometry of
+        /// its code-blocks (a record per code-block and precinct, and a
+        /// few kilobytes a tile). Tiles are taken in order while their
+        /// catalogs fit, and catalogs come first: geometry is kept, from
+        /// the first tile on, in what the catalogs leave. A request on a
+        /// tile derives again what was not kept of it, and decodes the
+        /// same. Zero keeps nothing. Both are always kept of a codestream
+        /// that is one tile.
+        kept_tile_bytes: usize = default_kept_tile_bytes,
     };
 
-    pub const default_tile_catalog_bytes: usize = 64 << 20;
+    pub const default_kept_tile_bytes: usize = 64 << 20;
 
     pub fn open(allocator: std.mem.Allocator, bytes: []const u8) !OpenedCodestream {
         return openWithOptions(allocator, bytes, .{});
@@ -5706,38 +5764,60 @@ pub const OpenedCodestream = struct {
                 for (catalogs) |*kept| if (kept.*) |*catalog| catalog.deinit();
                 allocator.free(catalogs);
             }
-            var catalog_bytes: usize = 0;
-            const fewest_levels = try checkStrictMultiTilePacketHeaders(
+            const geometries = try allocator.alloc(?*StrictComponentGeometrySet, catalogs.len);
+            @memset(geometries, null);
+            errdefer {
+                for (geometries) |kept| if (kept) |set| set.destroy();
+                allocator.free(geometries);
+            }
+            var kept_bytes: usize = 0;
+            const checked = try checkStrictMultiTilePacketHeaders(
                 allocator,
                 bytes,
                 header,
                 context,
-                .{ .catalogs = catalogs, .bytes = &catalog_bytes, .limit = open_options.tile_catalog_bytes },
+                .{ .catalogs = catalogs, .geometries = geometries, .bytes = &kept_bytes, .limit = open_options.kept_tile_bytes },
             );
             return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .tiles = .{
                 .header = header,
                 .context = context,
-                .fewest_levels = fewest_levels,
+                .fewest_levels = checked.fewest_levels,
+                .fewest_native_levels = checked.fewest_native_levels,
+                .native_profile = checked.native_profile,
                 .catalogs = catalogs,
-                .catalog_bytes = catalog_bytes,
+                .geometries = geometries,
+                .kept_bytes = kept_bytes,
             } } };
         }
-        var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1);
+        // The reader derives the tile's geometry where it reads packet
+        // headers to find the packets, and leaves it here.
+        var reader_geometries: ?*StrictComponentGeometrySet = null;
+        var catalog = readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1, &reader_geometries) catch |err| {
+            if (reader_geometries) |set| set.destroy();
+            return err;
+        };
         errdefer catalog.deinit();
-        _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, header, catalog, 0, 0);
+        const geometries = try auditStrictPacketCatalogKeepingGeometry(allocator, header, &catalog, reader_geometries);
         catalog.headers_checked = true;
-        return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .single_tile = .{ .header = header, .catalog = catalog } } };
+        return .{ .bytes = bytes, .legacy_refusal = legacy_refusal, .state = .{ .single_tile = .{
+            .header = header,
+            .catalog = catalog,
+            .geometries = geometries,
+        } } };
     }
 
     pub fn deinit(self: *OpenedCodestream) void {
         switch (self.state) {
             .one_call => {},
             .single_tile => |*single| {
+                if (single.geometries) |set| set.destroy();
                 single.catalog.deinit();
                 single.header.deinit();
             },
             .tiles => |*tiles| {
                 const allocator = tiles.context.allocator;
+                for (tiles.geometries) |kept| if (kept) |set| set.destroy();
+                allocator.free(tiles.geometries);
                 for (tiles.catalogs) |*kept| if (kept.*) |*catalog| catalog.deinit();
                 allocator.free(tiles.catalogs);
                 tiles.context.deinit();
@@ -5747,11 +5827,12 @@ pub const OpenedCodestream = struct {
         self.* = undefined;
     }
 
-    /// The memory held in the packet catalogs of a tiled codestream's
-    /// tiles, which `OpenOptions.tile_catalog_bytes` bounds.
-    pub fn tileCatalogBytes(self: *const OpenedCodestream) usize {
+    /// The memory held in the packet catalogs and code-block geometry of
+    /// a tiled codestream's tiles, which `OpenOptions.kept_tile_bytes`
+    /// bounds.
+    pub fn keptTileBytes(self: *const OpenedCodestream) usize {
         return switch (self.state) {
-            .tiles => |tiles| tiles.catalog_bytes,
+            .tiles => |tiles| tiles.kept_bytes,
             else => 0,
         };
     }
@@ -5809,7 +5890,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.catalogs,
+                    tiles.opened(),
                     options,
                     timings,
                     &assembling,
@@ -5874,7 +5955,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.catalogs,
+                    tiles.opened(),
                     options,
                     .output_components,
                     timings,
@@ -5909,7 +5990,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.catalogs,
+                    tiles.opened(),
                     options,
                     limits,
                     &assembling,
@@ -5923,24 +6004,89 @@ pub const OpenedCodestream = struct {
     }
 };
 
-/// Where `checkStrictMultiTilePacketHeaders` leaves the catalogs it read: in
-/// `catalogs`, a tile at its index, while `bytes` stays within `limit`.
+/// Where `checkStrictMultiTilePacketHeaders` leaves the catalogs it read and
+/// the geometry they were read with: in `catalogs` and `geometries`, a tile
+/// at its index, while `bytes` stays within `limit`.
 const StrictKeptTileCatalogs = struct {
     catalogs: []?StrictPacketCatalog,
+    geometries: []?*StrictComponentGeometrySet,
     bytes: *usize,
     limit: usize,
 };
 
+/// The audit of the packet headers of a codestream that is one tile, as a
+/// decode runs it on a tile it does not select, and the tile's geometry for
+/// `OpenedCodestream` to keep, which the catalog is left lending. `derived`
+/// is the geometry the tile's reader derived, where it read the packet
+/// headers itself, and becomes the result; without it the geometry is
+/// derived here, once, for the audit and the result.
+fn auditStrictPacketCatalogKeepingGeometry(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: *StrictPacketCatalog,
+    derived: ?*StrictComponentGeometrySet,
+) !?*StrictComponentGeometrySet {
+    var geometries = derived;
+    errdefer {
+        catalog.geometries = null;
+        if (geometries) |set| set.destroy();
+    }
+    if (geometries == null and catalog.parsed_payload_bytes == null) {
+        // The audit derives the geometry before it reads a header, so this
+        // fails where the audit would.
+        geometries = try StrictComponentGeometrySet.create(allocator, header);
+    }
+    catalog.geometries = geometries;
+    _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, header, catalog.*, 0, 0);
+    if (geometries == null) {
+        // The tile's reader read every header without leaving a geometry
+        // and the audit took its word: none was asked for, so one that
+        // fails is no error of the tile's.
+        geometries = StrictComponentGeometrySet.create(allocator, header) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        catalog.geometries = geometries;
+    }
+    return geometries;
+}
+
+/// What a request on an opened codestream of several tiles is given of
+/// `OpenedCodestream.Tiles`. With it a request passes over the tiles it does
+/// not select, whose packet headers `open` read: all a decode would still
+/// find in one of them is that the request asks for more than the tile has,
+/// which these say of every tile at once.
+const StrictOpenedTiles = struct {
+    catalogs: []const ?StrictPacketCatalog,
+    fewest_levels: u8,
+    fewest_native_levels: u8,
+    native_profile: bool,
+};
+
+const StrictCheckedTiles = struct {
+    /// The fewest decomposition levels a tile has.
+    fewest_levels: u8 = std.math.maxInt(u8),
+    /// The fewest a component of a tile has.
+    fewest_native_levels: u8 = std.math.maxInt(u8),
+    /// No tile's coding is one `checkStrictNativeProfile` refuses whatever
+    /// the request.
+    native_profile: bool = true,
+};
+
 /// Reads the packet headers of every tile, as a decode does for the tiles it
-/// does not select, and returns the fewest decomposition levels a tile has.
+/// does not select, and returns what requests need of all the tiles.
 fn checkStrictMultiTilePacketHeaders(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
     keep: StrictKeptTileCatalogs,
-) !u8 {
-    var fewest_levels: u8 = std.math.maxInt(u8);
+) !StrictCheckedTiles {
+    var checked = StrictCheckedTiles{};
+    // One past the last tile whose geometry is kept, and whether a catalog
+    // has had to take a geometry's room: no more geometry is kept then.
+    var geometries_top: u32 = 0;
+    var geometry_room = true;
     var tile_index: u32 = 0;
     while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
@@ -5953,6 +6099,12 @@ fn checkStrictMultiTilePacketHeaders(
             tile_index,
             &effective_poc_records,
         );
+        // The tile's reader derives the tile's geometry before it reads
+        // anything. It is derived here instead, for the reader, the audit,
+        // and the requests to come.
+        const geometries = try StrictComponentGeometrySet.create(allocator, tile_header);
+        var geometries_kept = false;
+        defer if (!geometries_kept) geometries.destroy();
         var catalog = try readStrictMultiTilePacketCatalogForTile(
             allocator,
             bytes,
@@ -5967,20 +6119,51 @@ fn checkStrictMultiTilePacketHeaders(
             if (context.main_header.plm_lengths) |lengths| lengths else null,
             if (context.main_header.ppm_headers) |headers| headers else null,
             true,
+            geometries,
         );
         var kept = false;
         defer if (!kept) catalog.deinit();
+        catalog.geometries = geometries;
         _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, tile_header, catalog, 0, 0);
-        fewest_levels = @min(fewest_levels, tile_header.levels);
+        checked.fewest_levels = @min(checked.fewest_levels, tile_header.levels);
+        var native_levels = tile_header.levels;
+        if (componentCodingSliceForHeader(tile_header)) |coding| {
+            for (coding) |component| native_levels = @min(native_levels, component.levels);
+        }
+        checked.fewest_native_levels = @min(checked.fewest_native_levels, native_levels);
+        checkStrictNativeProfile(tile_header, .{}) catch {
+            checked.native_profile = false;
+        };
         const held = catalog.heldBytes();
+        // A catalog comes before any tile's geometry: the geometry kept
+        // last makes room for it.
+        while (held > keep.limit -| keep.bytes.* and held <= keep.limit and geometries_top > 0) {
+            geometries_top -= 1;
+            geometry_room = false;
+            if (keep.geometries[geometries_top]) |set| {
+                keep.bytes.* -= set.heldBytes();
+                set.destroy();
+                keep.geometries[geometries_top] = null;
+                if (keep.catalogs[geometries_top]) |*lender| lender.geometries = null;
+            }
+        }
         if (held <= keep.limit -| keep.bytes.*) {
             catalog.headers_checked = true;
-            keep.catalogs[tile_index] = catalog;
             keep.bytes.* += held;
+            const geometry_held = geometries.heldBytes();
+            if (geometry_room and geometry_held <= keep.limit -| keep.bytes.*) {
+                keep.geometries[tile_index] = geometries;
+                keep.bytes.* += geometry_held;
+                geometries_kept = true;
+                geometries_top = tile_index + 1;
+            } else {
+                catalog.geometries = null;
+            }
+            keep.catalogs[tile_index] = catalog;
             kept = true;
         }
     }
-    return fewest_levels;
+    return checked;
 }
 
 pub fn decodeLosslessTemporary(
@@ -9407,7 +9590,7 @@ fn readStrictPacketCatalogWithHeader(
     bytes: []const u8,
     header: TemporaryHeader,
 ) !StrictPacketCatalog {
-    return readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, false, 1);
+    return readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, false, 1, null);
 }
 
 fn readStrictPacketCatalogWithHeaderStorage(
@@ -9416,6 +9599,7 @@ fn readStrictPacketCatalogWithHeaderStorage(
     header: TemporaryHeader,
     prefer_borrowed_packet_bytes: bool,
     threads: u8,
+    geometry_slot: ?*?*StrictComponentGeometrySet,
 ) !StrictPacketCatalog {
     const plan = temporaryPacketPlan(header);
     return readStrictSodPacketCatalog(
@@ -9427,6 +9611,7 @@ fn readStrictPacketCatalogWithHeaderStorage(
         header.progression,
         prefer_borrowed_packet_bytes,
         threads,
+        geometry_slot,
     );
 }
 
@@ -9439,7 +9624,7 @@ pub fn auditStrictPacketHeaders(allocator: std.mem.Allocator, bytes: []const u8)
     if (header.tile_width != 0 or header.tile_height != 0) {
         return auditStrictMultiTilePacketHeaders(allocator, bytes, header, null, null);
     }
-    var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1);
+    var catalog = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, 1, null);
     defer catalog.deinit();
     return auditStrictPacketCatalogHeaders(allocator, header, catalog);
 }
@@ -9473,7 +9658,7 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
     var scanned: StrictPacketCatalog = .{};
     defer scanned.deinit();
     const catalog = opened_catalog orelse found: {
-        scanned = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, threads);
+        scanned = try readStrictPacketCatalogWithHeaderStorage(allocator, bytes, header, true, threads, null);
         break :found scanned;
     };
     if (timings) |t| {
@@ -11270,10 +11455,10 @@ fn bandNominalBitplanesForHeader(
     levels: u8,
 ) !u8 {
     if (component >= header.component_count) return CodestreamError.InvalidCodestream;
-    const component_info = header.component_qcd[component];
+    const component_info = &header.component_qcd[component];
     if (component_info.exponent_count != 0) {
         const epsilon = signalledQcdBandEpsilon(
-            &component_info,
+            component_info,
             componentLevelsForHeader(header, component),
             kind,
             band_level,
@@ -12427,8 +12612,12 @@ fn auditStrictPacketCatalogHeadersDiscardingPayload(
         return payload_bytes;
     }
 
-    var geometries = try StrictComponentGeometrySet.init(allocator, header);
-    defer geometries.deinit();
+    var built: ?StrictComponentGeometrySet = if (catalog.geometries == null)
+        try StrictComponentGeometrySet.init(allocator, header)
+    else
+        null;
+    defer if (built) |*set| set.deinit();
+    const geometries: *const StrictComponentGeometrySet = catalog.geometries orelse &built.?;
     // What setting up the assemblies checks: every band that has code-blocks
     // has a number of bit-planes.
     for (0..header.component_count) |component| {
@@ -12445,7 +12634,7 @@ fn auditStrictPacketCatalogHeadersDiscardingPayload(
 
     const persistent_precinct_state = packetCatalogRevisitsPrecincts(catalog.entries);
     var stateful_groups: ?StrictStatefulPrecinctGroups = if (persistent_precinct_state)
-        try StrictStatefulPrecinctGroups.init(allocator, header)
+        try StrictStatefulPrecinctGroups.initWith(allocator, header, geometries)
     else
         null;
     defer if (stateful_groups) |*groups| groups.deinit();
@@ -12463,7 +12652,7 @@ fn auditStrictPacketCatalogHeadersDiscardingPayload(
     defer state.deinit();
     var audit = StrictPacketHeaderAudit{};
     for (catalog.entries) |entry| {
-        try assembleStrictCatalogEntry(header, catalog, &geometries, &.{}, false, retained_layer_count, &audit, &state, entry);
+        try assembleStrictCatalogEntry(header, catalog, geometries, &.{}, false, retained_layer_count, &audit, &state, entry);
     }
     if (audit.packets != header.packet_count) return CodestreamError.InvalidCodestream;
     if (audit.present_packets + audit.absent_packets != audit.packets) return CodestreamError.InvalidCodestream;
@@ -12581,6 +12770,7 @@ test "the audit of an unselected tile agrees with reading its headers into assem
                     if (context.main_header.plm_lengths) |lengths| lengths else null,
                     if (context.main_header.ppm_headers) |headers| headers else null,
                     true,
+                    null,
                 ) catch continue;
                 defer catalog.deinit();
                 if (catalog.parsed_payload_bytes != null) already_read += 1 else read_here += 1;
@@ -12644,8 +12834,12 @@ fn assembleStrictPacketCatalogHeadersThreaded(
         quality_layer_limit
     else
         return CodestreamError.InvalidCodestream;
-    var geometries = try StrictComponentGeometrySet.init(allocator, header);
-    defer geometries.deinit();
+    var built: ?StrictComponentGeometrySet = if (catalog.geometries == null)
+        try StrictComponentGeometrySet.init(allocator, header)
+    else
+        null;
+    defer if (built) |*set| set.deinit();
+    const geometries: *const StrictComponentGeometrySet = catalog.geometries orelse &built.?;
 
     const block_counts = try allocator.alloc(usize, header.component_count);
     defer allocator.free(block_counts);
@@ -12664,7 +12858,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
         false,
     );
     errdefer assemblies.deinit();
-    try initializeStrictAssembliesGeometry(allocator, &geometries, assemblies.assemblies, header, resolution_reduction, region, threads);
+    try initializeStrictAssembliesGeometry(allocator, geometries, assemblies.assemblies, header, resolution_reduction, region, threads);
 
     const persistent_precinct_state = packetCatalogRevisitsPrecincts(catalog.entries);
     const by_component = threads > 1 and header.component_count > 1;
@@ -12690,7 +12884,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
     // touches only its component's slots), so its groups come from the
     // thread-safe page allocator.
     var stateful_groups: ?StrictStatefulPrecinctGroups = if (persistent_precinct_state)
-        try StrictStatefulPrecinctGroups.init(if (by_component) std.heap.smp_allocator else allocator, header)
+        try StrictStatefulPrecinctGroups.initWith(if (by_component) std.heap.smp_allocator else allocator, header, geometries)
     else
         null;
     defer if (stateful_groups) |*groups| groups.deinit();
@@ -12701,7 +12895,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
             allocator,
             header,
             catalog,
-            &geometries,
+            geometries,
             assemblies.assemblies,
             retained_layer_count,
             audit,
@@ -12711,7 +12905,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
         try assembleStrictCatalogEntriesByComponent(
             header,
             catalog,
-            &geometries,
+            geometries,
             assemblies.assemblies,
             retain_payloads,
             retained_layer_count,
@@ -12731,7 +12925,7 @@ fn assembleStrictPacketCatalogHeadersThreaded(
         };
         defer state.deinit();
         for (catalog.entries) |entry| {
-            try assembleStrictCatalogEntry(header, catalog, &geometries, assemblies.assemblies, retain_payloads, retained_layer_count, audit, &state, entry);
+            try assembleStrictCatalogEntry(header, catalog, geometries, assemblies.assemblies, retain_payloads, retained_layer_count, audit, &state, entry);
         }
     }
     if (audit.packets != header.packet_count) return CodestreamError.InvalidCodestream;
@@ -12762,7 +12956,7 @@ const StrictCatalogEntryState = struct {
 fn assembleStrictCatalogEntry(
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     retain_payloads: bool,
     retained_layer_count: u16,
@@ -12856,7 +13050,7 @@ fn assembleStrictCatalogEntry(
 const StrictCatalogComponentJob = struct {
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     retain_payloads: bool,
     retained_layer_count: u16,
@@ -12898,7 +13092,7 @@ const StrictCatalogComponentJob = struct {
 fn assembleStrictCatalogEntriesByComponent(
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     retain_payloads: bool,
     retained_layer_count: u16,
@@ -12980,7 +13174,7 @@ fn strictCatalogChunkable(catalog: StrictPacketCatalog) bool {
 const StrictCatalogChunkJob = struct {
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     retained_layer_count: u16,
     entries: []const u32,
@@ -13028,7 +13222,7 @@ fn assembleStrictCatalogEntriesInChunks(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
     catalog: StrictPacketCatalog,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     retained_layer_count: u16,
     audit: *StrictPacketHeaderAudit,
@@ -13283,7 +13477,7 @@ fn appendStrictPacketAuditBlock(
 /// order does not matter); errors in component order.
 fn initializeStrictAssembliesGeometry(
     allocator: std.mem.Allocator,
-    geometries: *StrictComponentGeometrySet,
+    geometries: *const StrictComponentGeometrySet,
     assemblies: []StrictComponentAssembly,
     header: TemporaryHeader,
     resolution_reduction: u8,
@@ -16135,6 +16329,9 @@ fn readStrictMultiTilePacketCatalogForTile(
     /// accepts one that leaves the packets there. A tile with packed packet
     /// headers (PPM, PPT) is copied either way.
     borrow_packet_bytes: bool,
+    /// The geometry of `tile_header` where the caller has it, which the
+    /// reader derives first otherwise.
+    geometries: ?*const StrictComponentGeometrySet,
 ) !StrictPacketCatalog {
     if (borrow_packet_bytes and ppm_headers == null) {
         if (try readStrictMultiTilePacketCatalogForTileAs(
@@ -16151,6 +16348,7 @@ fn readStrictMultiTilePacketCatalogForTile(
             plm_lengths,
             ppm_headers,
             true,
+            geometries,
         )) |catalog| return catalog;
     }
     return (try readStrictMultiTilePacketCatalogForTileAs(
@@ -16167,6 +16365,7 @@ fn readStrictMultiTilePacketCatalogForTile(
         plm_lengths,
         ppm_headers,
         false,
+        geometries,
     )) orelse CodestreamError.InvalidCodestream;
 }
 
@@ -16186,6 +16385,7 @@ fn readStrictMultiTilePacketCatalogForTileAs(
     plm_lengths: ?plm.PacketLengths,
     ppm_headers: ?ppm.PackedHeaders,
     borrow: bool,
+    geometries: ?*const StrictComponentGeometrySet,
 ) !?StrictPacketCatalog {
     var entries: std.ArrayList(StrictPacketEntry) = .empty;
     errdefer entries.deinit(allocator);
@@ -16201,7 +16401,7 @@ fn readStrictMultiTilePacketCatalogForTileAs(
     // Tile-level PPT carry across this tile's parts, see above.
     var packed_carry: std.ArrayList(u8) = .empty;
     defer packed_carry.deinit(allocator);
-    var stateful = try StrictStatefulPrecinctGroups.init(allocator, tile_header);
+    var stateful = try StrictStatefulPrecinctGroups.initWith(allocator, tile_header, geometries);
     defer stateful.deinit();
     var tile_sequence: ?[]packet_plan.Packet = null;
     defer if (tile_sequence) |sequence| allocator.free(sequence);
@@ -16344,6 +16544,7 @@ fn readStrictMultiTilePacketCatalog(
                 context.main_header.plm_lengths,
                 context.main_header.ppm_headers,
                 false,
+                null,
             );
             defer tile_catalog.deinit();
 
@@ -16546,6 +16747,51 @@ const StrictTileDecodeWindow = struct {
             .region => self.reference_rect,
             else => null,
         };
+    }
+
+    /// Columns and rows of the grid outside which `includes` is false, found
+    /// without a walk over the tiles: an image can have 65535 of them.
+    fn candidates(self: StrictTileDecodeWindow, grid: tile_grid.Grid) tile_grid.TileSpan {
+        return switch (self.selection) {
+            .all => grid.allTiles(),
+            .tile => |selected| span: {
+                if (selected >= grid.tileCount()) break :span .{ .column0 = 0, .column1 = 0, .row0 = 0, .row1 = 0 };
+                const column = selected % grid.columns;
+                const row = selected / grid.columns;
+                break :span .{ .column0 = column, .column1 = column + 1, .row0 = row, .row1 = row + 1 };
+            },
+            .region => grid.tilesMeeting(self.reference_rect),
+        };
+    }
+};
+
+/// The tiles of a span in the order of their indexes.
+const StrictTileWalk = struct {
+    span: tile_grid.TileSpan,
+    columns: u32,
+    column: u32,
+    row: u32,
+
+    fn init(grid: tile_grid.Grid, span: tile_grid.TileSpan) StrictTileWalk {
+        const empty = span.column0 >= span.column1 or span.row0 >= span.row1;
+        return .{
+            .span = span,
+            .columns = grid.columns,
+            .column = span.column0,
+            .row = if (empty) span.row1 else span.row0,
+        };
+    }
+
+    fn next(self: *StrictTileWalk) ?u32 {
+        if (self.row >= self.span.row1) return null;
+        // A grid has at most 65535 tiles.
+        const index = self.row * self.columns + self.column;
+        self.column += 1;
+        if (self.column == self.span.column1) {
+            self.column = self.span.column0;
+            self.row += 1;
+        }
+        return index;
     }
 };
 
@@ -16820,8 +17066,8 @@ fn strictTileDecodeWindow(
     if (options.resolution_reduction == 0) return window;
     window.reduction = options.resolution_reduction;
     var decoded_tile_count: u64 = 0;
-    var tile_index: u32 = 0;
-    while (tile_index < window.tile_count) : (tile_index += 1) {
+    var walk = StrictTileWalk.init(context.grid, window.candidates(context.grid));
+    while (walk.next()) |tile_index| {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
         if (window.includes(tile_index, tile.rect)) decoded_tile_count += 1;
     }
@@ -16854,8 +17100,8 @@ fn strictTileDecodeWindowUnreduced(
     if (options.reference_region) |region| {
         const requested = try strictRequestedReferenceRect(header, region);
         var decoded_tile_count: u64 = 0;
-        var tile_index: u64 = 0;
-        while (tile_index < tile_count) : (tile_index += 1) {
+        var walk = StrictTileWalk.init(context.grid, context.grid.tilesMeeting(requested));
+        while (walk.next()) |tile_index| {
             const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
             if (referenceRectsIntersect(requested, tile.rect)) decoded_tile_count += 1;
         }
@@ -17168,27 +17414,35 @@ fn strictRequestTileCatalog(
         context.main_header.plm_lengths,
         context.main_header.ppm_headers,
         true,
+        null,
     );
     catalog.headers_checked = kept_catalogs != null;
     return .{ .catalog = catalog, .kept = false };
 }
 
-/// `kept_catalogs` is there when the packet headers of every tile were read
-/// as the codestream was opened (`OpenedCodestream`): the tiles the request
-/// does not select are then left unread, and a selected tile whose catalog
-/// was kept is not located again.
+/// `opened` is there when the packet headers of every tile were read as the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread, and not visited where no tile refuses
+/// what the request asks; a selected tile whose catalog was kept is not
+/// located again.
 fn decodeStrictMultiTilePlanarToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    kept_catalogs: ?[]const ?StrictPacketCatalog,
+    opened: ?StrictOpenedTiles,
     options: DecodeOptions,
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
     sink: anytype,
 ) !void {
-    const tiles_checked = kept_catalogs != null;
+    const tiles_checked = opened != null;
+    const kept_catalogs: ?[]const ?StrictPacketCatalog = if (opened) |tiles| tiles.catalogs else null;
+    // What the walk below asks of a tile the request does not select.
+    const unselected_pass = if (opened) |tiles|
+        options.resolution_reduction <= tiles.fewest_levels and options.quality_layer_limit <= header.layers
+    else
+        false;
     try checkStrictMultiTilePlanarLayout(header);
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
@@ -17246,8 +17500,8 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
     }
     var selected_tiles: u64 = 0;
     {
-        var index: u32 = 0;
-        while (index < context.grid.tileCount()) : (index += 1) {
+        var walk = StrictTileWalk.init(context.grid, window.candidates(context.grid));
+        while (walk.next()) |index| {
             const tile = context.grid.tile(index) catch return CodestreamError.InvalidCodestream;
             if (!window.includes(index, tile.rect)) continue;
             const overlap = referenceRectIntersection(tile.rect, window.reference_rect) orelse
@@ -17270,8 +17524,11 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
         .components = component_layouts[0..header.component_count],
     });
 
-    var tile_index: u32 = 0;
-    while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
+    var walk = StrictTileWalk.init(
+        context.grid,
+        if (unselected_pass) window.candidates(context.grid) else context.grid.allTiles(),
+    );
+    while (walk.next()) |tile_index| {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
         const tile_selected = window.includes(tile_index, tile.rect);
         if (!tile_selected and tiles_checked) {
@@ -17669,21 +17926,29 @@ fn decodeStrictMultiTileNativeToSink(
     return decodeStrictMultiTileNativeToSinkWithContext(allocator, bytes, header, context, null, options, limits, sink);
 }
 
-/// `kept_catalogs` is there when the packet headers of every tile were read
-/// as the codestream was opened (`OpenedCodestream`): the tiles the request
-/// does not select are then left unread, and a selected tile whose catalog
-/// was kept is not located again.
+/// `opened` is there when the packet headers of every tile were read as the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread, and not visited where no tile refuses
+/// what the request asks; a selected tile whose catalog was kept is not
+/// located again.
 fn decodeStrictMultiTileNativeToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    kept_catalogs: ?[]const ?StrictPacketCatalog,
+    opened: ?StrictOpenedTiles,
     options: DecodeOptions,
     limits: NativeSampleLimits,
     sink: anytype,
 ) !void {
-    const tiles_checked = kept_catalogs != null;
+    const tiles_checked = opened != null;
+    const kept_catalogs: ?[]const ?StrictPacketCatalog = if (opened) |tiles| tiles.catalogs else null;
+    // What the walk below asks of a tile the request does not select.
+    const unselected_pass = if (opened) |tiles|
+        tiles.native_profile and options.resolution_reduction <= tiles.fewest_native_levels and
+            options.quality_layer_limit <= header.layers
+    else
+        false;
     if (options.resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
     try checkStrictNativeProfile(header, options);
 
@@ -17706,8 +17971,8 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
 
     var selected_tiles: u64 = 0;
     {
-        var index: u32 = 0;
-        while (index < context.grid.tileCount()) : (index += 1) {
+        var walk = StrictTileWalk.init(context.grid, window.candidates(context.grid));
+        while (walk.next()) |index| {
             const tile = context.grid.tile(index) catch return CodestreamError.InvalidCodestream;
             if (!window.includes(index, tile.rect)) continue;
             const overlap = referenceRectIntersection(tile.rect, window.reference_rect) orelse
@@ -17733,8 +17998,11 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
     var windows = try NativeTileWindows.init(allocator, header.component_count);
     defer windows.deinit();
 
-    var tile_index: u32 = 0;
-    while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
+    var walk = StrictTileWalk.init(
+        context.grid,
+        if (unselected_pass) window.candidates(context.grid) else context.grid.allTiles(),
+    );
+    while (walk.next()) |tile_index| {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
         const tile_selected = window.includes(tile_index, tile.rect);
         // The packet headers of a tile the request does not select were
@@ -18076,21 +18344,25 @@ fn decodeStrictMultiTileImageToSink(
     return decodeStrictMultiTileImageToSinkWithContext(allocator, bytes, header, context, null, options, timings, sink);
 }
 
-/// `kept_catalogs` is there when the packet headers of every tile were read
-/// as the codestream was opened (`OpenedCodestream`): the tiles the request
-/// does not select are then left unread, and a selected tile whose catalog
-/// was kept is not located again.
+/// `opened` is there when the packet headers of every tile were read as the
+/// codestream was opened (`OpenedCodestream`): the tiles the request does
+/// not select are then left unread, and not visited where no tile refuses
+/// what the request asks; a selected tile whose catalog was kept is not
+/// located again.
 fn decodeStrictMultiTileImageToSinkWithContext(
     allocator: std.mem.Allocator,
     bytes: []const u8,
     header: TemporaryHeader,
     context: StrictMultiTileContext,
-    kept_catalogs: ?[]const ?StrictPacketCatalog,
+    opened: ?StrictOpenedTiles,
     options: DecodeOptions,
     timings: ?*DecodeTimings,
     sink: anytype,
 ) !void {
-    const tiles_checked = kept_catalogs != null;
+    // An opened codestream's caller has refused a request that asks a tile
+    // for more than it has, so no unselected tile is visited.
+    const tiles_checked = opened != null;
+    const kept_catalogs: ?[]const ?StrictPacketCatalog = if (opened) |tiles| tiles.catalogs else null;
     const window = try strictTileDecodeWindow(context, header, options);
     recordStrictTileDecodeWindow(timings, window);
 
@@ -18106,8 +18378,8 @@ fn decodeStrictMultiTileImageToSinkWithContext(
     );
     var selected_tiles: u64 = 0;
     {
-        var index: u32 = 0;
-        while (index < context.grid.tileCount()) : (index += 1) {
+        var walk = StrictTileWalk.init(context.grid, window.candidates(context.grid));
+        while (walk.next()) |index| {
             const tile = context.grid.tile(index) catch return CodestreamError.InvalidCodestream;
             if (!window.includes(index, tile.rect)) continue;
             const overlap = referenceRectIntersection(tile.rect, window.reference_rect) orelse
@@ -18130,8 +18402,11 @@ fn decodeStrictMultiTileImageToSinkWithContext(
         .tiles_selected = selected_tiles,
     });
 
-    var tile_index: u32 = 0;
-    while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
+    var walk = StrictTileWalk.init(
+        context.grid,
+        if (tiles_checked) window.candidates(context.grid) else context.grid.allTiles(),
+    );
+    while (walk.next()) |tile_index| {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
         const tile_selected = window.includes(tile_index, tile.rect);
         if (!tile_selected and tiles_checked) continue;
@@ -18322,6 +18597,7 @@ fn auditStrictMultiTilePacketHeaders(
             if (context.main_header.plm_lengths) |lengths| lengths else null,
             if (context.main_header.ppm_headers) |headers| headers else null,
             false,
+            null,
         );
         defer catalog.deinit();
         if (sod_packets) |out| out.* += @intCast(catalog.entries.len);
@@ -20669,7 +20945,7 @@ const StrictRegionBandWindows = struct {
     }
 
     fn retainsBlock(
-        self: StrictRegionBandWindows,
+        self: *const StrictRegionBandWindows,
         band: subband.Band,
         rect: subband.Rect,
     ) !bool {
@@ -22339,7 +22615,9 @@ fn reorderStrictEntriesToRpcl(
 const StrictStatefulPrecinctGroups = struct {
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
-    geometries: StrictComponentGeometrySet,
+    /// The caller's, or `owned_geometries`.
+    geometries: *const StrictComponentGeometrySet,
+    owned_geometries: ?*StrictComponentGeometrySet = null,
     component_slots: [][]?Slot,
     initialized_components: usize = 0,
 
@@ -22349,16 +22627,43 @@ const StrictStatefulPrecinctGroups = struct {
     };
 
     fn init(allocator: std.mem.Allocator, header: TemporaryHeader) !StrictStatefulPrecinctGroups {
-        var geometries = try StrictComponentGeometrySet.init(allocator, header);
+        return initWith(allocator, header, null);
+    }
+
+    /// `init` that leaves the geometry it derives in `slot`, where there is
+    /// one, for a caller that keeps it past the groups. What is in the slot
+    /// is the caller's, whether this returns the groups or an error.
+    fn initKeeping(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        slot: ?*?*StrictComponentGeometrySet,
+    ) !StrictStatefulPrecinctGroups {
+        const kept = slot orelse return init(allocator, header);
+        if (kept.* == null) kept.* = try StrictComponentGeometrySet.create(allocator, header);
+        return initWith(allocator, header, kept.*.?);
+    }
+
+    /// `init` over the geometry of `header` that the caller already has and
+    /// keeps for as long as the groups, instead of deriving it once more.
+    fn initWith(
+        allocator: std.mem.Allocator,
+        header: TemporaryHeader,
+        borrowed: ?*const StrictComponentGeometrySet,
+    ) !StrictStatefulPrecinctGroups {
+        const owned: ?*StrictComponentGeometrySet = if (borrowed == null)
+            try StrictComponentGeometrySet.create(allocator, header)
+        else
+            null;
         const component_slots = allocator.alloc([]?Slot, header.component_count) catch |err| {
-            geometries.deinit();
+            if (owned) |set| set.destroy();
             return err;
         };
         for (component_slots) |*slots| slots.* = &.{};
         var result = StrictStatefulPrecinctGroups{
             .allocator = allocator,
             .header = header,
-            .geometries = geometries,
+            .geometries = borrowed orelse owned.?,
+            .owned_geometries = owned,
             .component_slots = component_slots,
         };
         errdefer result.deinit();
@@ -22382,7 +22687,7 @@ const StrictStatefulPrecinctGroups = struct {
             self.allocator.free(slots);
         }
         self.allocator.free(self.component_slots);
-        self.geometries.deinit();
+        if (self.owned_geometries) |set| set.destroy();
         self.* = undefined;
     }
 
@@ -23107,6 +23412,9 @@ fn readStrictSodPacketCatalog(
     progression: ProgressionOrder,
     prefer_borrowed_packet_bytes: bool,
     threads: u8,
+    /// Where a caller that keeps the tile's geometry finds the one the
+    /// reader derived, if it derived one.
+    geometry_slot: ?*?*StrictComponentGeometrySet,
 ) !StrictPacketCatalog {
     if (bytes.len < 4 or readU16Be(bytes, 0) != @backingInt(Marker.soc)) {
         return CodestreamError.InvalidCodestream;
@@ -23245,7 +23553,7 @@ fn readStrictSodPacketCatalog(
                 tile_part.packed_headers.items;
             if (!tile_part.has_packet_lengths) {
                 if (active_packed_headers.len != 0) {
-                    if (stateful == null) stateful = try StrictStatefulPrecinctGroups.init(allocator, header);
+                    if (stateful == null) stateful = try StrictStatefulPrecinctGroups.initKeeping(allocator, header, geometry_slot);
                     var packed_header_cursor: usize = 0;
                     // Carried headers may describe more packets than this part
                     // holds bodies for, so its own SOD body is the stop. The
@@ -23298,7 +23606,7 @@ fn readStrictSodPacketCatalog(
                     // across layers). Tile-part boundaries fall on packet
                     // boundaries, so the walk continues seamlessly across parts.
                     if (stateful == null) {
-                        stateful = try StrictStatefulPrecinctGroups.init(allocator, header);
+                        stateful = try StrictStatefulPrecinctGroups.initKeeping(allocator, header, geometry_slot);
                     }
                     while (cursor < tile_part.end) {
                         if (sequence_index >= sequence.len) return CodestreamError.InvalidCodestream;
@@ -23366,7 +23674,7 @@ fn readStrictSodPacketCatalog(
                 }
                 var packed_header_cursor: usize = 0;
                 if (active_packed_headers.len != 0) {
-                    if (stateful == null) stateful = try StrictStatefulPrecinctGroups.init(allocator, header);
+                    if (stateful == null) stateful = try StrictStatefulPrecinctGroups.initKeeping(allocator, header, geometry_slot);
                 }
                 if (active_packed_headers.len == 0 and borrowing_packet_bytes and threads >= 2 and
                     tile_part.packet_lengths.items.len >= strict_threaded_frame_min_packets)

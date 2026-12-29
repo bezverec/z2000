@@ -1313,16 +1313,33 @@ What is left, in the order of expected gain:
   selects and the packets it keeps. On the five files below the catalog
   stage of a 512-square window at reduction 2 went from 3.5 to 8.4 ms
   down to 0.4 to 3.1 ms. Since 2026-12-28 `open` keeps the packet
-  catalog of each tile, up to `OpenOptions.tile_catalog_bytes` (64 MiB
-  by default), so a selected tile's packets are not located again: the
-  stage about halves (1.64 to 0.69 ms on a lossless 4096-sample tile
-  with precincts, 0.10 to 0.04 ms on a 512-sample HT tile). What an
-  opened request still pays there: the tile's geometry and packet plan
-  are built again, and the assembly of a tile is set up for every
-  code-block of the tile, kept or not; 1.3 to 2.5 ms of the stage is
-  left on a single tile. Past it a small request is Tier-1 of whole
+  catalog of each tile, and since 2026-12-29 the geometry of its
+  code-blocks, up to `OpenOptions.kept_tile_bytes` (64 MiB by default),
+  so a selected tile's packets are not located again and its
+  code-blocks not derived again: the stage about halved and then fell
+  to a third to three quarters of that (0.91 to 0.31 ms on a lossless
+  4096-sample tile with precincts, 0.051 to 0.039 ms on a 512-sample HT
+  tile). Since 2026-12-29 a request also visits only the tiles under
+  its window, where it walked the grid four times: a 16-square window
+  of a 9/7 image in 17,760 tiles of 32 samples takes 0.06 ms (1.34
+  before). What an opened request still pays in the stage: the
+  assembly of a tile is set up, and its block catalog filled, for every
+  code-block of the tile, kept or not, about 5% of a small request on a
+  4096-sample tile (assemblies that hold only the window's code-blocks
+  would remove it); the copy of the kept code-blocks' bytes into the
+  request's buffer takes four times as long in some processes, 0.2 ms
+  of a 512-square window on 8-layer tiles, by where the allocator puts
+  the buffers (cause not found, see the changelog); 0.4 to 1.3 ms of
+  the stage is left on a single 3539x5120 tile. The one call still
+  derives a tile's geometry twice, in the tile's reader and in the walk
+  over its packets, where `open` now derives it once. Tiles of 32
+  samples are slower on four threads than on one (a 512-square window
+  at reduction 2 over them, 5.8 against 2.5 ms), which has not been
+  looked into. Past it a small request is Tier-1 of whole
   code-blocks: a 16-square window at reduction 3 of a lossless tile
-  decodes 2.7 ms of blocks. The planar and native decodes have the
+  decodes 2.7 ms of blocks, which only a cache of decoded code-blocks
+  across requests would spare a viewer that pans. The planar and native
+  decodes have the
   opened form since
   2026-12-28 (`decodePlanar`, `decodeNative`: a 512-square window at
   reduction 2 of a 3539x5120 grayscale image in 256-sample tiles with

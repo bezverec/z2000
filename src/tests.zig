@@ -33091,11 +33091,12 @@ test "an opened codestream answers planar and native requests as the one calls d
     }
 }
 
-test "an opened codestream keeps its tiles' packet catalogs within a limit" {
+test "an opened codestream keeps its tiles' packet catalogs and geometry within a limit" {
     const allocator = std.testing.allocator;
     // A request on an opened tiled codestream located the packets of every
-    // tile it selected again. `open` now keeps each tile's catalog, up to
-    // `OpenOptions.tile_catalog_bytes`; a tile past the limit is read at
+    // tile it selected again, and derived the tile's code-blocks again.
+    // `open` now keeps each tile's catalog and geometry, up to
+    // `OpenOptions.kept_tile_bytes`; what is past the limit is derived at
     // the request as before, and decodes the same.
     const Fixture = struct { name: []const u8, bytes: []const u8, jp2: bool };
     const fixtures = [_]Fixture{
@@ -33122,20 +33123,42 @@ test "an opened codestream keeps its tiles' packet catalogs within a limit" {
 
         var all = try codestream.OpenedCodestream.open(allocator, j2k);
         defer all.deinit();
-        const held = all.tileCatalogBytes();
+        const held = all.keptTileBytes();
         try std.testing.expect(held != 0);
-        var none = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = 0 });
+        var none = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = 0 });
         defer none.deinit();
-        try std.testing.expectEqual(@as(usize, 0), none.tileCatalogBytes());
-        var exact = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = held });
+        try std.testing.expectEqual(@as(usize, 0), none.keptTileBytes());
+        var exact = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = held });
         defer exact.deinit();
-        try std.testing.expectEqual(held, exact.tileCatalogBytes());
+        try std.testing.expectEqual(held, exact.keptTileBytes());
         // One byte short of all: some tile is left out, and tiles after a
         // larger one that did not fit are still taken.
-        var some = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .tile_catalog_bytes = held - 1 });
+        var some = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = held - 1 });
         defer some.deinit();
-        try std.testing.expect(some.tileCatalogBytes() < held);
-        if (some.tileCatalogBytes() != 0) partly_kept += 1;
+        try std.testing.expect(some.keptTileBytes() < held);
+        if (some.keptTileBytes() != 0) partly_kept += 1;
+        // Half: the first tiles whole, then a catalog without its geometry
+        // or nothing of a tile.
+        var half = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = held / 2 });
+        defer half.deinit();
+        try std.testing.expect(half.keptTileBytes() <= held / 2);
+        if (half.keptTileBytes() != 0) partly_kept += 1;
+        // A catalog comes before any tile's geometry: with room for the
+        // catalogs alone, every catalog is kept and no geometry.
+        var catalogs_total: usize = 0;
+        for (all.state.tiles.catalogs, all.state.tiles.geometries) |kept_catalog, kept_geometry| {
+            const catalog = kept_catalog orelse return error.TestUnexpectedResult;
+            try std.testing.expect(kept_geometry != null);
+            catalogs_total += catalog.entries.len * @sizeOf(codestream.StrictPacketEntry) + catalog.auxiliary_packet_headers.len;
+            if (catalog.owns_packet_bytes) catalogs_total += catalog.packet_bytes.len;
+        }
+        try std.testing.expect(catalogs_total < held);
+        var catalogs_only = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = catalogs_total });
+        defer catalogs_only.deinit();
+        try std.testing.expectEqual(catalogs_total, catalogs_only.keptTileBytes());
+        for (catalogs_only.state.tiles.catalogs, catalogs_only.state.tiles.geometries) |kept_catalog, kept_geometry| {
+            try std.testing.expect(kept_catalog != null and kept_geometry == null);
+        }
 
         var requests: std.ArrayList(codestream.DecodeOptions) = .empty;
         defer requests.deinit(allocator);
@@ -33157,7 +33180,7 @@ test "an opened codestream keeps its tiles' packet catalogs within a limit" {
             try requests.append(allocator, .{ .reference_region = region, .resolution_reduction = 1, .threads = 3 });
         }
         for (requests.items) |options| {
-            for ([_]*const codestream.OpenedCodestream{ &all, &none, &some }) |opened| {
+            for ([_]*const codestream.OpenedCodestream{ &all, &none, &half, &catalogs_only }) |opened| {
                 decoded_requests += try expectOpenedPlanesLikeOneCalls(allocator, j2k, opened, options);
                 var one = codestream.decodeLosslessTemporaryWithOptions(allocator, j2k, options) catch |expected| {
                     try std.testing.expectError(expected, opened.decodeRgb(allocator, options));
@@ -33173,19 +33196,176 @@ test "an opened codestream keeps its tiles' packet catalogs within a limit" {
             }
         }
     }
-    try std.testing.expect(partly_kept >= 4);
-    try std.testing.expect(decoded_requests > 600);
+    try std.testing.expect(partly_kept >= 12);
+    try std.testing.expect(decoded_requests > 1000);
 
-    // A codestream that is one tile keeps its catalog whatever the limit.
+    // A codestream that is one tile keeps both whatever the limit.
     const one_tile = try jp2.extractParsedCodestream(@embedFile("testdata/kakadu-singletile-rlc-tileparts-poc-plt.jp2"));
-    var opened = try codestream.OpenedCodestream.openWithOptions(allocator, one_tile, .{ .tile_catalog_bytes = 0 });
+    var opened = try codestream.OpenedCodestream.openWithOptions(allocator, one_tile, .{ .kept_tile_bytes = 0 });
     defer opened.deinit();
-    try std.testing.expectEqual(@as(usize, 0), opened.tileCatalogBytes());
+    try std.testing.expectEqual(@as(usize, 0), opened.keptTileBytes());
     var whole = try opened.decodeRgb(allocator, .{ .resolution_reduction = 1 });
     defer whole.deinit();
     var expected = try codestream.decodeLosslessTemporaryWithOptions(allocator, one_tile, .{ .resolution_reduction = 1 });
     defer expected.deinit();
     try std.testing.expectEqualSlices(u16, expected.samples, whole.samples);
+}
+
+test "the tiles that can meet a rectangle are found without a walk over the grid" {
+    // A request on an opened codestream visits the tiles under its region
+    // alone, and an image can have 65535 tiles: the columns and rows come
+    // from the region's corners.
+    var prng = std.Random.DefaultPrng.init(0x7469_6c65);
+    const random = prng.random();
+    var grids: usize = 0;
+    var met: usize = 0;
+    var empty: usize = 0;
+    for (0..3000) |_| {
+        const xtsiz = 1 + random.uintLessThan(u32, 40);
+        const ytsiz = 1 + random.uintLessThan(u32, 40);
+        const xtosiz = random.uintLessThan(u32, 20);
+        const ytosiz = random.uintLessThan(u32, 20);
+        const xosiz = xtosiz + random.uintLessThan(u32, xtsiz);
+        const yosiz = ytosiz + random.uintLessThan(u32, ytsiz);
+        const xsiz = xosiz + 1 + random.uintLessThan(u32, 300);
+        const ysiz = yosiz + 1 + random.uintLessThan(u32, 300);
+        const grid = tile_grid.Grid.init(.{
+            .xsiz = xsiz,
+            .ysiz = ysiz,
+            .xosiz = xosiz,
+            .yosiz = yosiz,
+            .xtsiz = xtsiz,
+            .ytsiz = ytsiz,
+            .xtosiz = xtosiz,
+            .ytosiz = ytosiz,
+        }) catch continue;
+        grids += 1;
+        try std.testing.expectEqual(grid.tileCount(), grid.allTiles().count());
+        for (0..8) |round| {
+            // In the image, where the span is exact; then anywhere, with
+            // rectangles that hold nothing and ones outside the image.
+            const inside = round % 2 == 0;
+            var rect: tile_grid.Rect = undefined;
+            if (inside) {
+                rect.x0 = xosiz + random.uintLessThan(u32, xsiz - xosiz);
+                rect.y0 = yosiz + random.uintLessThan(u32, ysiz - yosiz);
+                rect.x1 = rect.x0 + 1 + random.uintLessThan(u32, xsiz - rect.x0);
+                rect.y1 = rect.y0 + 1 + random.uintLessThan(u32, ysiz - rect.y0);
+            } else {
+                rect = .{
+                    .x0 = random.uintLessThan(u32, xsiz + 60),
+                    .y0 = random.uintLessThan(u32, ysiz + 60),
+                    .x1 = random.uintLessThan(u32, xsiz + 60),
+                    .y1 = random.uintLessThan(u32, ysiz + 60),
+                };
+            }
+            const span = grid.tilesMeeting(rect);
+            try std.testing.expect(span.column0 <= span.column1 and span.column1 <= grid.columns);
+            try std.testing.expect(span.row0 <= span.row1 and span.row1 <= grid.rows);
+            if (rect.x1 <= rect.x0 or rect.y1 <= rect.y0) {
+                try std.testing.expectEqual(@as(u64, 0), span.count());
+                empty += 1;
+                continue;
+            }
+            var index: u64 = 0;
+            while (index < grid.tileCount()) : (index += 1) {
+                const tile = try grid.tile(index);
+                const meets = rect.x0 < tile.rect.x1 and tile.rect.x0 < rect.x1 and
+                    rect.y0 < tile.rect.y1 and tile.rect.y0 < rect.y1;
+                const in_span = tile.column >= span.column0 and tile.column < span.column1 and
+                    tile.row >= span.row0 and tile.row < span.row1;
+                if (meets) {
+                    try std.testing.expect(in_span);
+                    met += 1;
+                }
+                if (inside) try std.testing.expectEqual(meets, in_span);
+            }
+        }
+    }
+    try std.testing.expect(grids > 2500 and met > 20000 and empty > 2000);
+}
+
+test "an opened codestream passes over the tiles a request does not select" {
+    const allocator = std.testing.allocator;
+    // A request walked every tile of the image: to count the ones under its
+    // region, and to ask each of the others whether the request's reduction
+    // and layers exceed what the tile has. `open` now notes the least any
+    // tile has, so a request within it visits the tiles under its region
+    // alone; one beyond it walks them all as before and is refused by the
+    // tile the one call is refused by.
+    const Fixture = struct { name: []const u8, bytes: []const u8, jp2: bool };
+    const fixtures = [_]Fixture{
+        .{ .name = "gray tiles", .bytes = @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"), .jp2 = true },
+        .{ .name = "RGB tiles", .bytes = @embedFile("testdata/kakadu-sop-eph-multitile-inline.jp2"), .jp2 = true },
+        // Tiles with fewer levels than the main header gives, and
+        // components with fewer than their tile.
+        .{ .name = "a tile COD of fewer levels", .bytes = @embedFile("testdata/kakadu-tile-cod-pcrl.j2c"), .jp2 = false },
+        .{ .name = "a tile COD and QCD of fewer levels", .bytes = @embedFile("testdata/kakadu-tile-cod-qcd-override.j2c"), .jp2 = false },
+        .{ .name = "a COC of fewer levels", .bytes = @embedFile("testdata/kakadu-multitile-coc-pcrl.j2c"), .jp2 = false },
+        .{ .name = "a tile with another transform", .bytes = @embedFile("testdata/kakadu-mixed-transform-tile.j2c"), .jp2 = false },
+        .{ .name = "tile COC and QCC", .bytes = @embedFile("testdata/kakadu-tile-coc-qcc-rparts.j2c"), .jp2 = false },
+        .{ .name = "4:2:0 tiles at an origin", .bytes = @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"), .jp2 = true },
+    };
+    var decoded_requests: usize = 0;
+    var refused_requests: usize = 0;
+    for (fixtures) |fixture| {
+        errdefer std.debug.print("unselected tiles case failed: {s}\n", .{fixture.name});
+        const j2k = if (fixture.jp2) try jp2.extractParsedCodestream(fixture.bytes) else fixture.bytes;
+        // SIZ: Xsiz, Ysiz, XOsiz, YOsiz.
+        const ox = std.mem.readInt(u32, j2k[16..20], .big);
+        const oy = std.mem.readInt(u32, j2k[20..24], .big);
+        const width = std.mem.readInt(u32, j2k[8..12], .big) - ox;
+        const height = std.mem.readInt(u32, j2k[12..16], .big) - oy;
+
+        var kept = try codestream.OpenedCodestream.open(allocator, j2k);
+        defer kept.deinit();
+        var bare = try codestream.OpenedCodestream.openWithOptions(allocator, j2k, .{ .kept_tile_bytes = 0 });
+        defer bare.deinit();
+
+        var requests: std.ArrayList(codestream.DecodeOptions) = .empty;
+        defer requests.deinit(allocator);
+        // Every reduction up to past what any tile has, and layers past what
+        // the codestream has, with a region and with a tile selected.
+        for ([_]u8{ 0, 1, 2, 3, 4, 7 }) |reduction| {
+            for ([_]u16{ 0, 1, 30 }) |layers| {
+                for ([_][4]u32{
+                    .{ 0, 0, 1, 1 },
+                    .{ width - 1, height - 1, 1, 1 },
+                    .{ width / 2 - 1, height / 2 - 1, 3, 3 },
+                    .{ width / 3, 0, 2, height },
+                }) |r| {
+                    try requests.append(allocator, .{
+                        .reference_region = .{ .x0 = ox + r[0], .y0 = oy + r[1], .width = r[2], .height = r[3] },
+                        .resolution_reduction = reduction,
+                        .quality_layer_limit = layers,
+                        .threads = if (reduction % 2 == 0) 1 else 3,
+                    });
+                }
+                for ([_]u32{ 0, 3, 4096 }) |tile| {
+                    try requests.append(allocator, .{ .tile_index = tile, .resolution_reduction = reduction, .quality_layer_limit = layers });
+                }
+            }
+        }
+        for (requests.items) |options| {
+            for ([_]*const codestream.OpenedCodestream{ &kept, &bare }) |opened| {
+                const planes = try expectOpenedPlanesLikeOneCalls(allocator, j2k, opened, options);
+                decoded_requests += planes;
+                if (planes == 0) refused_requests += 1;
+                var one = codestream.decodeLosslessTemporaryWithOptions(allocator, j2k, options) catch |expected| {
+                    try std.testing.expectError(expected, opened.decodeRgb(allocator, options));
+                    continue;
+                };
+                defer one.deinit();
+                var other = try opened.decodeRgb(allocator, options);
+                defer other.deinit();
+                try std.testing.expectEqual(one.width, other.width);
+                try std.testing.expectEqual(one.height, other.height);
+                try std.testing.expectEqualSlices(u16, one.samples, other.samples);
+                decoded_requests += 1;
+            }
+        }
+    }
+    try std.testing.expect(decoded_requests > 900 and refused_requests > 1200);
 }
 
 test "decoded planes carry the size of the request on the reference grid" {

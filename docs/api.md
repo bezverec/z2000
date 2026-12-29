@@ -843,15 +843,19 @@ Primary public functions:
   then reads only the tiles it selects, and of them only the packets that
   hold something it keeps, and returns what its one call returns for the
   same options, or refuses with the same error.
-  `OpenedCodestream.openWithOptions(allocator, bytes, .{ .tile_catalog_bytes = n })`
-  bounds what `open` keeps of a tiled codestream's packet catalogs (a
-  record of about 80 bytes per packet, and a copy of the packets of a tile
-  with packed packet headers); the default is
-  `OpenedCodestream.default_tile_catalog_bytes`, 64 MiB. Tiles are taken in
-  order while they fit, the packets of the others are located again at
-  each request that selects them, and the answers are the same.
-  `opened.tileCatalogBytes()` says how much is held. A codestream that is
-  one tile keeps its catalog whatever the limit. A damaged codestream is
+  A request visits only the tiles its window can meet, so what it costs
+  does not grow with the number of tiles in the image.
+  `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
+  bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
+  catalog (a record of about 80 bytes per packet, and a copy of the packets
+  of a tile with packed packet headers) and the geometry of its code-blocks
+  (a record per code-block and precinct, and a few kilobytes a tile); the
+  default is `OpenedCodestream.default_kept_tile_bytes`, 64 MiB. Tiles are
+  taken in order while their catalogs fit, and geometry is kept, from the
+  first tile on, in what the catalogs leave. What was not kept of a tile
+  is derived again at each request that selects it, and the answers are
+  the same. `opened.keptTileBytes()` says how much is held. A codestream
+  that is one tile keeps both whatever the limit. A damaged codestream is
   refused by `open`, as is one the native decode's reader does not take;
   an image that one decode does not take (a grayscale image for
   `decodeRgb`, a signed one for `decodePlanar`) opens and is refused by

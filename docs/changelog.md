@@ -5,6 +5,99 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Request On An Opened Codestream Visits Only Its Tiles (0.3.0 line)
+
+- A request on an opened tiled codestream walked the whole tile grid
+  four times to pass over the tiles it does not select, with a copy of
+  each tile's coding; an image may have 65,535 tiles. The tiles a
+  window can meet follow from the grid (`tile_grid.Grid.tilesMeeting`),
+  and a request now visits those alone. All the one call finds in a
+  tile it does not select is that the request asks for more resolution
+  levels or layers than the tile has, or, in the native decode, that
+  the tile is outside its profile. `open` notes the fewest levels of
+  any tile and whether every tile is in the native profile; a request
+  past them walks every tile as before, and is refused by the tile and
+  with the error of the one call.
+- The geometry of a tile's code-blocks (its bands, its code-blocks, and
+  the index from precincts to code-blocks) was derived again at every
+  request, and twice in a tile whose packets come back to a precinct
+  after those of another, as several layers in LRCP order do. `open`
+  now keeps it beside the tile's packet catalog, for a codestream that
+  is one tile always, and a walk over packet headers borrows the
+  geometry it is given. The second derivation is gone from the one
+  call as well.
+- Changed, in what no candidate has: `OpenOptions.tile_catalog_bytes`
+  is `kept_tile_bytes`, `default_tile_catalog_bytes` is
+  `default_kept_tile_bytes`, and `tileCatalogBytes()` is
+  `keptTileBytes()`, since the limit bounds catalogs and geometry
+  together. Catalogs come first: tiles are taken in order while their
+  catalogs fit, and geometry is kept, from the first tile on, in what
+  the catalogs leave. Geometry is a record per code-block and precinct
+  and a few kilobytes a tile: about 300 KiB for a 3539x5120 image in
+  64-sample code-blocks, whose components of one shape share it.
+- Fewer copies on the way: per code-block and packet a request copied a
+  kilobyte of window bounds, a component's quantization, and a
+  resolution's record to read a field of each.
+- The same answers. The 220 files of the entries below and 20 damaged
+  copies of each, as RGB, planar, and native requests with regions,
+  tiles, layer limits, and reductions up to and past the levels of the
+  tiles, one call against an opened codestream that kept everything and
+  one that kept about half, three quarters, or nothing, in ReleaseSafe:
+  529,584 requests, 85,553 decoded the same, 280,615 refused by all
+  with the same error, 163,416 refused at `open` (whatever the limit)
+  and by the one call, no request answered by one and refused by
+  another. The command line, which does not open codestreams, gives the
+  same bytes or error in 5,058 runs. Two new tests: the tiles a
+  rectangle can meet against a walk over the grid, on 3,000 random
+  grids; and eight tiled fixtures, among them tiles and components with
+  fewer levels than the main header gives, held to the one calls for
+  regions, tiles, layer limits, and reductions on both sides of what
+  every tile has. The test of the entry below also opens with half the
+  limit and with room for the catalogs alone, which keeps every catalog
+  and no geometry.
+- 3539x5120 images made with Kakadu 8.4.1, a request on an opened
+  codestream before and after, on one thread, five interleaved runs of
+  40 to 3,000 requests each: the catalog stage of the request (median
+  of the runs' means) and, in brackets, the whole request (best) in ms.
+  The window is at reduction 3 and 2, in the last two files, whose
+  tiles have three and two levels, at 0 and 2.
+
+  | file | tiles | kept | 16 window | 512 window |
+  |---|---|---|---|---|
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 2 | 323 KiB | 0.91 to 0.31 (3.22 to 2.84) | 0.96 to 0.36 (10.6 to 10.2) |
+  | RGB 5/3, 1024-sample tiles, precincts, 8 layers | 20 | 1.3 MiB | 0.17 to 0.12 (3.06 to 3.04) | 0.47 to 0.31 or 0.50 (16.2 to 16.3) |
+  | RGB 9/7, 256-sample tiles, 12 layers | 280 | 7.2 MiB | 0.051 to 0.036 (0.21 to 0.19) | 0.57 to 0.35 (5.5 to 5.4) |
+  | RGB 9/7 HT, 512-sample tiles | 70 | 1.0 MiB | 0.051 to 0.039 (0.088 to 0.075) | 0.29 to 0.23 (1.24 to 1.21) |
+  | gray 5/3, one tile | 1 | | 0.94 to 0.41 (3.26 to 2.89) | 1.08 to 0.46 (10.6 to 10.3) |
+  | RGB 9/7, one tile | 1 | | 2.09 to 1.30 (13.4 to 13.1) | 1.99 to 1.47 (33.7 to 33.0) |
+  | gray 5/3, 64-sample tiles | 4,480 | 18.2 MiB | 0.015 to 0.008 (0.58 to 0.25) | 0.56 to 0.33 (3.4 to 2.9) |
+  | gray 9/7, 32-sample tiles | 17,760 | 63.1 MiB | 0.022 to 0.010 (1.34 to 0.058) | 1.21 to 0.60 (4.3 to 2.5) |
+
+  In the last two rows most of the gain is outside the stage, in the
+  walks over the grid. The native request, which reports no stages:
+  the 16 window takes 0.64 to 0.20 ms in the 64-sample tiles, 1.89 to
+  0.048 ms in the 32-sample ones, and 0.092 to 0.057 ms in gray 9/7
+  256-sample tiles with twelve layers. On four threads the stage is
+  the same and so a larger part: in the first row the 16 window takes
+  1.55 to 1.11 ms and the 512 window 3.60 to 3.23 ms.
+- The stage of one row has two values. A request copies the bytes of
+  the code-blocks it keeps into a buffer it allocates, and in some
+  processes that copy takes four times as long, 0.2 ms of that row's
+  512 window. Which it is follows from what the process allocated
+  before `open` (a few allocations ahead of it switch it), so from
+  where the buffers land; time outside the program is the same in
+  both, which speaks against page faults. The code before this change
+  measured 0.47 to 0.61 ms in every such arrangement. The cause is not
+  found.
+- `open` takes as long or less. It derived a tile's geometry in each
+  reading of the tile's packets, and once more for an audit that reads
+  the headers of a tile with packet lengths; it now derives the one it
+  keeps and lends it to them. Best of 21 in three interleaved runs, in
+  ms: 4.9 to 3.6 for the HT tiles, 3.1 to 2.9 for 1024-sample tiles
+  with PLT, 14.5 to 12.6 for 1,120 tiles of 128 samples with PLT, and
+  within the noise for the others (1.23 to 1.22 for the 4096-sample
+  tiles, 52 to 51 for the 4,480 tiles).
+
 ### An Opened Codestream Keeps Its Tiles' Packet Catalogs (0.3.0 line)
 
 - A request on an opened tiled codestream located the packets of every
@@ -14,14 +107,15 @@ entries are grouped by development milestone rather than semantic version.
   native requests take the kept one. A codestream that is one tile has
   kept its catalog since `OpenedCodestream` exists.
 - New: `OpenedCodestream.openWithOptions(allocator, bytes, .{
-  .tile_catalog_bytes = n })` bounds the memory in kept catalogs, about
+  .kept_tile_bytes = n })` bounds the memory in kept catalogs, about
   80 bytes per packet, and for a tile with packed packet headers (PPM,
   PPT) a copy of its packets as well. The default,
-  `default_tile_catalog_bytes`, is 64 MiB; zero keeps none. Tiles are
+  `default_kept_tile_bytes`, is 64 MiB; zero keeps none. Tiles are
   taken in order while their catalogs fit, and a request that selects
-  another tile reads its catalog as before. `tileCatalogBytes()` says
+  another tile reads its catalog as before. `keptTileBytes()` says
   how much is held. `open(allocator, bytes)` is `openWithOptions` with
-  the default.
+  the default. (The names are those of the entry above, which made the
+  limit bound a tile's geometry too.)
 - The same answers. The 220 files of the entries below and 20 damaged
   copies of each, as RGB, planar, and native requests, one call against
   an opened codestream that kept every catalog and one that kept about

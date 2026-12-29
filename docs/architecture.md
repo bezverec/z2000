@@ -307,11 +307,19 @@ is kept and is what those requests return) and either the multi-tile context
 the single tile's packet catalog. A tile's catalog depends on the codestream
 alone, so the one `open` read to check the tile's packet headers is the one
 a request would read; `open` keeps them up to
-`OpenOptions.tile_catalog_bytes`, and `strictRequestTileCatalog` hands a
-request the kept one or reads the tile's again. Its
+`OpenOptions.kept_tile_bytes`, and `strictRequestTileCatalog` hands a
+request the kept one or reads the tile's again. The geometry of a tile's
+code-blocks (`StrictComponentGeometrySet`: bands, code-blocks, and the
+index from precincts to code-blocks) depends on the codestream alone as
+well. `open` keeps it under the same limit, catalogs first, and a kept
+catalog lends it (`StrictPacketCatalog.geometries`) to the walks over
+packet headers, which derive one where none is lent;
+`StrictStatefulPrecinctGroups` borrows the walk's in either case. Its
 RGB, planar, and native requests run the same loops with two things
-switched off: the `...ToSinkWithContext` loops do not read a
-tile the window leaves out, and a catalog marked `headers_checked` lets
+switched off: the `...ToSinkWithContext` loops visit only the tiles the
+window can meet (`StrictTileDecodeWindow.candidates`, from
+`tile_grid.Grid.tilesMeeting`, walked by `StrictTileWalk`), and a catalog
+marked `headers_checked` lets
 `assembleStrictCatalogEntry` pass over a packet none of whose code-blocks the
 request keeps, or whose layer is past the request's last. A precinct is
 passed over in all its layers or read from its first, so the tag trees and
@@ -319,8 +327,12 @@ passed over in all its layers or read from its first, so the tag trees and
 checked as before; what it does not decode was checked at `open`. What a
 one call checks of an unselected tile against the request itself (the
 reduction against the tile's levels, the layer limit, the native profile of
-the tile's own coding) the planar and native loops still check, in tile
-order, from `StrictMultiTileContext.tileCoding`, so a request is refused
+the tile's own coding) `open` answers for every tile at once
+(`StrictOpenedTiles`: the fewest levels of any tile and component, and
+whether every tile is in the native profile). A request within them cannot
+be refused by a tile it does not select, and passes over those unvisited;
+a request past them takes the loop over every tile, which checks each in
+tile order from `StrictMultiTileContext.tileCoding`, so it is refused
 where the one call refuses it.
 
 The reference-grid upsampled path takes a banded contract instead, and the
