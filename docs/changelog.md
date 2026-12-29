@@ -5,6 +5,93 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### An Opened Codestream Finds Out Once Whether A Tile's Code-Blocks Cover It (0.3.0 line)
+
+- Before a window of a tile is decoded, the tile's code-blocks are
+  checked whole: those of the bands the reduction keeps must cover the
+  reduced tile-component exactly, without a gap or an overlap. The
+  check marks a bit per sample of that area and compares the rows, so
+  at full resolution it cleared, marked, and read 2.2 MiB for a
+  3539x5120 tile-component, about 1.3 ms, whatever the window: more
+  than the rest of a 64-square request on a gray HT image. It was the
+  one thing a region request on an opened codestream still did per
+  sample of the tile rather than per code-block.
+- The check reads the tile-component's size, origin, and bands, the
+  places of its code-blocks, and the reduction, and nothing else of the
+  request. In an opened codestream all but the reduction belong to the
+  geometry `open` keeps, so the geometry now holds the answer per
+  reduction (`StrictComponentGeometry.coverage`: unknown, whole, or
+  broken). The first region request at a reduction makes the check and
+  stores what the code-blocks answered; later ones read it. A request
+  that asks something else of the code-blocks than the geometry itself
+  does (another size, origin, or band list) checks for itself, and a
+  check that fails for want of memory stores nothing. Threads may share
+  an opened codestream, so the cells are atomic; requests that find an
+  answer at the same time store the same one. A kept geometry is a byte
+  per resolution larger, which `keptTileBytes` counts.
+- Who takes it: the requests of the entry below, which list only the
+  window's code-blocks (a region, a tile whose geometry is kept, a view
+  of at most half the tile). A request that decodes a whole tile, or a
+  window of more than half of one, makes the check on its own catalog
+  as before, on several threads where it has them; so do the one call
+  and the command line.
+- The same answers. The 220 files of the entries below and 20 damaged
+  copies of each, as RGB, planar, and native requests, one call against
+  an opened codestream that kept everything and one that kept about
+  half, three quarters, or nothing, in ReleaseSafe: 529,584 requests,
+  85,553 decoded the same, 280,615 refused by all with the same error,
+  163,416 refused at `open` and by the one call, none answered by one
+  and refused by another, the totals of the two entries below. Nine
+  3539x5120 images: 1,188 requests, 440 decoded the same and 748
+  refused alike. A new test asks random small windows of twelve
+  fixtures as native, planar, and RGB requests at every reduction to 4:
+  each answers as its one call; where a
+  request left an answer, it is for its reduction alone and is what the
+  check says of the geometry directly; the request again adds none;
+  with "broken" stored in its place the request that decoded is refused
+  as the check refuses, and decodes again with "whole" put back; a
+  request for the whole image decodes whatever is stored. Four threads
+  that share an opened codestream and start without answers decode 24
+  windows each as the one call does, eight times over.
+- 3539x5120 images made with Kakadu 8.4.1, a request on an opened
+  codestream before and after, the best of 80 to 1,500 requests in each
+  of nine interleaved runs on one thread and seven on four, in ms. The
+  first request at a reduction still pays the check; these are the
+  later ones.
+
+  | file | window, reduction | one thread | four threads |
+  |---|---|---|---|
+  | gray 5/3 HT, one tile | 64, 0 | 2.14 to 0.87 | 1.66 to 0.41 |
+  | gray 5/3 HT, one tile | 128, 1 | 0.96 to 0.62 | 0.65 to 0.30 |
+  | gray 5/3 HT, one tile | 512, 2 | 0.59 to 0.49 | 0.37 to 0.28 |
+  | gray 5/3 HT, one tile | 16, 3 | 0.167 to 0.136 | 0.121 to 0.087 |
+  | gray 5/3 HT, one tile, native | 64, 0 | 2.40 to 1.14 | 1.94 to 0.72 |
+  | RGB 5/3 HT, one tile | 64, 0 | 4.08 to 2.71 | 2.50 to 1.15 |
+  | RGB 5/3 HT, one tile | 256, 0 | 5.28 to 4.02 | 3.02 to 1.71 |
+  | RGB 5/3 HT, one tile | 128, 1 | 2.31 to 1.99 | 1.20 to 0.83 |
+  | RGB 5/3 HT, one tile | 16, 3 | 0.44 to 0.41 | 0.32 to 0.28 |
+  | RGB 9/7 HT, one tile | 64, 0 | 5.04 to 3.75 | 2.97 to 1.64 |
+  | gray 5/3, one tile | 64, 0 | 18.4 to 17.4 | 6.75 to 5.46 |
+  | RGB 9/7, one tile | 64, 0 | 39.4 to 37.9 | 12.6 to 11.2 |
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 64, 0 | 17.3 to 16.6 | 5.70 to 4.75 |
+
+  The three components of an RGB image have one geometry and were
+  checked once before as well, so the RGB images gain what the gray one
+  does, of a longer request. The check costs a quarter as much at each
+  further reduction, which is why the 16 window at reduction 3 gains
+  0.03 ms. Tiles of 1024 samples and fewer are as they were (a 64
+  window of RGB 5/3 1024-sample tiles 32.1 and 32.0 ms, of RGB 9/7 HT
+  512-sample tiles 3.10 and 3.07 ms, a 16 window of gray 64-sample
+  tiles 0.24 and 0.25 ms), and so is `open`, which allocates the cells:
+  the best of 15 opens of 4,480 tiles of 64 samples, in eight
+  interleaved runs, was 50 to 58 ms before and 50 to 57 after (53.3
+  and 53.8 on average), and of the RGB 5/3 HT image 6.0 and 5.1 ms.
+- In a 64-square request at full resolution on the gray HT image the
+  HT block decode is now three quarters of the time; listing the
+  window's code-blocks and setting up the walk, the two passes left
+  over a bit or a record per code-block of the tile, are 2.5% and 2%
+  there, and 8% and 4.5% of a 16-square request at reduction 3.
+
 ### A Region Request On An Opened Codestream Leaves The Tile's Other Code-Blocks Alone (0.3.0 line)
 
 - A region request on an opened codestream read only the packets that

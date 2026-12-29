@@ -4021,11 +4021,11 @@ pub const StrictPacketBlockCatalog = struct {
     /// have held data of one, which `DecodeTimings`'
     /// `packet_catalog_payload_bytes_discarded` then does not count.
     partial: bool = false,
-    /// With `partial`, per component every code-block of the tile-component
-    /// as its geometry has it, for what a decode checks of all of them
-    /// (`validateStrictBlockCatalogForWindowView`). Borrowed from the
-    /// geometry an `OpenedCodestream` keeps.
-    geometry_blocks: [][]const subband.CodeBlock = &.{},
+    /// With `partial`, per component the geometry of the tile-component,
+    /// whose `blocks` are every code-block of it, for what a decode checks
+    /// of all of them (`validateStrictBlockCatalogForWindowView`). Borrowed
+    /// from an `OpenedCodestream`, which keeps it.
+    tile_geometries: []?*const StrictComponentGeometry = &.{},
 
     fn init(allocator: std.mem.Allocator, component_count: u16) !StrictPacketBlockCatalog {
         if (component_count == 0) return CodestreamError.UnsupportedPayload;
@@ -4083,7 +4083,7 @@ pub const StrictPacketBlockCatalog = struct {
         if (self.component_y0.len > 0) self.allocator.free(self.component_y0);
         if (self.components.len > 0) self.allocator.free(self.components);
         if (self.payloads.len > 0) self.allocator.free(self.payloads);
-        if (self.geometry_blocks.len > 0) self.allocator.free(self.geometry_blocks);
+        if (self.tile_geometries.len > 0) self.allocator.free(self.tile_geometries);
         self.* = undefined;
     }
 
@@ -4457,7 +4457,9 @@ const StrictComponentAssembly = struct {
     /// after, was most of such a request on a tile of many blocks whose
     /// code-blocks decode fast. `initializeStrictLazyAssembliesGeometry`
     /// comes next.
-    fn initLazy(allocator: std.mem.Allocator, source: []const subband.CodeBlock, band_count: usize) !StrictComponentAssembly {
+    fn initLazy(allocator: std.mem.Allocator, geometry: *const StrictComponentGeometry) !StrictComponentAssembly {
+        const source: []const subband.CodeBlock = geometry.blocks;
+        const band_count = geometry.bands.len;
         if (source.len >= StrictLazyAssemblyBlocks.unset) return CodestreamError.InvalidCodestream;
         const slots = try allocator.alloc(u32, source.len);
         errdefer allocator.free(slots);
@@ -4471,7 +4473,7 @@ const StrictComponentAssembly = struct {
             .allocator = allocator,
             .blocks = &.{},
             .payload_arena = std.heap.ArenaAllocator.init(allocator),
-            .lazy = .{ .source = source, .slots = slots, .retained = retained, .bands = bands },
+            .lazy = .{ .geometry = geometry, .source = source, .slots = slots, .retained = retained, .bands = bands },
         };
     }
 
@@ -4552,6 +4554,7 @@ const StrictComponentAssembly = struct {
 /// block of the tile-component where its entry is and whether the walk keeps
 /// its data.
 const StrictLazyAssemblyBlocks = struct {
+    geometry: *const StrictComponentGeometry,
     /// The tile-component's code-blocks, of its geometry.
     source: []const subband.CodeBlock,
     /// Per block: its place in `chunks`, or `unset`.
@@ -4674,7 +4677,7 @@ const StrictComponentAssemblySet = struct {
         errdefer set.deinit();
         for (0..component_count) |component| {
             const geometry = try geometries.geometryFor(component);
-            set.assemblies[component] = try StrictComponentAssembly.initLazy(allocator, geometry.blocks, geometry.bands.len);
+            set.assemblies[component] = try StrictComponentAssembly.initLazy(allocator, geometry);
             set.assemblies[component].use_component_payloads = use_component_payloads;
             set.initialized += 1;
         }
@@ -4905,9 +4908,44 @@ const StrictComponentGeometry = struct {
     yrsiz: u8,
     block_width: u16,
     block_height: u16,
+    /// Per resolution reduction, whether `blocks` cover what a decode at
+    /// that reduction needs of the tile-component
+    /// (`validateStrictBlockCatalogCoverageBits`): `coverage_unknown` until
+    /// a request has found out (`coverageCell`). Nothing of a request enters
+    /// the answer, so an `OpenedCodestream` that keeps the geometry finds it
+    /// out once. Requests on several threads may set a cell at once, all to
+    /// the same answer.
+    coverage: []std.atomic.Value(u8),
+
+    const coverage_unknown: u8 = 0;
+    const coverage_whole: u8 = 1;
+    const coverage_broken: u8 = 2;
+
+    /// Where the answer for `plane.reduction` is kept, when `plane` at
+    /// (`x0`, `y0`) asks of `blocks` exactly what the geometry itself does:
+    /// its size, its origin and its bands. Null otherwise, and the caller
+    /// checks for itself.
+    fn coverageCell(
+        self: *const StrictComponentGeometry,
+        plane: StrictCoveragePlane,
+        x0: u32,
+        y0: u32,
+    ) ?*std.atomic.Value(u8) {
+        if (plane.reduction >= self.coverage.len) return null;
+        if (plane.width != self.width or plane.height != self.height or x0 != self.x0 or y0 != self.y0 or
+            plane.bands.len != self.bands.len)
+        {
+            return null;
+        }
+        for (plane.bands, self.bands) |asked, own| {
+            if (asked.kind != own.kind or asked.level != own.level) return null;
+        }
+        return &self.coverage[plane.reduction];
+    }
 
     fn deinit(self: *StrictComponentGeometry) void {
         self.rpcl_index.deinit();
+        self.allocator.free(self.coverage);
         self.allocator.free(self.blocks);
         self.allocator.free(self.bands);
         self.* = undefined;
@@ -5007,6 +5045,8 @@ const StrictComponentGeometrySet = struct {
             errdefer allocator.free(blocks);
             var rpcl_index = try buildRpclBlockIndex(allocator, plan, 1, component_levels, bands, blocks);
             errdefer rpcl_index.deinit();
+            const coverage = try allocator.alloc(std.atomic.Value(u8), plan.resolution_count);
+            for (coverage) |*cell| cell.* = std.atomic.Value(u8).init(StrictComponentGeometry.coverage_unknown);
 
             const geometry_index = set.initialized;
             set.geometries[geometry_index] = .{
@@ -5023,6 +5063,7 @@ const StrictComponentGeometrySet = struct {
                 .yrsiz = yrsiz,
                 .block_width = component_block_width,
                 .block_height = component_block_height,
+                .coverage = coverage,
             };
             set.component_geometry_indexes[component] = geometry_index;
             set.initialized += 1;
@@ -5052,6 +5093,7 @@ const StrictComponentGeometrySet = struct {
         for (self.geometries[0..self.initialized]) |geometry| {
             held +|= geometry.bands.len *| @sizeOf(subband.Band);
             held +|= geometry.blocks.len *| @sizeOf(subband.CodeBlock);
+            held +|= geometry.coverage.len;
             held +|= geometry.rpcl_index.cells.len *| @sizeOf(RpclBlockIndexCell);
             for (geometry.rpcl_index.cells) |cell| held +|= cell.indexes.capacity *| @sizeOf(usize);
         }
@@ -5828,9 +5870,13 @@ fn assembleSingleTileCodestream(
 /// codestream the native decode's reader takes; a decode that does not take
 /// the image refuses it at the request, as its one call does.
 ///
-/// `bytes` is borrowed and must outlive the opened codestream. Requests do
-/// not change it, so several threads may decode from one at a time, each
-/// with an allocator of its own or a thread-safe one.
+/// `bytes` is borrowed and must outlive the opened codestream. Requests
+/// change nothing of it that another request's answer depends on, so
+/// several threads may decode from one at a time, each with an allocator of
+/// its own or a thread-safe one. What a request does leave behind is an
+/// answer every request would find the same: whether a kept tile's
+/// code-blocks cover its bands at a reduction
+/// (`StrictComponentGeometry.coverage`), set atomically.
 pub const OpenedCodestream = struct {
     bytes: []const u8,
     state: State,
@@ -8544,12 +8590,12 @@ const StrictTileComponentSelection = struct {
         kept_catalog.payloads_borrowed = source.payloads_borrowed;
         kept_catalog.window_view = source.window_view;
         kept_catalog.partial = source.partial;
-        if (source.geometry_blocks.len != 0) {
-            if (source.geometry_blocks.len != count) return CodestreamError.InvalidCodestream;
-            kept_catalog.geometry_blocks = try allocator.alloc([]const subband.CodeBlock, kept);
+        if (source.tile_geometries.len != 0) {
+            if (source.tile_geometries.len != count) return CodestreamError.InvalidCodestream;
+            kept_catalog.tile_geometries = try allocator.alloc(?*const StrictComponentGeometry, kept);
             for (indexes, 0..) |slot, component| {
                 const target = slot orelse continue;
-                kept_catalog.geometry_blocks[target] = source.geometry_blocks[component];
+                kept_catalog.tile_geometries[target] = source.tile_geometries[component];
             }
         }
         for (indexes, 0..) |slot, component| {
@@ -14306,15 +14352,15 @@ fn strictPartialBlockCatalogFromAssemblies(
     var catalog = try StrictPacketBlockCatalog.init(allocator, @intCast(assemblies.len));
     errdefer catalog.deinit();
     catalog.partial = true;
-    catalog.geometry_blocks = try allocator.alloc([]const subband.CodeBlock, assemblies.len);
-    for (catalog.geometry_blocks) |*blocks| blocks.* = &.{};
+    catalog.tile_geometries = try allocator.alloc(?*const StrictComponentGeometry, assemblies.len);
+    @memset(catalog.tile_geometries, null);
     for (assemblies, tallies, 0..) |*assembly, tally, component| {
         const lazy = &assembly.lazy.?;
         catalog.component_widths[component] = assembly.width;
         catalog.component_heights[component] = assembly.height;
         catalog.component_x0[component] = assembly.x0;
         catalog.component_y0[component] = assembly.y0;
-        catalog.geometry_blocks[component] = lazy.source;
+        catalog.tile_geometries[component] = lazy.geometry;
         if (frame.kept[component] == null) continue;
 
         const dest_blocks = try allocator.alloc(StrictPacketBlock, tally.listed_count);
@@ -14512,7 +14558,7 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
                     for (0..header.component_count) |component| {
                         const geometry = try geometries.geometryFor(component);
                         try std.testing.expectEqual(geometry.blocks.len, whole_catalog.components[component].len);
-                        try std.testing.expectEqual(geometry.blocks.ptr, partial.geometry_blocks[component].ptr);
+                        try std.testing.expectEqual(geometry, partial.tile_geometries[component].?);
                         try std.testing.expectEqual(whole_catalog.component_widths[component], partial.component_widths[component]);
                         try std.testing.expectEqual(whole_catalog.component_heights[component], partial.component_heights[component]);
                         try std.testing.expectEqual(whole_catalog.component_x0[component], partial.component_x0[component]);
@@ -14623,6 +14669,300 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
     try std.testing.expect(counts.listed > 500 * rounds and counts.left_out > 500 * rounds);
     try std.testing.expect(counts.untouched_listed > 50 * rounds and counts.set_aside > 5 * rounds);
     try std.testing.expect(counts.refused > 5 * rounds and counts.threaded > 20 * rounds);
+}
+
+test "an opened codestream finds out once whether a tile's code-blocks cover it" {
+    const allocator = std.testing.allocator;
+    const Kind = enum { native, planar, rgb };
+    const Answer = union(enum) { decoded: u64, refused: anyerror };
+    const Counts = struct {
+        found_out: usize = 0,
+        left_alone: usize = 0,
+        cells: usize = 0,
+        refused_as_remembered: usize = 0,
+    };
+    const Probe = struct {
+        /// Every geometry `opened` keeps.
+        fn geometries(gpa: std.mem.Allocator, opened: *const OpenedCodestream, list: *std.ArrayList(*const StrictComponentGeometry)) !void {
+            switch (opened.state) {
+                .one_call => {},
+                .single_tile => |single| if (single.geometries) |set| {
+                    for (set.geometries[0..set.initialized]) |*geometry| try list.append(gpa, geometry);
+                },
+                .tiles => |tiles| for (tiles.geometries) |kept| {
+                    const set = kept orelse continue;
+                    for (set.geometries[0..set.initialized]) |*geometry| try list.append(gpa, geometry);
+                },
+            }
+        }
+
+        fn setAll(list: []const *const StrictComponentGeometry, value: u8) void {
+            for (list) |geometry| {
+                for (geometry.coverage) |*cell| cell.store(value, .monotonic);
+            }
+        }
+
+        fn known(list: []const *const StrictComponentGeometry) usize {
+            var count: usize = 0;
+            for (list) |geometry| {
+                for (geometry.coverage) |*cell| {
+                    if (cell.load(.monotonic) != StrictComponentGeometry.coverage_unknown) count += 1;
+                }
+            }
+            return count;
+        }
+
+        /// What the check answers of the geometry itself.
+        fn expected(geometry: *const StrictComponentGeometry, reduction: u8) !u8 {
+            validateStrictBlockCatalogCoverageBits(
+                std.testing.allocator,
+                geometry.width,
+                geometry.height,
+                try reducedGridLength(geometry.x0, geometry.width, reduction),
+                try reducedGridLength(geometry.y0, geometry.height, reduction),
+                geometry.blocks,
+                geometry.bands,
+                reduction,
+            ) catch |err| switch (err) {
+                error.InvalidCodestream => return StrictComponentGeometry.coverage_broken,
+                else => return err,
+            };
+            return StrictComponentGeometry.coverage_whole;
+        }
+
+        fn hashOf(comptime T: type, hasher: *std.hash.Wyhash, samples: []const T) void {
+            hasher.update(std.mem.sliceAsBytes(samples));
+        }
+
+        fn ask(gpa: std.mem.Allocator, opened: *const OpenedCodestream, kind: Kind, options: DecodeOptions) !Answer {
+            var hasher = std.hash.Wyhash.init(0);
+            switch (kind) {
+                .native => {
+                    var planes = opened.decodeNative(gpa, options, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(i64, &hasher, plane.samples);
+                },
+                .planar => {
+                    var planes = opened.decodePlanar(gpa, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(u16, &hasher, plane);
+                },
+                .rgb => {
+                    var decoded = opened.decodeRgb(gpa, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer decoded.deinit();
+                    hashOf(u16, &hasher, decoded.samples);
+                },
+            }
+            return .{ .decoded = hasher.final() };
+        }
+
+        /// What the one call answers.
+        fn one(gpa: std.mem.Allocator, bytes: []const u8, kind: Kind, options: DecodeOptions) !Answer {
+            var hasher = std.hash.Wyhash.init(0);
+            switch (kind) {
+                .native => {
+                    var planes = decodeLosslessNativeWithOptions(gpa, bytes, options, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(i64, &hasher, plane.samples);
+                },
+                .planar => {
+                    var planes = decodeLosslessPlanarWithOptions(gpa, bytes, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(u16, &hasher, plane);
+                },
+                .rgb => {
+                    var decoded = decodeLosslessTemporaryWithOptions(gpa, bytes, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer decoded.deinit();
+                    hashOf(u16, &hasher, decoded.samples);
+                },
+            }
+            return .{ .decoded = hasher.final() };
+        }
+    };
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-gray.j2c"),
+        @embedFile("testdata/kakadu-odd-origin-layers.j2c"),
+        @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-sampled-97-multitile.j2c"),
+        @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-empty-tile-component-53.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c"),
+        @embedFile("testdata/kakadu-tile-origin-empty-resolution.jp2"),
+    };
+    const rounds: usize = if (builtin.mode == .debug) 12 else 40;
+    var prng = std.Random.DefaultPrng.init(0x636f_7665);
+    const random = prng.random();
+    var counts = Counts{};
+    var list: std.ArrayList(*const StrictComponentGeometry) = .empty;
+    defer list.deinit(allocator);
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const bytes = fixture[soc..];
+        // SIZ: Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz.
+        const x1 = std.mem.readInt(u32, bytes[8..12], .big);
+        const y1 = std.mem.readInt(u32, bytes[12..16], .big);
+        const ox = std.mem.readInt(u32, bytes[16..20], .big);
+        const oy = std.mem.readInt(u32, bytes[20..24], .big);
+        const tile_w = @min(x1 - ox, std.mem.readInt(u32, bytes[24..28], .big));
+        const tile_h = @min(y1 - oy, std.mem.readInt(u32, bytes[28..32], .big));
+        var opened = try OpenedCodestream.open(allocator, bytes);
+        defer opened.deinit();
+        list.clearRetainingCapacity();
+        try Probe.geometries(allocator, &opened, &list);
+        try std.testing.expect(list.items.len > 0);
+        // A geometry starts without an answer for any reduction.
+        try std.testing.expectEqual(@as(usize, 0), Probe.known(list.items));
+
+        for (0..rounds) |round| {
+            // Windows of an eighth of a tile at most: a request leaves the
+            // tile's other code-blocks alone only for half a tile or less.
+            const region = DecodeRegion{
+                .x0 = ox + random.uintLessThan(u32, x1 - ox),
+                .y0 = oy + random.uintLessThan(u32, y1 - oy),
+                .width = 1 + random.uintLessThan(u32, @max(1, tile_w / 8)),
+                .height = 1 + random.uintLessThan(u32, @max(1, tile_h / 8)),
+            };
+            const options = DecodeOptions{
+                .reference_region = region,
+                .resolution_reduction = random.uintLessThan(u8, 5),
+                .threads = if (round % 3 == 2) 3 else 1,
+            };
+            for ([_]Kind{ .native, .planar, .rgb }) |kind| {
+                const alone = try Probe.one(allocator, bytes, kind, options);
+                Probe.setAll(list.items, StrictComponentGeometry.coverage_unknown);
+                const first = try Probe.ask(allocator, &opened, kind, options);
+                try std.testing.expectEqual(alone, first);
+                const found = Probe.known(list.items);
+                if (found == 0) {
+                    counts.left_alone += 1;
+                    continue;
+                }
+                counts.found_out += 1;
+                counts.cells += found;
+                // What was found out is what the check answers, and it is
+                // found for the request's reduction alone.
+                var whole = true;
+                for (list.items) |geometry| {
+                    for (geometry.coverage, 0..) |*cell, reduction| {
+                        const value = cell.load(.monotonic);
+                        if (value == StrictComponentGeometry.coverage_unknown) continue;
+                        try std.testing.expectEqual(options.resolution_reduction, @as(u8, @intCast(reduction)));
+                        try std.testing.expectEqual(try Probe.expected(geometry, @intCast(reduction)), value);
+                        if (value != StrictComponentGeometry.coverage_whole) whole = false;
+                    }
+                }
+                // The request again takes the answer and adds none.
+                try std.testing.expectEqual(first, try Probe.ask(allocator, &opened, kind, options));
+                try std.testing.expectEqual(found, Probe.known(list.items));
+                if (!whole) {
+                    try std.testing.expectEqual(Answer{ .refused = error.InvalidCodestream }, first);
+                    continue;
+                }
+                // It is the answer that decides: with "broken" remembered,
+                // the request that decoded is refused as the check refuses.
+                if (first == .decoded) {
+                    Probe.setAll(list.items, StrictComponentGeometry.coverage_broken);
+                    try std.testing.expectEqual(
+                        Answer{ .refused = error.InvalidCodestream },
+                        try Probe.ask(allocator, &opened, kind, options),
+                    );
+                    counts.refused_as_remembered += 1;
+                    Probe.setAll(list.items, StrictComponentGeometry.coverage_whole);
+                    try std.testing.expectEqual(first, try Probe.ask(allocator, &opened, kind, options));
+                }
+            }
+        }
+        // A request for the whole image reads no answer: it decodes with
+        // "broken" remembered for every reduction.
+        const whole_image = try Probe.one(allocator, bytes, .native, .{});
+        Probe.setAll(list.items, StrictComponentGeometry.coverage_broken);
+        try std.testing.expectEqual(whole_image, try Probe.ask(allocator, &opened, .native, .{}));
+        try std.testing.expect(whole_image == .decoded);
+    }
+    // The streams are small, so most windows are more than half a tile.
+    try std.testing.expect(counts.found_out > 2 * rounds and counts.left_alone > 10 * rounds);
+    try std.testing.expect(counts.cells >= counts.found_out);
+    try std.testing.expect(counts.refused_as_remembered > 2 * rounds);
+
+    // Threads that share an opened codestream find the answers out at once.
+    {
+        const fixture: []const u8 = @embedFile("testdata/kakadu-rpcl-420-multitile.jp2");
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const bytes = fixture[soc..];
+        var opened = try OpenedCodestream.open(allocator, bytes);
+        defer opened.deinit();
+        list.clearRetainingCapacity();
+        try Probe.geometries(allocator, &opened, &list);
+        var requests: [24]DecodeOptions = undefined;
+        var answers: [requests.len]Answer = undefined;
+        for (&requests, &answers, 0..) |*options, *answer, index| {
+            options.* = .{
+                .reference_region = .{ .x0 = @intCast(3 + 5 * index), .y0 = @intCast(2 + 3 * index), .width = 6, .height = 5 },
+                .resolution_reduction = @intCast(index % 3),
+            };
+            answer.* = try Probe.one(allocator, bytes, .native, options.*);
+        }
+        const Shared = struct {
+            opened: *const OpenedCodestream,
+            requests: []const DecodeOptions,
+            answers: []const Answer,
+            failed: bool = false,
+
+            fn run(self: *@This()) void {
+                for (self.requests, self.answers) |options, answer| {
+                    const got = Probe.ask(std.heap.smp_allocator, self.opened, .native, options) catch {
+                        self.failed = true;
+                        return;
+                    };
+                    if (!std.meta.eql(got, answer)) self.failed = true;
+                }
+            }
+        };
+        for (0..8) |_| {
+            Probe.setAll(list.items, StrictComponentGeometry.coverage_unknown);
+            var shared: [4]Shared = @splat(.{ .opened = &opened, .requests = &requests, .answers = &answers });
+            var threads: [shared.len]std.Thread = undefined;
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&shared, &threads) |*job, *thread| {
+                thread.* = try std.Thread.spawn(.{}, Shared.run, .{job});
+                started += 1;
+            }
+            for (threads[0..started]) |thread| thread.join();
+            started = 0;
+            for (shared) |job| try std.testing.expect(!job.failed);
+            try std.testing.expect(Probe.known(list.items) > 0);
+            for (list.items) |geometry| {
+                for (geometry.coverage, 0..) |*cell, reduction| {
+                    const value = cell.load(.monotonic);
+                    if (value == StrictComponentGeometry.coverage_unknown) continue;
+                    try std.testing.expectEqual(try Probe.expected(geometry, @intCast(reduction)), value);
+                }
+            }
+        }
+    }
 }
 
 fn deinitStrictPacketAuditBandGroups(
@@ -22533,7 +22873,7 @@ fn validateStrictBlockCatalogForWindowView(
     options: DecodeOptions,
 ) !void {
     const component_count: usize = catalog.component_count;
-    if (catalog.partial and catalog.geometry_blocks.len != component_count) return CodestreamError.InvalidCodestream;
+    if (catalog.partial and catalog.tile_geometries.len != component_count) return CodestreamError.InvalidCodestream;
     const planes = try allocator.alloc(StrictCoveragePlane, component_count);
     defer allocator.free(planes);
     var prepared: usize = 0;
@@ -22573,23 +22913,39 @@ fn validateStrictBlockCatalogForWindowView(
         // whole catalog has. What is checked of them is the same: the
         // coverage check also refuses an empty block and a band the
         // component does not have.
-        for (planes, catalog.geometry_blocks, 0..) |plane, tile_blocks, index| {
+        for (planes, catalog.tile_geometries, 0..) |plane, held, index| {
+            const geometry = held orelse return CodestreamError.InvalidCodestream;
             // A component with an earlier one's geometry passes as it did.
-            const repeats = for (planes[0..index], catalog.geometry_blocks[0..index]) |earlier, earlier_blocks| {
-                if (earlier_blocks.ptr == tile_blocks.ptr and earlier_blocks.len == tile_blocks.len and
-                    strictCoveragePlaneFramesAlike(earlier, plane)) break true;
+            const repeats = for (planes[0..index], catalog.tile_geometries[0..index]) |earlier, earlier_geometry| {
+                if (earlier_geometry == geometry and strictCoveragePlaneFramesAlike(earlier, plane)) break true;
             } else false;
             if (repeats) continue;
-            try validateStrictBlockCatalogCoverageBits(
+            // The check reads nothing of the request but its reduction, and
+            // the geometry outlives the request: an earlier one's answer
+            // stands.
+            const answer = geometry.coverageCell(plane, catalog.component_x0[index], catalog.component_y0[index]);
+            if (answer) |cell| switch (cell.load(.monotonic)) {
+                StrictComponentGeometry.coverage_whole => continue,
+                StrictComponentGeometry.coverage_broken => return CodestreamError.InvalidCodestream,
+                else => {},
+            };
+            validateStrictBlockCatalogCoverageBits(
                 std.heap.smp_allocator,
                 plane.width,
                 plane.height,
                 plane.required_width,
                 plane.required_height,
-                tile_blocks,
+                geometry.blocks,
                 plane.bands,
                 plane.reduction,
-            );
+            ) catch |err| {
+                // Only what the blocks themselves fail by is remembered.
+                if (err == CodestreamError.InvalidCodestream) {
+                    if (answer) |cell| cell.store(StrictComponentGeometry.coverage_broken, .monotonic);
+                }
+                return err;
+            };
+            if (answer) |cell| cell.store(StrictComponentGeometry.coverage_whole, .monotonic);
         }
     } else if (options.threads >= 2) {
         const coverage = try allocator.alloc(anyerror!void, component_count);

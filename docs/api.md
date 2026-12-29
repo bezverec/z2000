@@ -848,7 +848,9 @@ Primary public functions:
   that decodes a window of a tile (at most half of it) also leaves the
   tile's other code-blocks alone where the tile's geometry is kept, so a
   small window of an image in one tile costs little more than its own
-  code-blocks.
+  code-blocks. The check that such a tile's code-blocks cover its bands
+  is made by the first request at each resolution reduction and its
+  answer kept with the geometry.
   `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
   bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
   catalog (a record of about 80 bytes per packet, and a copy of the packets
@@ -865,7 +867,9 @@ Primary public functions:
   `decodeRgb`, a signed one for `decodePlanar`) opens and is refused by
   that decode at the request. `bytes` is
   borrowed: it must outlive the opened codestream and not change. Requests
-  do not change an opened codestream, so threads may share one, each with
+  change nothing of an opened codestream that an answer depends on (the
+  one thing they leave is the coverage answer above, the same whichever
+  request finds it, set atomically), so threads may share one, each with
   its own or a thread-safe allocator. For a JP2 or JPH file, open
   `jp2.extractCodestream(allocator, file)`. A stream with the private BP8
   sidecar is decoded, and checked, per request as by the one call

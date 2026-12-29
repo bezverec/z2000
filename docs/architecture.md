@@ -356,7 +356,18 @@ whole build makes of every block a packet held data of. The view is
 still made by `init` or `initPlanar`, of that catalog, and the check of
 the tile's code-blocks before a view
 (`validateStrictBlockCatalogForWindowView`) reads them from the geometry
-(`geometry_blocks`), where their bands and places are. Where the frame
+(`tile_geometries`), where their bands and places are. That check, that
+the code-blocks of the bands a reduction keeps cover the reduced
+tile-component exactly, reads nothing of the request but the reduction,
+and the geometry outlives the request, so its answer is kept there
+(`StrictComponentGeometry.coverage`, a cell per reduction: unknown,
+whole, or broken). The first request at a reduction marks the bitmap and
+stores the answer; later ones read it, as long as they ask of the
+code-blocks exactly what the geometry does (its size, origin, and bands:
+`coverageCell`), and check for themselves otherwise. Only the answers
+the code-blocks themselves give are stored, not a failed allocation. The
+cells are atomic, because threads may share an opened codestream; two
+that find the same answer at once store the same value. Where the frame
 and the view could disagree the request does not guess: a region that
 needs a block outside the frame's view gets the whole catalog
 (`StrictComponentAssembly.materialize` gives the assemblies the one call

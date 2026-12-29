@@ -1328,13 +1328,21 @@ What is left, in the order of expected gain:
   every code-block of the tile: on a single 3539x5120 tile the stage of
   a 16-square window went from 0.4 to 0.1 ms (gray) and from 1.3 or 1.6
   to 0.3 ms (RGB), which on an HT image is the request from 1.6 to
-  0.46 ms. What an opened request still pays in the stage: three passes
+  0.46 ms. Since 2026-12-29 the check that such a tile's code-blocks
+  cover its bands, which read a bit per sample of the reduced
+  tile-component (1.3 ms at full resolution of that tile, whatever the
+  window), is made by the first request at a reduction and its answer
+  kept with the geometry: a 64-square window at full resolution of the
+  gray HT image went from 2.1 to 0.9 ms, of the RGB one from 4.1 to
+  2.7 ms. What an opened request still pays in the stage: two passes
   over a bit or a record per code-block of the tile (which the region
-  keeps, which the view holds, and the check that the tile's
-  code-blocks cover its bands, which depends on the geometry and the
-  reduction alone and could be answered once per opened codestream),
-  together 15 to 20% of a 16-square HT request on a tile of 5,900 to
-  17,700 code-blocks; the copy of the kept code-blocks' bytes into the
+  keeps, which the view holds), together about 13% of a 16-square HT
+  request at reduction 3 on a tile of 5,900 to 17,700 code-blocks and
+  under 5% of a 64-square one at full resolution; a request that
+  decodes a whole tile or more than half of one still makes the
+  coverage check on its own catalog (in row bands on several threads),
+  where the kept answer would do if its catalog carried the geometry;
+  the copy of the kept code-blocks' bytes into the
   request's buffer takes four times as long in some processes, 0.2 ms
   of a 512-square window on 8-layer tiles, by where the allocator puts
   the buffers (cause not found, see the changelog). A request whose
