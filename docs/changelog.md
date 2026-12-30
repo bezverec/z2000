@@ -5,6 +5,105 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Planar Decode Writes Its Samples In Vector Lanes, And A Window's Alone (0.3.0 line)
+
+- With the two entries below, what a planar request on a window still
+  did after its transform was shift and clamp every sample of the
+  window view into new planes, which its caller then cut to the
+  region. The view is wider than the region by what the synthesis
+  reads: 160 by 160 samples for a 64-square region at full resolution,
+  25,600 samples for 4,096, at about a nanosecond each with the page
+  faults of planes of that size: 0.025 of 0.075 ms of the gray
+  request, 0.09 of 0.25 of the RGB one (three planes, the inverse RCT
+  a pixel at a time), and 0.18 of 0.60 of a 9/7 one, whose loop
+  rounded one sample at a time behind a test for NaN.
+- A planar decode now takes the part of its planes the caller keeps
+  (`StrictPlanarCrop`: an area of the reference grid inside the one
+  the planes cover, and of each component the first sample and the
+  extent of its part, by the arithmetic of
+  `cropStrictSamplePlanesToReferenceRect`).
+  `decodeStrictPlanarRegionFromBlockCatalog` asks for the region's
+  part of a view. The decodes that can cut write that part alone and
+  say so (`applied`), and the planes are then the region's: the
+  reversible decode with the level shift or the inverse RCT of three
+  components, and the irreversible decode of whole planes, with the
+  inverse ICT of an RGBA image or without. The others give their
+  planes whole as before, and the caller cuts them: the 9/7 decode
+  that streams rows on several threads, and RGBA with the RCT. No part
+  is made where a component has no sample in the region at the
+  request's resolution.
+- The samples are written in vector lanes, a row at a time
+  (`src/color.zig`): `shiftedRowToSamples` for the level shift and
+  clamp of integer samples, `inverseRctIntoPlanesSaturated` for the
+  inverse RCT into planes, `inverseIctIntoPlanes` for the inverse ICT
+  into planes with the sums in the order of the scalar ones, and
+  `floatRowToSamples`, which the streamed 9/7 decode had, for the
+  irreversible whole-plane decode and the decode of components with
+  transforms of their own. `shiftedWindowToSamples`,
+  `floatWindowToSamples`, and `inverseRctIntoPlanesSaturated` take a
+  window of a plane and run row bands on the request's threads, a band
+  for each 65,536 samples, so a whole planar decode on several threads
+  no longer ends with one thread writing every sample. The integer
+  sums wrap, where the loops they replace left an overflow undefined.
+- The same answers. One program built before and after this entry
+  decodes each request four ways (the planar one call, the one call in
+  codestream components, and an opened codestream twice) and writes
+  the extents and a hash of the planes, or the error: the 220 files as
+  before (219 of them hold a codestream the JP2 reader gives), 11,826
+  requests (the 44 of the earlier checks and ten windows of up to 96
+  samples inside the image, at reductions 0 to 3 on one and four
+  threads), 14,444 decodes and 32,644 refusals; twelve damaged copies
+  of each, 134,568 requests of 2,492 codestreams, 125,611 decodes and
+  333,065 refusals; and eleven 3539x5120 images, 594 requests and 812
+  decodes. The two builds' output is the same file in each case. The
+  command line (`decode-temp-jp2`, `j2k-to-zraw`, `j2k-to-pgx` with
+  nine sets of options over the 220 files) gives the same output and
+  errors in all 5,058 runs. A test checks the four kernels against the
+  scalar forms for 400 random windows (strides wider than the window,
+  offsets, every bit depth, extremes that overflow, NaN and
+  infinities, and windows that several threads share); another decodes
+  the window views of twenty fixtures' tiles whole and with the part
+  asked for, and finds the part to be the cut of the whole planes in
+  all 479 cases where a decode cut (30 after an inverse RCT, 26
+  irreversible, 45 at a reduced resolution, 77 of sampled components),
+  and the planes whole in the 17 where it did not.
+- Planar requests on the 3539x5120 images, the entry below against
+  this one, in ms: the best single request of five interleaved runs.
+
+  | file | window, reduction | one thread | four threads |
+  |---|---|---|---|
+  | gray 5/3 HT, one tile | 64, 0 | 0.074 to 0.054 | 0.092 to 0.069 |
+  | gray 5/3 HT, one tile | 256, 0 | 0.277 to 0.227 | 0.314 to 0.266 |
+  | gray 5/3 HT, one tile | 512, 2 | 0.077 to 0.055 | 0.099 to 0.077 |
+  | gray 5/3 HT, one tile | 16, 3 | 0.006 to 0.006 | 0.015 to 0.015 |
+  | RGB 5/3 HT, one tile | 64, 0 | 0.234 to 0.162 | 0.273 to 0.211 |
+  | RGB 5/3 HT, one tile | 256, 0 | 0.83 to 0.70 | 1.01 to 0.84 |
+  | gray 5/3, one tile | 64, 0 | 0.074 to 0.053 | 0.092 to 0.067 |
+  | gray 5/3, 4096-sample tiles | 64, 0 | 0.077 to 0.055 | 0.096 to 0.067 |
+  | gray 9/7, 256-sample tiles | 64, 0 | 0.596 to 0.442 | 0.731 to 0.614 |
+  | gray 5/3, 64-sample tiles | 16, 0 | 0.006 to 0.006 | 0.012 to 0.011 |
+  | gray 5/3 HT, the whole image | | 126 to 122 | 64 to 57 |
+  | RGB 5/3 HT, the whole image | | 434 to 412 | 204 to 170 |
+  | gray 9/7, 256-sample tiles, the whole image | | 1483 to 1486 | 429 to 456 |
+
+- The stage that writes the samples takes 0.001 ms of the 64-square
+  gray request where it took 0.025, 0.002 where 0.09 (RGB), and 0.002
+  where 0.18 (9/7); of a whole image on one thread 8 ms where 13 (gray
+  HT), 24 where 50 (RGB HT), and 15 where 39 (gray 9/7), and on eight
+  threads 3 where 15 (gray HT: 76 to 68 ms the decode, RGB 217 to
+  193). The whole 9/7 image on several threads streams its rows as
+  before, and its two columns above differ by what two runs do. A
+  window as small as its view (16 samples at reduction 3, or in a
+  64-sample tile) had little to cut, and a window asked for the first
+  time is its code-blocks' decode as before.
+- Not changed: a request for interleaved RGB still writes the whole
+  view and cuts it (0.054 of 0.20 ms of the 64-square RGB HT request,
+  0.18 of 0.65 of the 9/7 one), the native decode already wrote the
+  window alone, in 64-bit samples one at a time, and the reversible
+  planar decode of a whole image still runs its inverse transform on
+  one thread (36 of 68 ms of the gray image on eight threads, 108 of
+  193 of the RGB one).
+
 ### A Request On An Opened Codestream Looks Only At Its Window's Code-Blocks (0.3.0 line)
 
 - With the entry below, what the catalog stage of a small request

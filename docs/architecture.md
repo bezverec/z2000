@@ -480,6 +480,22 @@ output, at four bytes a sample, fits in it
 over everything the small requests share and find little of itself the
 next time. The one call has no cache.
 
+A window view is wider than its region by what the synthesis reads, and only
+the region's samples leave a planar decode. The region decode hands the
+decode the part of its planes it keeps (`StrictPlanarCrop`: an area of the
+reference grid inside the view's, and of each component the part's first
+sample and extent in the plane the decode works in, by the arithmetic of
+`cropStrictSamplePlanesToReferenceRect`). A decode that can cut writes that
+part alone and sets `applied`, and its planes are then the area's; one that
+cannot (the 9/7 decode that streams rows, RGBA with the RCT) gives its
+planes whole and the caller cuts them, as it does when no part can be made
+(a component with no sample in the region). The samples are written a row at
+a time in vector lanes (`color.shiftedRowToSamples`, `floatRowToSamples`,
+`inverseRctIntoPlanesSaturated`, `inverseIctIntoPlanes`), in row bands on
+the decode's threads, a band for each 65,536 samples; the lanes hold what
+the scalar forms give, the float sums in the scalar order and the integer
+sums wrapping.
+
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
 `floor(reference/XRsiz)`, which for a subsampled component sits one sample

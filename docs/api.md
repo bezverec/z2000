@@ -853,7 +853,8 @@ Primary public functions:
   answer kept with the geometry. With the geometry `open` keeps what the
   packet headers say of each code-block and a grid of the code-blocks of
   each band, so such a request reads no packet header again and looks
-  only at the code-blocks of its window.
+  only at the code-blocks of its window. A planar request writes only the
+  window's samples, though its transform works in a wider area.
   `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
   bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
   catalog (a record of about 80 bytes per packet, and a copy of the packets

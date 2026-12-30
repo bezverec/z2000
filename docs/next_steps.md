@@ -1390,11 +1390,21 @@ What is left, in the order of expected gain:
   keeps and its view holds without asking the others: the same window
   asked again then takes 0.076 ms (gray HT), 0.19 (RGB HT), 0.074
   (gray Part 1), and 0.65 (RGB 9/7 Part 1), and a 16-square window at
-  reduction 3 0.006 and 0.011 ms. What is left of such a request is
-  the view, the copy of the decoded blocks, the transform, and the
-  level shift into the output, which is not vectorized; tiles of a few
-  hundred samples gain nothing from the grid, and a request without a
-  view and the one call walk the packets as before.
+  reduction 3 0.006 and 0.011 ms. Tiles of a few hundred samples gain
+  nothing from the grid, and a request without a view and the one call
+  walk the packets as before. A planar decode also writes its samples
+  in vector lanes (`color.shiftedRowToSamples`, the inverse RCT and
+  ICT into planes), in row bands on its threads, and of a window view
+  only the region's (`StrictPlanarCrop`), where it shifted and clamped
+  every sample of the view and its caller then cut the planes:
+  the 64-square planar request asked again takes 0.054 ms
+  where it took 0.074 (gray HT), 0.162 where 0.234 (RGB HT), and 0.44
+  where 0.60 (gray 9/7 in 256-sample tiles), and a whole gray HT image
+  on eight threads 68 ms where 76. What is left of such a request is
+  the view, the copy of the decoded blocks, and the transform; a
+  request for interleaved RGB still writes its whole view (0.054 of
+  0.20 ms), and the reversible planar decode of a whole image runs its
+  inverse transform on one thread (36 of 68 ms).
   The planar and native
   decodes have the
   opened form since

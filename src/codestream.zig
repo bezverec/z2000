@@ -9609,6 +9609,7 @@ fn decodeStrictSingleTilePlanarMeasured(
                 options,
                 output_mode,
                 timings,
+                null,
             );
         }
     }
@@ -9766,8 +9767,6 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
         if (timings) |t| t.block_payload_ns += elapsedNs(payload_start);
 
         const component_depth = component_depths[component];
-        const max_sample = (@as(i32, 1) << @as(u5, @intCast(component_depth))) - 1;
-        const level_shift = @as(i32, 1) << @as(u5, @intCast(component_depth - 1));
         const wavelet_start = monotonicNs();
         switch (coding.transform) {
             .reversible_5_3 => {
@@ -9806,12 +9805,15 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
                 if (actual_width != output_widths[component] or actual_height != output_heights[component]) {
                     return CodestreamError.InvalidCodestream;
                 }
-                for (0..actual_height) |row| {
-                    for (0..actual_width) |column| {
-                        const value = coefficients[row * component_width + column] + level_shift;
-                        output.planes[component][row * actual_width + column] = @intCast(std.math.clamp(value, 0, max_sample));
-                    }
-                }
+                try color.shiftedWindowToSamples(
+                    coefficients,
+                    component_width,
+                    actual_width,
+                    actual_height,
+                    component_depth,
+                    output.planes[component],
+                    options.threads,
+                );
             },
             .irreversible_9_7 => {
                 const width_u32 = std.math.cast(u32, component_width) orelse
@@ -9864,17 +9866,15 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
                 {
                     return CodestreamError.InvalidCodestream;
                 }
-                const max_float: f32 = @floatFromInt(max_sample);
-                const level_shift_float: f32 = @floatFromInt(level_shift);
-                for (0..job.shape.height) |row| {
-                    for (0..job.shape.width) |column| {
-                        const value = reconstructed[row * component_width + column] + level_shift_float;
-                        output.planes[component][row * job.shape.width + column] = if (std.math.isNan(value))
-                            0
-                        else
-                            @intFromFloat(std.math.clamp(@round(value), 0.0, max_float));
-                    }
-                }
+                try color.floatWindowToSamples(
+                    reconstructed,
+                    component_width,
+                    job.shape.width,
+                    job.shape.height,
+                    component_depth,
+                    output.planes[component],
+                    options.threads,
+                );
             },
         }
         if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
@@ -9882,6 +9882,8 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
     return output;
 }
 
+/// `crop` is the part of the planes the caller keeps, where it keeps a part
+/// (`StrictPlanarCrop`).
 fn decodeStrictPlanarFromBlockCatalogMeasured(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
@@ -9889,6 +9891,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     options: DecodeOptions,
     output_mode: PlanarOutputMode,
     timings: ?*DecodeTimings,
+    crop: ?*StrictPlanarCrop,
 ) !color.SamplePlanes {
     const rct_alpha = header.component_count == 4 and header.mct == .rct;
     if (catalog.component_count != header.component_count) return CodestreamError.InvalidCodestream;
@@ -9914,6 +9917,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
             options,
             output_mode == .output_components and rct_alpha,
             timings,
+            crop,
         );
     }
 
@@ -10073,6 +10077,13 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     if (output_mode == .output_components and rct_alpha) {
         return color.inverseRctAlphaSaturated(allocator, transformed);
     }
+    // The part of the planes to write, where the caller keeps a part of
+    // the planes this decode worked in.
+    const count: usize = header.component_count;
+    const cut: ?*StrictPlanarCrop = if (crop) |part|
+        (if (part.fits(decoded_component_widths[0..count], decoded_component_heights[0..count])) part else null)
+    else
+        null;
     if (output_mode == .output_components and header.mct == .rct) {
         if (header.component_count != 3 or
             decoded_component_widths[1] != decoded_component_widths[0] or
@@ -10086,9 +10097,33 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         // carrier is the reference grid's, as for every other layout.
         transformed.width = decoded_component_widths[0];
         transformed.height = decoded_component_heights[0];
-        var output = try color.inverseRctPlanarSaturated(allocator, transformed);
-        output.width = decoded_width;
-        output.height = decoded_height;
+        const part = if (cut) |wanted| (if (wanted.shared(0, 3)) wanted else null) else null;
+        const wanted = part orelse {
+            var output = try color.inverseRctPlanarSaturatedThreaded(allocator, transformed, options.threads);
+            output.width = decoded_width;
+            output.height = decoded_height;
+            return output;
+        };
+        var output = try color.SamplePlanes.init(allocator, wanted.widths[0], wanted.heights[0], transformed.bit_depth, 3);
+        errdefer output.deinit();
+        const first = wanted.offset(0);
+        const sources = [3][]const i32{
+            transformed.planes[0][first..],
+            transformed.planes[1][first..],
+            transformed.planes[2][first..],
+        };
+        try color.inverseRctIntoPlanesSaturated(
+            &sources,
+            decoded_component_widths[0],
+            output.planes,
+            wanted.widths[0],
+            wanted.heights[0],
+            transformed.bit_depth,
+            options.threads,
+        );
+        output.width = wanted.width;
+        output.height = wanted.height;
+        wanted.applied = true;
         return output;
     }
 
@@ -10097,13 +10132,13 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     var output_heights: [max_codestream_components]usize = @splat(0);
     for (output_bit_depths[0..header.component_count], 0..) |*component_depth, component| {
         component_depth.* = componentBitDepthForHeader(header, component);
-        output_widths[component] = decoded_component_widths[component];
-        output_heights[component] = decoded_component_heights[component];
+        output_widths[component] = if (cut) |part| part.widths[component] else decoded_component_widths[component];
+        output_heights[component] = if (cut) |part| part.heights[component] else decoded_component_heights[component];
     }
     var out = try color.SamplePlanes.initWithComponentLayouts(
         allocator,
-        decoded_width,
-        decoded_height,
+        if (cut) |part| part.width else decoded_width,
+        if (cut) |part| part.height else decoded_height,
         output_bit_depths[0..header.component_count],
         output_widths[0..header.component_count],
         output_heights[0..header.component_count],
@@ -10111,13 +10146,17 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     errdefer out.deinit();
 
     for (transformed.planes, out.planes, 0..) |coefficients, samples, component| {
-        const component_depth = output_bit_depths[component];
-        const max_sample = (@as(i32, 1) << @as(u5, @intCast(component_depth))) - 1;
-        const level_shift = @as(i32, 1) << @as(u5, @intCast(component_depth - 1));
-        for (coefficients, samples) |coefficient, *sample| {
-            sample.* = @intCast(std.math.clamp(coefficient + level_shift, 0, max_sample));
-        }
+        try color.shiftedWindowToSamples(
+            coefficients[if (cut) |part| part.offset(component) else 0..],
+            decoded_component_widths[component],
+            output_widths[component],
+            output_heights[component],
+            output_bit_depths[component],
+            samples,
+            options.threads,
+        );
     }
+    if (cut) |part| part.applied = true;
     return out;
 }
 
@@ -15694,6 +15733,193 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
     try std.testing.expectEqual(counts.partial, counts.without_grid);
 }
 
+test "a planar window view writes the part its caller keeps as the cut of its whole planes" {
+    const allocator = std.testing.allocator;
+    const Counts = struct {
+        cut: usize = 0,
+        cut_rct: usize = 0,
+        cut_irreversible: usize = 0,
+        cut_reduced: usize = 0,
+        cut_sampled: usize = 0,
+        whole_planes: usize = 0,
+        no_view: usize = 0,
+        no_part: usize = 0,
+        refused: usize = 0,
+    };
+    const Check = struct {
+        fn same(expected: color.SamplePlanes, actual: color.SamplePlanes) !void {
+            try std.testing.expectEqual(expected.width, actual.width);
+            try std.testing.expectEqual(expected.height, actual.height);
+            try std.testing.expectEqual(expected.bit_depth, actual.bit_depth);
+            try std.testing.expectEqual(expected.planes.len, actual.planes.len);
+            for (expected.planes, actual.planes, 0..) |expected_plane, actual_plane, component| {
+                try std.testing.expectEqual(expected.componentBitDepth(component), actual.componentBitDepth(component));
+                try std.testing.expectEqual(expected.componentDimensions(component), actual.componentDimensions(component));
+                try std.testing.expectEqualSlices(u16, expected_plane, actual_plane);
+            }
+        }
+
+        /// One tile of an opened codestream, with requests of its own.
+        fn tile(gpa: std.mem.Allocator, header: TemporaryHeader, catalog: StrictPacketCatalog, random: std.Random, counts: *Counts) !void {
+            const tile_rect = strictImageReferenceRect(header) catch return;
+            for (0..10) |request| {
+                // Small windows: a view has to be half the tile or less.
+                const most_w = @max(1, tile_rect.width() / 8);
+                const most_h = @max(1, tile_rect.height() / 8);
+                const x0 = tile_rect.x0 + random.uintLessThan(u32, tile_rect.width());
+                const y0 = tile_rect.y0 + random.uintLessThan(u32, tile_rect.height());
+                const region = tile_grid.Rect{
+                    .x0 = x0,
+                    .y0 = y0,
+                    .x1 = @min(tile_rect.x1, x0 + 1 + random.uintLessThan(u32, most_w)),
+                    .y1 = @min(tile_rect.y1, y0 + 1 + random.uintLessThan(u32, most_h)),
+                };
+                const reduction: u8 = if (request % 2 == 0) 0 else random.uintLessThan(u8, header.levels +| 1);
+                const options = DecodeOptions{
+                    .resolution_reduction = reduction,
+                    .threads = if (random.boolean()) 1 else 3,
+                };
+
+                var audit = StrictPacketHeaderAudit{};
+                var assemblies = assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, 0, true, region, &audit, 1, false) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                defer assemblies.deinit();
+                const build = strictPacketBlockCatalogFromAssembliesForFrame(gpa, assemblies.assemblies[0..assemblies.initialized], null, 1) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                var block_catalog = build.catalog;
+                defer block_catalog.deinit();
+                if (block_catalog.component_count != header.component_count) continue;
+                var selection = StrictTileComponentSelection.init(gpa, header, &block_catalog, reduction) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                defer selection.deinit();
+                if (selection.isEmpty()) continue;
+                const kept_header = selection.header;
+                const kept_catalog = selection.keptCatalog();
+                restrictStrictPacketBlockCatalogToRegion(
+                    kept_catalog,
+                    kept_header,
+                    kept_header.levels,
+                    componentCodingSliceForHeader(kept_header),
+                    reduction,
+                    region,
+                    kept_header.component_xrsiz[0..kept_header.component_count],
+                    kept_header.component_yrsiz[0..kept_header.component_count],
+                ) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                compactStrictPacketBlockCatalogForReductionWithComponentCoding(
+                    kept_catalog,
+                    kept_header.levels,
+                    componentCodingSliceForHeader(kept_header),
+                    reduction,
+                    null,
+                ) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                var view = (try StrictWindowView.initPlanar(gpa, kept_header, kept_catalog.*, reduction, region)) orelse {
+                    counts.no_view += 1;
+                    continue;
+                };
+                defer view.deinit();
+                const wanted = referenceRectIntersection(view.rect, region) orelse return error.TestUnexpectedResult;
+                var crop = StrictPlanarCrop.init(view.header, view.rect, wanted, reduction) orelse {
+                    counts.no_part += 1;
+                    continue;
+                };
+                // The part is the region's, and smaller than the view.
+                try std.testing.expectEqual(wanted, crop.rect);
+                try std.testing.expect(wanted.width() * wanted.height() < view.rect.width() * view.rect.height());
+
+                for ([_]PlanarOutputMode{ .output_components, .codestream_components }) |mode| {
+                    var whole = decodeStrictPlanarFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, mode, null, null) catch |err| {
+                        try std.testing.expectError(err, decodeStrictPlanarFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, mode, null, &crop));
+                        counts.refused += 1;
+                        continue;
+                    };
+                    defer whole.deinit();
+                    crop.applied = false;
+                    var part = try decodeStrictPlanarFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, mode, null, &crop);
+                    defer part.deinit();
+                    if (!crop.applied) {
+                        // A decode that does not cut gives its planes whole.
+                        try same(whole, part);
+                        counts.whole_planes += 1;
+                        continue;
+                    }
+                    var expected = try cropStrictSamplePlanesToReferenceRect(gpa, whole, view.header, view.rect, wanted, reduction);
+                    defer expected.deinit();
+                    try same(expected, part);
+                    counts.cut += 1;
+                    if (reduction != 0) counts.cut_reduced += 1;
+                    if (headerHasComponentSubsampling(view.header)) counts.cut_sampled += 1;
+                    if (view.header.transform == .irreversible_9_7) {
+                        counts.cut_irreversible += 1;
+                    } else if (mode == .output_components and view.header.mct == .rct and view.header.component_count == 3) {
+                        counts.cut_rct += 1;
+                    }
+                }
+            }
+        }
+    };
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-gray.j2c"),
+        @embedFile("testdata/kakadu-ht-mixed-roi.j2c"),
+        @embedFile("testdata/kakadu-odd-origin-layers.j2c"),
+        @embedFile("testdata/kakadu-empty-tail-layers.j2c"),
+        @embedFile("testdata/kakadu-empty-tail-layers-tiles.j2c"),
+        @embedFile("testdata/kakadu-bypass-multilayer-tiles.jp2"),
+        @embedFile("testdata/kakadu-sampled-97-multitile.j2c"),
+        @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-tiled-gray-lrcp.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/kakadu-five-component-ict-tiles.j2c"),
+        @embedFile("testdata/kakadu-12bit-gray-97-tiles.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-signed-sampled-multitile.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-53.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-97.j2c"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c"),
+        @embedFile("testdata/kakadu-97-narrow-tiles.jp2"),
+    };
+    var prng = std.Random.DefaultPrng.init(0x6375_7421);
+    const random = prng.random();
+    var counts = Counts{};
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        var opened = try OpenedCodestream.open(allocator, fixture[soc..]);
+        defer opened.deinit();
+        switch (opened.state) {
+            .one_call => {},
+            .single_tile => |single| try Check.tile(allocator, single.header, single.catalog, random, &counts),
+            .tiles => |tiles| {
+                for (tiles.catalogs, 0..) |kept, tile_index| {
+                    const catalog = kept orelse continue;
+                    const tile = tiles.context.grid.tile(@intCast(tile_index)) catch continue;
+                    const tile_header = tiles.context.tileHeaderWith(allocator, tiles.header, tile) catch continue;
+                    try Check.tile(allocator, tile_header, catalog, random, &counts);
+                }
+            },
+        }
+    }
+    // Parts must be common, after an inverse RCT, in irreversible tiles, at
+    // reduced resolutions and of sampled components; and there must be views
+    // whose decode gives its planes whole, and regions with no sample of a
+    // component, which no part is made for.
+    try std.testing.expect(counts.cut > 300 and counts.cut_rct > 15 and counts.cut_irreversible > 12);
+    try std.testing.expect(counts.cut_reduced > 25 and counts.cut_sampled > 40);
+    try std.testing.expect(counts.whole_planes > 8 and counts.no_part > 15 and counts.no_view > 100);
+}
+
 test "a block grid holds every block as a cell and marks what the tests of one block take" {
     const allocator = std.testing.allocator;
     const fixtures = [_][]const u8{
@@ -20338,6 +20564,7 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
                     options,
                     output_mode,
                     timings,
+                    null,
                 );
             }
         }
@@ -21990,6 +22217,7 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
     options: DecodeOptions,
     apply_ict: bool,
     timings: ?*DecodeTimings,
+    crop: ?*StrictPlanarCrop,
 ) !color.SamplePlanes {
     const bounded_ict_components = (header.component_count == 3 or header.component_count == 4) and
         header.mct == .rct and headerHasUniformComponentSampling(header);
@@ -22158,10 +22386,23 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
         header.height,
         options.resolution_reduction,
     );
+    // The part of the planes to write, where the caller keeps a part of
+    // them: the reconstruction holds each plane in rows `plane_widths`
+    // apart, its samples the first of each row.
+    const cut: ?*StrictPlanarCrop = cut: {
+        const part = crop orelse break :cut null;
+        if (!part.fits(output_widths, output_heights)) break :cut null;
+        if (apply_ict and !part.shared(0, 3)) break :cut null;
+        break :cut part;
+    };
+    if (cut) |part| {
+        @memcpy(output_widths, part.widths[0..header.component_count]);
+        @memcpy(output_heights, part.heights[0..header.component_count]);
+    }
     var output = try color.SamplePlanes.initWithComponentLayouts(
         allocator,
-        decoded_width,
-        decoded_height,
+        if (cut) |part| part.width else decoded_width,
+        if (cut) |part| part.height else decoded_height,
         component_depths,
         output_widths,
         output_heights,
@@ -22171,8 +22412,14 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
     const color_start = monotonicNs();
     if (apply_ict) {
         // Uniform sampling makes the three colour planes share one shape.
+        const first = if (cut) |part| part.y[0] * plane_widths[0] + part.x[0] else 0;
+        const sources = [3][]const f32{
+            reconstructed.planes[0][first..],
+            reconstructed.planes[1][first..],
+            reconstructed.planes[2][first..],
+        };
         try color.inverseIctIntoPlanes(
-            reconstructed.planes[0..3],
+            &sources,
             plane_widths[0],
             output.planes[0..3],
             output_widths[0],
@@ -22182,21 +22429,19 @@ fn decodeIrreversiblePlanarFromBlockCatalogMeasured(
     }
     for (0..header.component_count) |component| {
         if (apply_ict and component < 3) continue;
-        const bit_depth = component_depths[component];
-        const max_sample = (@as(i32, 1) << @as(u5, @intCast(bit_depth))) - 1;
-        const max_float: f32 = @floatFromInt(max_sample);
-        const level_shift: f32 = @floatFromInt(@as(i32, 1) << @as(u5, @intCast(bit_depth - 1)));
         const source_stride = plane_widths[component];
-        for (0..output_heights[component]) |row| {
-            for (0..output_widths[component]) |column| {
-                const value = reconstructed.planes[component][row * source_stride + column] + level_shift;
-                output.planes[component][row * output_widths[component] + column] = if (std.math.isNan(value))
-                    0
-                else
-                    @intFromFloat(std.math.clamp(@round(value), 0.0, max_float));
-            }
-        }
+        const first = if (cut) |part| part.y[component] * source_stride + part.x[component] else 0;
+        try color.floatWindowToSamples(
+            reconstructed.planes[component][first..],
+            source_stride,
+            output_widths[component],
+            output_heights[component],
+            component_depths[component],
+            output.planes[component],
+            options.threads,
+        );
     }
+    if (cut) |part| part.applied = true;
     if (timings) |t| t.color_transform_ns += elapsedNs(color_start);
     return output;
 }
@@ -24909,6 +25154,119 @@ fn strictNativeWindowView(
     return view;
 }
 
+/// The part of a planar decode's planes that its caller keeps: an area of
+/// the reference grid inside the one the planes cover. A decode that takes
+/// one writes the samples of that part alone, each plane the component's
+/// part of the area by ceiling division, as
+/// `cropStrictSamplePlanesToReferenceRect` would cut it from the whole
+/// planes, and sets `applied`; a decode that does not leaves its planes
+/// whole.
+const StrictPlanarCrop = struct {
+    rect: tile_grid.Rect,
+    /// The carrier's extent: the area's on the reduced reference grid.
+    width: usize,
+    height: usize,
+    count: usize,
+    /// Of each component, the extent of the whole plane the part is of.
+    source_widths: [color.max_components]usize = @splat(0),
+    source_heights: [color.max_components]usize = @splat(0),
+    /// Of each component, the part's first sample in that plane and its
+    /// extent.
+    x: [color.max_components]usize = @splat(0),
+    y: [color.max_components]usize = @splat(0),
+    widths: [color.max_components]usize = @splat(0),
+    heights: [color.max_components]usize = @splat(0),
+    applied: bool = false,
+
+    /// The part `wanted` is of planes that cover `covered`. Null where the
+    /// planes cannot be cut so, or where a component has no sample in
+    /// `wanted` at this resolution: the whole planes are decoded then and
+    /// the caller's own cut decides.
+    fn init(header: TemporaryHeader, covered: tile_grid.Rect, wanted: tile_grid.Rect, reduction: u8) ?StrictPlanarCrop {
+        const count: usize = header.component_count;
+        if (count == 0 or count > color.max_components or
+            header.component_xrsiz.len < count or header.component_yrsiz.len < count)
+        {
+            return null;
+        }
+        if (wanted.x0 < covered.x0 or wanted.y0 < covered.y0 or
+            wanted.x1 > covered.x1 or wanted.y1 > covered.y1 or
+            wanted.x1 <= wanted.x0 or wanted.y1 <= wanted.y0 or
+            reducedReferenceRectIsEmpty(wanted, reduction))
+        {
+            return null;
+        }
+        var crop = StrictPlanarCrop{
+            .rect = wanted,
+            .width = reducedGridLength(wanted.x0, wanted.width(), reduction) catch return null,
+            .height = reducedGridLength(wanted.y0, wanted.height(), reduction) catch return null,
+            .count = count,
+        };
+        for (0..count) |component| {
+            const xrsiz = header.component_xrsiz[component];
+            const yrsiz = header.component_yrsiz[component];
+            if (xrsiz == 0 or yrsiz == 0) return null;
+            const covered_x0 = ceilDivU32(covered.x0, xrsiz);
+            const covered_y0 = ceilDivU32(covered.y0, yrsiz);
+            const covered_x1 = ceilDivU32(covered.x1, xrsiz);
+            const covered_y1 = ceilDivU32(covered.y1, yrsiz);
+            const wanted_x0 = ceilDivU32(wanted.x0, xrsiz);
+            const wanted_y0 = ceilDivU32(wanted.y0, yrsiz);
+            const wanted_x1 = ceilDivU32(wanted.x1, xrsiz);
+            const wanted_y1 = ceilDivU32(wanted.y1, yrsiz);
+            if (wanted_x1 < wanted_x0 or wanted_y1 < wanted_y0 or
+                covered_x1 < covered_x0 or covered_y1 < covered_y0 or
+                wanted_x0 < covered_x0 or wanted_y0 < covered_y0 or
+                wanted_x1 > covered_x1 or wanted_y1 > covered_y1)
+            {
+                return null;
+            }
+            crop.source_widths[component] = reducedGridSpan(covered_x0, covered_x1 - covered_x0, reduction) catch return null;
+            crop.source_heights[component] = reducedGridSpan(covered_y0, covered_y1 - covered_y0, reduction) catch return null;
+            crop.widths[component] = reducedGridSpan(wanted_x0, wanted_x1 - wanted_x0, reduction) catch return null;
+            crop.heights[component] = reducedGridSpan(wanted_y0, wanted_y1 - wanted_y0, reduction) catch return null;
+            if (crop.widths[component] == 0 or crop.heights[component] == 0) return null;
+            crop.x[component] = reducedGridCoordinate(wanted_x0, reduction) - reducedGridCoordinate(covered_x0, reduction);
+            crop.y[component] = reducedGridCoordinate(wanted_y0, reduction) - reducedGridCoordinate(covered_y0, reduction);
+            if (crop.x[component] + crop.widths[component] > crop.source_widths[component] or
+                crop.y[component] + crop.heights[component] > crop.source_heights[component])
+            {
+                return null;
+            }
+        }
+        return crop;
+    }
+
+    /// Whether the planes a decode works in, `widths` by `heights`, are the
+    /// ones this part is of.
+    fn fits(self: *const StrictPlanarCrop, widths: []const usize, heights: []const usize) bool {
+        if (widths.len != self.count or heights.len != self.count) return false;
+        return std.mem.eql(usize, widths, self.source_widths[0..self.count]) and
+            std.mem.eql(usize, heights, self.source_heights[0..self.count]);
+    }
+
+    /// Whether components `first` and on to `first + count` have one part
+    /// in planes of one extent.
+    fn shared(self: *const StrictPlanarCrop, first: usize, count: usize) bool {
+        if (first + count > self.count) return false;
+        for (first + 1..first + count) |component| {
+            if (self.x[component] != self.x[first] or self.y[component] != self.y[first] or
+                self.widths[component] != self.widths[first] or self.heights[component] != self.heights[first] or
+                self.source_widths[component] != self.source_widths[first] or
+                self.source_heights[component] != self.source_heights[first])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Where a component's part starts in its plane.
+    fn offset(self: *const StrictPlanarCrop, component: usize) usize {
+        return self.y[component] * self.source_widths[component] + self.x[component];
+    }
+};
+
 /// Decoded planes and the area of the reference grid they cover.
 const StrictRegionPlanes = struct {
     planes: color.SamplePlanes,
@@ -24932,14 +25290,29 @@ fn decodeStrictPlanarRegionFromBlockCatalog(
         var view = found;
         defer view.deinit();
         try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
-        return .{
-            .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, view.header, view.catalog, options, output_mode, timings),
-            .rect = view.rect,
-        };
+        // The view is wider than the region by what its synthesis reads;
+        // only the region's samples leave the decode where it can cut them.
+        var crop: ?StrictPlanarCrop = if (referenceRectIntersection(view.rect, requested)) |wanted|
+            StrictPlanarCrop.init(view.header, view.rect, wanted, options.resolution_reduction)
+        else
+            null;
+        const planes = try decodeStrictPlanarFromBlockCatalogMeasured(
+            allocator,
+            view.header,
+            view.catalog,
+            options,
+            output_mode,
+            timings,
+            if (crop) |*part| part else null,
+        );
+        if (crop) |part| {
+            if (part.applied) return .{ .planes = planes, .rect = part.rect };
+        }
+        return .{ .planes = planes, .rect = view.rect };
     }
     if (catalog.partial) return CodestreamError.InvalidCodestream;
     return .{
-        .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, header, catalog, options, output_mode, timings),
+        .planes = try decodeStrictPlanarFromBlockCatalogMeasured(allocator, header, catalog, options, output_mode, timings, null),
         .rect = try strictImageReferenceRect(header),
     };
 }

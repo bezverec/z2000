@@ -547,17 +547,28 @@ fn inverseRctAlphaImpl(
 }
 
 pub fn inverseRctPlanar(allocator: std.mem.Allocator, planes: RctPlanes) !SamplePlanes {
-    return inverseRctPlanarImpl(allocator, planes, false);
+    return inverseRctPlanarImpl(allocator, planes, false, 1);
 }
 
 pub fn inverseRctPlanarSaturated(allocator: std.mem.Allocator, planes: RctPlanes) !SamplePlanes {
-    return inverseRctPlanarImpl(allocator, planes, true);
+    return inverseRctPlanarImpl(allocator, planes, true, 1);
+}
+
+/// `inverseRctPlanarSaturated` in row bands on up to `requested_threads`
+/// threads.
+pub fn inverseRctPlanarSaturatedThreaded(
+    allocator: std.mem.Allocator,
+    planes: RctPlanes,
+    requested_threads: usize,
+) !SamplePlanes {
+    return inverseRctPlanarImpl(allocator, planes, true, requested_threads);
 }
 
 fn inverseRctPlanarImpl(
     allocator: std.mem.Allocator,
     planes: RctPlanes,
     saturate: bool,
+    requested_threads: usize,
 ) !SamplePlanes {
     const pixels = try validatePixelPlanes(i32, planes, 3);
     const level_shift = try dcLevelShift(planes.bit_depth);
@@ -565,6 +576,19 @@ fn inverseRctPlanarImpl(
 
     var out = try SamplePlanes.init(allocator, planes.width, planes.height, planes.bit_depth, 3);
     errdefer out.deinit();
+    if (saturate) {
+        const sources = [3][]const i32{ planes.planes[0], planes.planes[1], planes.planes[2] };
+        try inverseRctIntoPlanesSaturated(
+            &sources,
+            planes.width,
+            out.planes,
+            planes.width,
+            planes.height,
+            planes.bit_depth,
+            requested_threads,
+        );
+        return out;
+    }
     for (0..pixels) |pixel| {
         const y = planes.planes[0][pixel] + level_shift;
         const cb = planes.planes[1][pixel];
@@ -572,17 +596,149 @@ fn inverseRctPlanarImpl(
         const g = y - floorQuarter(cb + cr);
         const r = cr + g;
         const b = cb + g;
-        if (!saturate and
-            (r < 0 or g < 0 or b < 0 or
-                r > max_sample or g > max_sample or b > max_sample))
+        if (r < 0 or g < 0 or b < 0 or
+            r > max_sample or g > max_sample or b > max_sample)
         {
             return ColorError.SampleOutOfRange;
         }
-        out.planes[0][pixel] = @intCast(std.math.clamp(r, 0, max_sample));
-        out.planes[1][pixel] = @intCast(std.math.clamp(g, 0, max_sample));
-        out.planes[2][pixel] = @intCast(std.math.clamp(b, 0, max_sample));
+        out.planes[0][pixel] = @intCast(r);
+        out.planes[1][pixel] = @intCast(g);
+        out.planes[2][pixel] = @intCast(b);
     }
     return out;
+}
+
+/// One run of `inverseRctPlanarSaturated`: the inverse RCT of `y`, `cb` and
+/// `cr` with each sample clamped to the range, `rct_lanes` pixels at a time.
+/// The sums wrap.
+fn inverseRctRowSaturated(
+    y: []const i32,
+    cb: []const i32,
+    cr: []const i32,
+    r_out: []u16,
+    g_out: []u16,
+    b_out: []u16,
+    level_shift: i32,
+    max_sample: i32,
+) void {
+    const zero: RctVector = @splat(0);
+    const max: RctVector = @splat(max_sample);
+    const shift: RctVector = @splat(level_shift);
+    const Samples = @Vector(rct_lanes, u16);
+    var i: usize = 0;
+    while (i + rct_lanes <= y.len) : (i += rct_lanes) {
+        const cb_lanes: RctVector = cb[i..][0..rct_lanes].*;
+        const cr_lanes: RctVector = cr[i..][0..rct_lanes].*;
+        const g = (@as(RctVector, y[i..][0..rct_lanes].*) +% shift) -% floorQuarterVector(cb_lanes +% cr_lanes);
+        const r = cr_lanes +% g;
+        const b = cb_lanes +% g;
+        r_out[i..][0..rct_lanes].* = @as(Samples, @intCast(@min(@max(r, zero), max)));
+        g_out[i..][0..rct_lanes].* = @as(Samples, @intCast(@min(@max(g, zero), max)));
+        b_out[i..][0..rct_lanes].* = @as(Samples, @intCast(@min(@max(b, zero), max)));
+    }
+    while (i < y.len) : (i += 1) {
+        const g = (y[i] +% level_shift) -% floorQuarter(cb[i] +% cr[i]);
+        const r = cr[i] +% g;
+        const b = cb[i] +% g;
+        r_out[i] = @intCast(std.math.clamp(r, 0, max_sample));
+        g_out[i] = @intCast(std.math.clamp(g, 0, max_sample));
+        b_out[i] = @intCast(std.math.clamp(b, 0, max_sample));
+    }
+}
+
+const RctWindowJob = struct {
+    sources: [3][]const i32,
+    stride: usize,
+    width: usize,
+    outputs: [3][]u16,
+    begin: usize,
+    end: usize,
+    level_shift: i32,
+    max_sample: i32,
+
+    fn work(job: *RctWindowJob) void {
+        for (job.begin..job.end) |row| {
+            const in = row * job.stride;
+            const out = row * job.width;
+            inverseRctRowSaturated(
+                job.sources[0][in..][0..job.width],
+                job.sources[1][in..][0..job.width],
+                job.sources[2][in..][0..job.width],
+                job.outputs[0][out..][0..job.width],
+                job.outputs[1][out..][0..job.width],
+                job.outputs[2][out..][0..job.width],
+                job.level_shift,
+                job.max_sample,
+            );
+        }
+    }
+};
+
+/// `inverseRctPlanarSaturated` on a window: the `width` by `height` samples
+/// that start each of the three `sources`, in rows `source_stride` apart,
+/// into three planes of that extent. Row bands run on up to
+/// `requested_threads` threads where there are samples enough.
+pub fn inverseRctIntoPlanesSaturated(
+    sources: []const []const i32,
+    source_stride: usize,
+    outputs: []const []u16,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    requested_threads: usize,
+) ColorError!void {
+    if (sources.len != 3 or outputs.len != 3) return ColorError.InvalidImage;
+    const level_shift = try dcLevelShift(bit_depth);
+    const max_sample = try maxSample(bit_depth);
+    const pixels = try windowPixels(source_stride, width, height);
+    for (sources) |source| {
+        if (source.len < windowReach(source_stride, width, height)) return ColorError.InvalidImage;
+    }
+    for (outputs) |output| {
+        if (output.len != pixels) return ColorError.InvalidImage;
+    }
+    if (pixels == 0) return;
+    var ranges: [max_inverse_color_workers][2]usize = undefined;
+    const bands = rowBands(height, inverseColorThreadCount(pixels, requested_threads, max_inverse_rct_workers), &ranges);
+    var jobs: [max_inverse_color_workers]RctWindowJob = undefined;
+    for (jobs[0..bands], ranges[0..bands]) |*job, range| {
+        job.* = .{
+            .sources = sources[0..3].*,
+            .stride = source_stride,
+            .width = width,
+            .outputs = outputs[0..3].*,
+            .begin = range[0],
+            .end = range[1],
+            .level_shift = level_shift,
+            .max_sample = max_sample,
+        };
+    }
+    runColorJobs(RctWindowJob, jobs[0..bands], RctWindowJob.work);
+}
+
+/// The samples of a `width` by `height` window in rows `stride` apart.
+fn windowPixels(stride: usize, width: usize, height: usize) ColorError!usize {
+    if (stride < width) return ColorError.InvalidImage;
+    _ = std.math.mul(usize, stride, height) catch return ColorError.InvalidImage;
+    return width * height;
+}
+
+/// How far into its source such a window reaches.
+fn windowReach(stride: usize, width: usize, height: usize) usize {
+    return if (height == 0 or width == 0) 0 else (height - 1) * stride + width;
+}
+
+/// Splits `rows` into up to `thread_count` bands of whole rows; returns
+/// their count.
+fn rowBands(rows: usize, thread_count: usize, out: *[max_inverse_color_workers][2]usize) usize {
+    const bands = @max(1, @min(@min(thread_count, max_inverse_color_workers), rows));
+    var row: usize = 0;
+    for (0..bands) |band| {
+        const count = rows / bands + @intFromBool(band < rows % bands);
+        out[band] = .{ row, row + count };
+        row += count;
+    }
+    return bands;
 }
 
 /// mct = none: no inter-component decorrelation. Each component is coded
@@ -1296,10 +1452,31 @@ pub fn inverseIctIntoPlanes(
     for (outputs) |output| {
         if (output.len != pixels) return ColorError.InvalidImage;
     }
+    const shift_lanes: IctVector = @splat(shift);
     for (0..height) |row| {
         const in = row * source_stride;
         const out = row * width;
-        for (0..width) |column| {
+        var column: usize = 0;
+        // The sums in the order of the scalar ones, so every lane is the
+        // scalar's value.
+        while (column + ict_lanes <= width) : (column += ict_lanes) {
+            const y: IctVector = sources[0][in + column ..][0..ict_lanes].*;
+            const cb: IctVector = sources[1][in + column ..][0..ict_lanes].*;
+            const cr: IctVector = sources[2][in + column ..][0..ict_lanes].*;
+            outputs[0][out + column ..][0..ict_lanes].* = clampToSampleVector(
+                y + @as(IctVector, @splat(1.402)) * cr + shift_lanes,
+                max_sample,
+            );
+            outputs[1][out + column ..][0..ict_lanes].* = clampToSampleVector(
+                y - @as(IctVector, @splat(0.34413)) * cb - @as(IctVector, @splat(0.71414)) * cr + shift_lanes,
+                max_sample,
+            );
+            outputs[2][out + column ..][0..ict_lanes].* = clampToSampleVector(
+                y + @as(IctVector, @splat(1.772)) * cb + shift_lanes,
+                max_sample,
+            );
+        }
+        while (column < width) : (column += 1) {
             const y = sources[0][in + column];
             const cb = sources[1][in + column];
             const cr = sources[2][in + column];
@@ -1541,14 +1718,128 @@ fn clampToSampleVector(value: IctVector, max_sample: i32) @Vector(ict_lanes, u16
 /// clamped to the range, NaN to 0 (`clampToSample`, eight lanes at a time).
 pub fn floatRowToSamples(row: []const f32, bit_depth: u8, out: []u16) ColorError!void {
     if (out.len != row.len) return ColorError.InvalidImage;
-    const max_sample = try maxSample(bit_depth);
-    const shift: f32 = @floatFromInt(try dcLevelShift(bit_depth));
+    floatRow(row, out, try dcLevelShift(bit_depth), try maxSample(bit_depth));
+}
+
+fn floatRow(row: []const f32, out: []u16, level_shift: i32, max_sample: i32) void {
+    const shift: f32 = @floatFromInt(level_shift);
     var index: usize = 0;
     while (index + ict_lanes <= row.len) : (index += ict_lanes) {
         const value: IctVector = row[index..][0..ict_lanes].*;
         out[index..][0..ict_lanes].* = clampToSampleVector(value + @as(IctVector, @splat(shift)), max_sample);
     }
     while (index < row.len) : (index += 1) out[index] = clampToSample(row[index] + shift, max_sample);
+}
+
+/// A row of one component's reconstructed integer samples to
+/// `bit_depth`-bit samples: the level shift added, then clamped to the
+/// range, `rct_lanes` samples at a time. The sum wraps.
+pub fn shiftedRowToSamples(row: []const i32, bit_depth: u8, out: []u16) ColorError!void {
+    if (out.len != row.len) return ColorError.InvalidImage;
+    shiftedRow(row, out, try dcLevelShift(bit_depth), try maxSample(bit_depth));
+}
+
+fn shiftedRow(row: []const i32, out: []u16, level_shift: i32, max_sample: i32) void {
+    const zero: RctVector = @splat(0);
+    const max: RctVector = @splat(max_sample);
+    const shift: RctVector = @splat(level_shift);
+    var index: usize = 0;
+    while (index + rct_lanes <= row.len) : (index += rct_lanes) {
+        const value: RctVector = row[index..][0..rct_lanes].*;
+        out[index..][0..rct_lanes].* = @as(@Vector(rct_lanes, u16), @intCast(@min(@max(value +% shift, zero), max)));
+    }
+    while (index < row.len) : (index += 1) {
+        out[index] = @intCast(std.math.clamp(row[index] +% level_shift, 0, max_sample));
+    }
+}
+
+fn SampleWindowJob(comptime Source: type) type {
+    return struct {
+        source: []const Source,
+        stride: usize,
+        width: usize,
+        out: []u16,
+        begin: usize,
+        end: usize,
+        level_shift: i32,
+        max_sample: i32,
+
+        fn work(job: *@This()) void {
+            for (job.begin..job.end) |row| {
+                const in = job.source[row * job.stride ..][0..job.width];
+                const out = job.out[row * job.width ..][0..job.width];
+                if (Source == i32) {
+                    shiftedRow(in, out, job.level_shift, job.max_sample);
+                } else {
+                    floatRow(in, out, job.level_shift, job.max_sample);
+                }
+            }
+        }
+    };
+}
+
+fn windowToSamples(
+    comptime Source: type,
+    source: []const Source,
+    stride: usize,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    out: []u16,
+    requested_threads: usize,
+) ColorError!void {
+    const level_shift = try dcLevelShift(bit_depth);
+    const max_sample = try maxSample(bit_depth);
+    const pixels = try windowPixels(stride, width, height);
+    if (out.len != pixels or source.len < windowReach(stride, width, height)) return ColorError.InvalidImage;
+    if (pixels == 0) return;
+    // The integer shift is bound by memory, as the RCT is.
+    const most = if (Source == i32) max_inverse_rct_workers else max_inverse_color_workers;
+    var ranges: [max_inverse_color_workers][2]usize = undefined;
+    const bands = rowBands(height, inverseColorThreadCount(pixels, requested_threads, most), &ranges);
+    const Job = SampleWindowJob(Source);
+    var jobs: [max_inverse_color_workers]Job = undefined;
+    for (jobs[0..bands], ranges[0..bands]) |*job, range| {
+        job.* = .{
+            .source = source,
+            .stride = stride,
+            .width = width,
+            .out = out,
+            .begin = range[0],
+            .end = range[1],
+            .level_shift = level_shift,
+            .max_sample = max_sample,
+        };
+    }
+    runColorJobs(Job, jobs[0..bands], Job.work);
+}
+
+/// `shiftedRowToSamples` for the `width` by `height` samples that start
+/// `source`, in rows `stride` apart, into `out` row after row. Row bands
+/// run on up to `requested_threads` threads where there are samples enough.
+pub fn shiftedWindowToSamples(
+    source: []const i32,
+    stride: usize,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    out: []u16,
+    requested_threads: usize,
+) ColorError!void {
+    return windowToSamples(i32, source, stride, width, height, bit_depth, out, requested_threads);
+}
+
+/// `floatRowToSamples` for a window, as `shiftedWindowToSamples`.
+pub fn floatWindowToSamples(
+    source: []const f32,
+    stride: usize,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    out: []u16,
+    requested_threads: usize,
+) ColorError!void {
+    return windowToSamples(f32, source, stride, width, height, bit_depth, out, requested_threads);
 }
 
 fn clampToSample(value: f32, max_sample: i32) u16 {
@@ -1578,6 +1869,115 @@ test "vector sample clamp matches the scalar one" {
             }
         }
     }
+}
+
+test "windows of samples in lanes and row bands match the scalar forms" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2000_5417);
+    const random = prng.random();
+    const extremes = [_]i32{ std.math.maxInt(i32), std.math.minInt(i32), -1, 0, 1, 65535, 65536, -65536 };
+    const floats = [_]f32{ 0, -0.0, 0.5, -0.5, 254.5, 255.5, 65535.5, 1e9, -1e9, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) };
+    for (0..400) |round| {
+        const bit_depth: u8 = random.intRangeAtMost(u8, 1, 16);
+        const max_sample = try maxSample(bit_depth);
+        const level_shift = try dcLevelShift(bit_depth);
+        // Small windows and, now and then, one that several threads share.
+        const large = round % 50 == 49;
+        const width = if (large) random.intRangeAtMost(usize, 300, 520) else random.intRangeAtMost(usize, 1, 70);
+        const height = if (large) random.intRangeAtMost(usize, 300, 520) else random.intRangeAtMost(usize, 1, 40);
+        const stride = width + random.uintLessThan(usize, 9);
+        const offset = random.uintLessThan(usize, 2 * stride + 1);
+        const threads = if (large) random.intRangeAtMost(usize, 1, 6) else 1;
+        const length = offset + (height - 1) * stride + width;
+
+        var integers: [3][]i32 = undefined;
+        var reals: [3][]f32 = undefined;
+        var planes: [3][]u16 = undefined;
+        for (&integers, &reals, &planes) |*plane, *real, *out| {
+            plane.* = try allocator.alloc(i32, length);
+            real.* = try allocator.alloc(f32, length);
+            out.* = try allocator.alloc(u16, width * height);
+        }
+        defer for (integers, reals, planes) |plane, real, out| {
+            allocator.free(plane);
+            allocator.free(real);
+            allocator.free(out);
+        };
+        const span = @as(i32, max_sample) + 40;
+        for (integers, reals) |plane, real| {
+            for (plane, real) |*value, *float| {
+                value.* = switch (random.uintLessThan(u8, 40)) {
+                    0 => extremes[random.uintLessThan(usize, extremes.len)],
+                    else => random.intRangeAtMost(i32, -span, span),
+                };
+                float.* = switch (random.uintLessThan(u8, 40)) {
+                    0 => floats[random.uintLessThan(usize, floats.len)],
+                    1 => @as(f32, @floatFromInt(random.intRangeAtMost(i32, -span, span))) + 0.5,
+                    else => (random.float(f32) - 0.5) * @as(f32, @floatFromInt(2 * span)),
+                };
+            }
+        }
+
+        try shiftedWindowToSamples(integers[0][offset..], stride, width, height, bit_depth, planes[0], threads);
+        for (0..height) |row| {
+            for (0..width) |column| {
+                const value = integers[0][offset + row * stride + column] +% level_shift;
+                try std.testing.expectEqual(@as(u16, @intCast(std.math.clamp(value, 0, max_sample))), planes[0][row * width + column]);
+            }
+        }
+
+        try floatWindowToSamples(reals[0][offset..], stride, width, height, bit_depth, planes[0], threads);
+        for (0..height) |row| {
+            for (0..width) |column| {
+                const value = reals[0][offset + row * stride + column] + @as(f32, @floatFromInt(level_shift));
+                try std.testing.expectEqual(clampToSample(value, max_sample), planes[0][row * width + column]);
+            }
+        }
+
+        const sources = [3][]const i32{ integers[0][offset..], integers[1][offset..], integers[2][offset..] };
+        try inverseRctIntoPlanesSaturated(&sources, stride, &planes, width, height, bit_depth, threads);
+        for (0..height) |row| {
+            for (0..width) |column| {
+                const at = row * stride + column;
+                const g = (sources[0][at] +% level_shift) -% floorQuarter(sources[1][at] +% sources[2][at]);
+                const expected = [3]i32{ sources[2][at] +% g, g, sources[1][at] +% g };
+                for (expected, planes) |value, plane| {
+                    try std.testing.expectEqual(@as(u16, @intCast(std.math.clamp(value, 0, max_sample))), plane[row * width + column]);
+                }
+            }
+        }
+
+        const real_sources = [3][]const f32{ reals[0][offset..], reals[1][offset..], reals[2][offset..] };
+        const depths = [3]u8{ bit_depth, bit_depth, bit_depth };
+        try inverseIctIntoPlanes(&real_sources, stride, &planes, width, height, &depths);
+        const shift: f32 = @floatFromInt(level_shift);
+        for (0..height) |row| {
+            for (0..width) |column| {
+                const at = row * stride + column;
+                const y = real_sources[0][at];
+                const cb = real_sources[1][at];
+                const cr = real_sources[2][at];
+                const expected = [3]u16{
+                    clampToSample(y + 1.402 * cr + shift, max_sample),
+                    clampToSample(y - 0.34413 * cb - 0.71414 * cr + shift, max_sample),
+                    clampToSample(y + 1.772 * cb + shift, max_sample),
+                };
+                for (expected, planes) |value, plane| {
+                    try std.testing.expectEqual(value, plane[row * width + column]);
+                }
+            }
+        }
+    }
+
+    // A window its source or its output cannot hold is refused.
+    var four = [_]i32{ 0, 0, 0, 0 };
+    var out = [_]u16{ 0, 0, 0, 0 };
+    try std.testing.expectError(ColorError.InvalidImage, shiftedWindowToSamples(&four, 2, 2, 3, 8, &out, 1));
+    try std.testing.expectError(ColorError.InvalidImage, shiftedWindowToSamples(&four, 1, 2, 2, 8, &out, 1));
+    try std.testing.expectError(ColorError.InvalidImage, shiftedWindowToSamples(&four, 2, 2, 2, 8, out[0..3], 1));
+    try std.testing.expectError(ColorError.InvalidImage, shiftedWindowToSamples(&four, 2, 2, 2, 17, &out, 1));
+    try shiftedWindowToSamples(&four, 2, 2, 2, 8, &out, 1);
+    try std.testing.expectEqualSlices(u16, &.{ 128, 128, 128, 128 }, &out);
 }
 
 fn maxSample(bit_depth: u8) !i32 {
