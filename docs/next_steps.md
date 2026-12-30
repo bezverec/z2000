@@ -1406,12 +1406,14 @@ What is left, in the order of expected gain:
   cut instead of a copy: the 64-square request asked again takes 0.158
   ms where it took 0.201 (5/3 HT), 0.513 where 0.650 (9/7 HT), and
   0.517 where 0.904 (9/7 without a component transform), a 256-square
-  one 0.554 where 0.699. What is left of such a request is the view,
-  the copy of the decoded blocks, the transform, and the first touch
-  of a large window's output; a planar request in one tile still
-  copies planes its decode has already cut, the native decode writes
-  its samples one at a time, and the reversible planar decode of a
-  whole image runs its inverse transform on one thread (36 of 68 ms).
+  one 0.554 where 0.699. A planar request in one tile returns the
+  planes its decode cut too, where it copied them: a 256-square gray
+  window takes 0.181 ms where it took 0.230, a 1024-square RGB one 6.7
+  where 8.0. What is left of such a request is the view, the copy of
+  the decoded blocks, the transform, and the first touch of a large
+  window's output; the native decode writes its samples one at a time,
+  and the reversible planar decode of a whole image runs its inverse
+  transform on one thread (36 of 68 ms).
   The planar and native
   decodes have the
   opened form since

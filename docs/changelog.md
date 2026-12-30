@@ -5,6 +5,63 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Planar Request In One Tile Returns The Planes Its Decode Cut (0.3.0 line)
+
+- With the two entries below, a planar decode of a window view writes
+  the region's samples alone. A request in one tile then cut those
+  planes to the region once more
+  (`cropStrictSamplePlanesToReferenceRect`): a copy of every sample
+  into newly allocated planes. It is nothing of a 64-square window,
+  and a second first touch of the output of a large one: 0.05 of 0.23
+  ms of a 256-square gray window and 1.3 of 8.0 ms of a 1024-square
+  RGB one. The request for interleaved RGB lost that copy in the entry
+  below.
+- `decodeStrictPlanarRegionFromBlockCatalog` says when its planes are
+  the part asked for (`StrictRegionPlanes.cut`), and
+  `decodeStrictSingleTilePlanarMeasured` returns such planes as they
+  are where they cover the requested region and every component of the
+  image was decoded. `strictSamplePlanesAsCut` gives them the layout
+  fields a cut has (each component's own depth and extent, and the
+  common depth, or zero where the depths differ); the decodes that cut
+  wrote them so already. The planes of a view whose decode did not
+  cut, of a whole tile, and of an image with a component that has no
+  sample at the resolution are cut as before, and each tile's part of
+  a request across tiles is copied into the request's planes as
+  before.
+- The same answers. The program of the two entries below (the planar
+  one call, the one call in codestream components, and an opened
+  codestream twice a request), built before and after this entry: the
+  220 files as before, 11,826 requests of 219 codestreams, 14,444
+  decodes and 32,644 refusals; twelve damaged copies of each, 134,568
+  requests of 2,492 codestreams, 125,611 decodes and 333,065 refusals;
+  and eleven 3539x5120 images, 594 requests and 855 decodes. The two
+  builds' output is the same file in each case, and the command line
+  gives the same output and errors in all 5,058 runs. The test of the
+  planar parts now also cuts each of its 479 parts to its own area and
+  finds the planes the request returns to be that cut field for field
+  (the extents, the depths, each component's layout, and the samples).
+- Planar requests on 3539x5120 5/3 HT images in one tile, the entry
+  below against this one, in ms: the best single request of the
+  interleaved runs, the window asked again.
+
+  | file | window, reduction | one thread | four threads |
+  |---|---|---|---|
+  | gray | 64, 0 | 0.055 to 0.054 | 0.068 to 0.069 |
+  | gray | 256, 0 | 0.230 to 0.181 | 0.272 to 0.240 |
+  | gray | 512, 0 | 0.675 to 0.546 | |
+  | gray | 1024, 0 | 2.53 to 2.19 | 2.32 to 1.91 |
+  | gray | 512, 2 | 0.057 to 0.056 | 0.077 to 0.078 |
+  | RGB | 64, 0 | 0.164 to 0.163 | 0.210 to 0.207 |
+  | RGB | 256, 0 | 0.659 to 0.564 | 0.838 to 0.708 |
+  | RGB | 512, 0 | 1.94 to 1.64 | |
+  | RGB | 1024, 0 | 8.02 to 6.74 | 7.32 to 5.96 |
+
+- Requests across tiles, for interleaved RGB, and of the native decode
+  are unchanged (a 64-square window in 4096-sample tiles 0.053 ms
+  before and after, the RGB request 0.156 and 0.157, the native one
+  0.356 and 0.355); the decode of a whole image has no region and runs
+  the code it ran.
+
 ### A Request For Interleaved RGB Writes Its Window's Samples Alone (0.3.0 line)
 
 - With the entry below a planar request writes only its window's

@@ -9587,6 +9587,7 @@ fn decodeStrictSingleTilePlanarMeasured(
     // With a region, the tile's part of it alone where that pays
     // (`StrictWindowView.initPlanar`); `decoded_rect` is what the planes cover.
     var decoded_rect = try strictImageReferenceRect(header);
+    var decoded_cut = false;
     var kept_planes: ?color.SamplePlanes = null;
     if (!selection.isEmpty()) {
         if (requested_region) |requested| {
@@ -9601,6 +9602,7 @@ fn decodeStrictSingleTilePlanarMeasured(
             );
             kept_planes = region.planes;
             decoded_rect = region.rect;
+            decoded_cut = region.cut;
         } else {
             kept_planes = try decodeStrictPlanarFromBlockCatalogMeasured(
                 allocator,
@@ -9627,8 +9629,14 @@ fn decodeStrictSingleTilePlanarMeasured(
         );
     };
     if (requested_region) |requested| {
-        defer decoded.deinit();
         recordStrictSingleTileDecodeWindow(timings);
+        // A decode that wrote the region alone, of every component, has
+        // nothing to cut.
+        if (decoded_cut and selection.kept_count == header.component_count and std.meta.eql(decoded_rect, requested)) {
+            strictSamplePlanesAsCut(&decoded);
+            return decoded;
+        }
+        defer decoded.deinit();
         return cropStrictSamplePlanesToReferenceRect(
             allocator,
             decoded,
@@ -9639,6 +9647,30 @@ fn decodeStrictSingleTilePlanarMeasured(
         );
     }
     return decoded;
+}
+
+/// Gives planes that are a region's already the layout fields a cut of them
+/// to that region has (`cropStrictSamplePlanesToReferenceRect` makes its
+/// planes by `initWithComponentLayouts`): each component's own depth and
+/// extent, and the common depth, or zero where the depths differ. What the
+/// planes report of themselves does not change.
+fn strictSamplePlanesAsCut(planes: *color.SamplePlanes) void {
+    var depths: [color.max_components]u8 = @splat(0);
+    var widths: [color.max_components]usize = @splat(0);
+    var heights: [color.max_components]usize = @splat(0);
+    var common: u8 = 0;
+    for (0..planes.planes.len) |component| {
+        const depth = planes.componentBitDepth(component) orelse 0;
+        const dimensions = planes.componentDimensions(component) orelse [2]usize{ 0, 0 };
+        depths[component] = depth;
+        widths[component] = dimensions[0];
+        heights[component] = dimensions[1];
+        if (component == 0) common = depth else if (depth != common) common = 0;
+    }
+    planes.bit_depth = common;
+    planes.component_bit_depths = depths;
+    planes.component_widths = widths;
+    planes.component_heights = heights;
 }
 
 /// The planes of every component of a single-tile image, from the planes of
@@ -15860,6 +15892,21 @@ test "a planar window view writes the part its caller keeps as the cut of its wh
                     var expected = try cropStrictSamplePlanesToReferenceRect(gpa, whole, view.header, view.rect, wanted, reduction);
                     defer expected.deinit();
                     try same(expected, part);
+                    // The part is its area's planes: with the layout of a
+                    // cut, it is field for field a cut of itself to that
+                    // area, which a request in one tile no longer makes.
+                    var again = try cropStrictSamplePlanesToReferenceRect(gpa, part, view.header, wanted, wanted, reduction);
+                    defer again.deinit();
+                    var as_cut = part;
+                    strictSamplePlanesAsCut(&as_cut);
+                    try same(part, as_cut);
+                    try std.testing.expectEqual(again.width, as_cut.width);
+                    try std.testing.expectEqual(again.height, as_cut.height);
+                    try std.testing.expectEqual(again.bit_depth, as_cut.bit_depth);
+                    try std.testing.expectEqual(again.component_bit_depths, as_cut.component_bit_depths);
+                    try std.testing.expectEqual(again.component_widths, as_cut.component_widths);
+                    try std.testing.expectEqual(again.component_heights, as_cut.component_heights);
+                    try same(again, as_cut);
                     counts.cut += 1;
                     if (reduction != 0) counts.cut_reduced += 1;
                     if (headerHasComponentSubsampling(view.header)) counts.cut_sampled += 1;
@@ -25547,10 +25594,13 @@ const StrictPlanarCrop = struct {
     }
 };
 
-/// Decoded planes and the area of the reference grid they cover.
+/// Decoded planes and the area of the reference grid they cover. `cut`
+/// where the decode wrote that area alone, as the part its caller keeps
+/// (`StrictPlanarCrop`).
 const StrictRegionPlanes = struct {
     planes: color.SamplePlanes,
     rect: tile_grid.Rect,
+    cut: bool = false,
 };
 
 /// `decodeStrictRpclImageRegionFromBlockCatalog` for the decodes that return
@@ -25586,7 +25636,7 @@ fn decodeStrictPlanarRegionFromBlockCatalog(
             if (crop) |*part| part else null,
         );
         if (crop) |part| {
-            if (part.applied) return .{ .planes = planes, .rect = part.rect };
+            if (part.applied) return .{ .planes = planes, .rect = part.rect, .cut = true };
         }
         return .{ .planes = planes, .rect = view.rect };
     }

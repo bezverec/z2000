@@ -502,8 +502,10 @@ pixels alone through the inverse component transform or the level shift,
 after the reversible and the irreversible synthesis alike
 (`color.inverseRctWindowSaturated`, `inverseNoTransformWindowSaturated`,
 `inverseIctWindow`, `inverseNoTransformFloatWindow`, each over the row
-kernel its whole-plane form uses). A request in one tile returns the image a
-decode cut so; one across tiles copies each tile's part into its raster.
+kernel its whole-plane form uses). A request in one tile returns the image
+or the planes a decode cut so (the planes with the layout fields of a cut,
+`strictSamplePlanesAsCut`, and only where every component was decoded); one
+across tiles copies each tile's part into its raster or planes.
 
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
