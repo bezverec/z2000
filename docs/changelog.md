@@ -5,6 +5,103 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Request For Interleaved RGB Writes Its Window's Samples Alone (0.3.0 line)
+
+- With the entry below a planar request writes only its window's
+  samples. A request for interleaved RGB (`decodeRgb` on an opened
+  codestream, the one call with a region, `decode-temp-jp2 --region`)
+  still put every pixel of the window view through the inverse
+  component transform into an image its caller then cut: 160 by 160
+  pixels for a 64-square region, 0.05 of 0.20 ms of the reversible
+  request, 0.16 of 0.65 of the 9/7 one, and 0.47 of 0.90 of a 9/7 one
+  without a component transform, whose loop rounded one sample at a
+  time.
+- The interleaved decode now takes the part of its planes the caller
+  keeps, as the planar one does (`StrictPlanarCrop`, here one part of
+  three planes of one extent), and
+  `decodeStrictRpclImageRegionFromBlockCatalog` asks for the region's
+  part of a view. `strictCroppedImage` writes that part alone, after
+  the reversible transform (the inverse RCT or the level shift) and
+  after the irreversible one (the inverse ICT or the level shift), at
+  the full resolution and at reduced ones, on one thread and on
+  several; no decode that a view reaches leaves its image whole. A
+  request in one tile then returns that image, where it made a copy of
+  it: the image is the region's already. A request across tiles copies
+  each tile's part into its raster as before.
+- The four inverses that write interleaved samples have window forms
+  (`src/color.zig`: `inverseRctWindowSaturated`,
+  `inverseNoTransformWindowSaturated`, `inverseIctWindow`,
+  `inverseNoTransformFloatWindow`: the pixels that start three planes,
+  in rows a stride apart, in row bands on the request's threads) over
+  one row kernel each, which the whole-plane forms now use too. The
+  9/7 decode without a component transform rounds and clamps in vector
+  lanes there, as the inverse ICT did: its whole-image decode wrote a
+  sample at a time. The integer sums wrap, in the lanes and after them
+  alike, so a pixel's samples do not depend on where in a row it lies.
+- The same answers. One program built before and after this entry
+  decodes each request as interleaved RGB by the one call and twice by
+  an opened codestream, and as planes by the one call, and writes the
+  extents and a hash of the samples, or the error: the 220 files as
+  before (219 hold a codestream the JP2 reader gives), 11,826
+  requests, 8,524 decodes and 38,564 refusals; twelve damaged copies
+  of each, 134,568 requests of 2,492 codestreams, 66,026 decodes and
+  392,650 refusals; and eleven 3539x5120 images, 594 requests and
+  1,081 decodes. The two builds' output is the same file in each case.
+  The command line (`decode-temp-jp2`, `j2k-to-zraw`, `j2k-to-pgx`
+  with nine sets of options over the 220 files) gives the same output
+  and errors in all 5,058 runs. A test checks the four window forms
+  against the scalar arithmetic and against the whole-plane forms for
+  400 random windows (strides wider than the window, offsets, every
+  bit depth, extremes that overflow, NaN and infinities, and windows
+  that several threads share); another decodes the window views of 22
+  fixtures' tiles whole and with the part asked for, and finds the
+  part to be the cut of the whole image in all 283 cases (146 after an
+  inverse RCT, 64 after the level shift alone, 62 after an inverse
+  ICT, 11 of a 9/7 tile without a component transform; 66 at a reduced
+  resolution, 137 on three threads). `kakadu-97-no-mct-rgb.j2c` is new
+  for the last kind: `kdu_compress -i
+  src/testdata/kakadu-97-native-multitile-source.ppm -o
+  src/testdata/kakadu-97-no-mct-rgb.j2c Creversible=no Cycc=no
+  Clevels=3 Corder=RPCL Cblk={16,16} -rate 12` (Kakadu 8.4.1), which
+  z2000 decodes to within 1 of `kdu_expand` in every sample.
+- Requests for interleaved RGB on 3539x5120 images, the entry below
+  against this one, in ms: the best single request of five interleaved
+  runs, the window asked again.
+
+  | file | window, reduction | one thread | four threads |
+  |---|---|---|---|
+  | 5/3 HT, one tile | 64, 0 | 0.201 to 0.158 | 0.230 to 0.177 |
+  | 5/3 HT, one tile | 256, 0 | 0.699 to 0.554 | 0.605 to 0.505 |
+  | 5/3 HT, one tile | 512, 2 | 0.214 to 0.174 | 0.229 to 0.200 |
+  | 5/3 HT, one tile | 16, 3 | 0.011 to 0.012 | 0.061 to 0.058 |
+  | 9/7 HT, one tile | 64, 0 | 0.650 to 0.513 | 0.592 to 0.525 |
+  | 9/7 HT, one tile | 256, 0 | 1.785 to 1.447 | 1.159 to 1.013 |
+  | 9/7 HT, one tile | 512, 2 | 0.429 to 0.384 | 0.522 to 0.478 |
+  | 5/3, one tile | 64, 0 | 0.197 to 0.152 | 0.223 to 0.194 |
+  | 9/7, one tile | 64, 0 | 0.646 to 0.527 | 0.671 to 0.579 |
+  | 5/3, 1024-sample tiles | 64, 0 | 0.291 to 0.236 | 0.394 to 0.350 |
+  | 9/7 HT, 512-sample tiles | 64, 0 | 0.988 to 0.786 | 1.399 to 1.222 |
+  | 9/7, 256-sample tiles | 64, 0 | 0.992 to 0.818 | 1.601 to 1.327 |
+  | 5/3, no component transform | 64, 0 | 0.201 to 0.161 | 0.225 to 0.182 |
+  | 9/7, no component transform | 64, 0 | 0.904 to 0.517 | 0.743 to 0.527 |
+  | 9/7, no component transform, the whole image | | 501 to 423 | 142 to 129 |
+
+- The stage that writes the samples takes 0.003 ms of the 64-square
+  reversible request where it took 0.050, 0.005 where 0.155 (9/7), and
+  0.006 where 0.47 (9/7 without a component transform); of a
+  256-square one 0.10 where 0.17 and 0.13 where 0.44, most of it the
+  first touch of the image's 384 KiB. The whole 9/7 image without a
+  component transform spends 29 ms there where it spent 117. The other
+  whole images decode as before: of a pair of runs the second is the
+  slower by more than the builds differ, in either order. A window as
+  small as its view (16 samples at reduction 3) had nothing to cut,
+  and the planar and native requests are unchanged (0.162 and 0.163
+  ms, 0.342 and 0.347).
+- Not changed: a planar request in one tile still copies the planes
+  its decode has already cut, the native decode writes its 64-bit
+  samples one at a time, and the reversible planar decode of a whole
+  image runs its inverse transform on one thread.
+
 ### A Planar Decode Writes Its Samples In Vector Lanes, And A Window's Alone (0.3.0 line)
 
 - With the two entries below, what a planar request on a window still

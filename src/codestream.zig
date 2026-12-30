@@ -10272,8 +10272,10 @@ fn decodeStrictSingleTileImageMeasured(
 
     if (requested_region) |requested| {
         var decoded = try decodeStrictRpclImageRegionFromBlockCatalog(allocator, header, strict_catalog, options, timings, requested);
-        defer decoded.image.deinit();
         recordStrictSingleTileDecodeWindow(timings);
+        // A decode that wrote the region alone has nothing to cut.
+        if (std.meta.eql(decoded.rect, requested)) return decoded.image;
+        defer decoded.image.deinit();
         return cropStrictRgbImageToReferenceRect(
             allocator,
             decoded.image,
@@ -10289,6 +10291,7 @@ fn decodeStrictSingleTileImageMeasured(
         options,
         timings,
         options.rgb8_raster,
+        null,
     );
 }
 
@@ -15920,6 +15923,189 @@ test "a planar window view writes the part its caller keeps as the cut of its wh
     try std.testing.expect(counts.whole_planes > 8 and counts.no_part > 15 and counts.no_view > 100);
 }
 
+test "an interleaved window view writes the part its caller keeps as the cut of its whole image" {
+    const allocator = std.testing.allocator;
+    const Counts = struct {
+        cut: usize = 0,
+        cut_rct: usize = 0,
+        cut_shifted: usize = 0,
+        cut_ict: usize = 0,
+        cut_float: usize = 0,
+        cut_reduced: usize = 0,
+        cut_threads: usize = 0,
+        whole_image: usize = 0,
+        no_view: usize = 0,
+        no_part: usize = 0,
+        refused: usize = 0,
+    };
+    const Check = struct {
+        fn same(expected: image.RgbImage, actual: image.RgbImage) !void {
+            try std.testing.expectEqual(expected.width, actual.width);
+            try std.testing.expectEqual(expected.height, actual.height);
+            try std.testing.expectEqual(expected.bit_depth, actual.bit_depth);
+            try std.testing.expectEqualSlices(u16, expected.samples, actual.samples);
+        }
+
+        /// One tile of an opened codestream, with requests of its own.
+        fn tile(gpa: std.mem.Allocator, header: TemporaryHeader, catalog: StrictPacketCatalog, random: std.Random, counts: *Counts) !void {
+            // What the interleaved decode takes (`checkStrictRgbProfile`).
+            if (header.component_count != 3 or headerHasSignedComponent(header) or
+                headerHasMixedComponentPrecision(header) or headerHasComponentSubsampling(header) or
+                headerHasMixedComponentTransforms(header))
+            {
+                return;
+            }
+            const tile_rect = strictImageReferenceRect(header) catch return;
+            // The irreversible fixtures have few tiles a view applies in.
+            const requests: usize = if (header.transform == .irreversible_9_7) 80 else 12;
+            for (0..requests) |request| {
+                // Small windows: a view has to be half the tile or less.
+                const most_w = @max(1, tile_rect.width() / 8);
+                const most_h = @max(1, tile_rect.height() / 8);
+                const x0 = tile_rect.x0 + random.uintLessThan(u32, tile_rect.width());
+                const y0 = tile_rect.y0 + random.uintLessThan(u32, tile_rect.height());
+                const region = tile_grid.Rect{
+                    .x0 = x0,
+                    .y0 = y0,
+                    .x1 = @min(tile_rect.x1, x0 + 1 + random.uintLessThan(u32, most_w)),
+                    .y1 = @min(tile_rect.y1, y0 + 1 + random.uintLessThan(u32, most_h)),
+                };
+                const reduction: u8 = if (request % 2 == 0) 0 else random.uintLessThan(u8, header.levels +| 1);
+                const options = DecodeOptions{
+                    .resolution_reduction = reduction,
+                    .threads = if (random.boolean()) 1 else 3,
+                };
+
+                var audit = StrictPacketHeaderAudit{};
+                var assemblies = assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, 0, true, region, &audit, 1, false) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                defer assemblies.deinit();
+                const build = strictPacketBlockCatalogFromAssembliesForFrame(gpa, assemblies.assemblies[0..assemblies.initialized], null, 1) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                var block_catalog = build.catalog;
+                defer block_catalog.deinit();
+                if (block_catalog.component_count != header.component_count) continue;
+                restrictStrictPacketBlockCatalogToRegion(
+                    &block_catalog,
+                    header,
+                    header.levels,
+                    null,
+                    reduction,
+                    region,
+                    header.component_xrsiz[0..header.component_count],
+                    header.component_yrsiz[0..header.component_count],
+                ) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                compactStrictPacketBlockCatalogForReduction(&block_catalog, header.levels, reduction, null) catch {
+                    counts.refused += 1;
+                    continue;
+                };
+                var view = (try StrictWindowView.init(gpa, header, block_catalog, reduction, region)) orelse {
+                    counts.no_view += 1;
+                    continue;
+                };
+                defer view.deinit();
+                const wanted = referenceRectIntersection(view.rect, region) orelse return error.TestUnexpectedResult;
+                var crop = StrictPlanarCrop.init(view.header, view.rect, wanted, reduction) orelse {
+                    counts.no_part += 1;
+                    continue;
+                };
+                try std.testing.expectEqual(wanted, crop.rect);
+                try std.testing.expect(wanted.width() * wanted.height() < view.rect.width() * view.rect.height());
+
+                var whole = decodeStrictRpclImageFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, null, null, null) catch |err| {
+                    try std.testing.expectError(err, decodeStrictRpclImageFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, null, null, &crop));
+                    counts.refused += 1;
+                    continue;
+                };
+                defer whole.deinit();
+                crop.applied = false;
+                var part = try decodeStrictRpclImageFromBlockCatalogMeasured(gpa, view.header, view.catalog, options, null, null, &crop);
+                defer part.deinit();
+                if (!crop.applied) {
+                    // A decode that does not cut gives its image whole.
+                    try same(whole, part);
+                    counts.whole_image += 1;
+                    continue;
+                }
+                var expected = try cropStrictRgbImageToReferenceRect(gpa, whole, view.rect, wanted, reduction);
+                defer expected.deinit();
+                try same(expected, part);
+                // The part is its area's image: a cut of it to that area
+                // is a copy.
+                var again = try cropStrictRgbImageToReferenceRect(gpa, part, wanted, wanted, reduction);
+                defer again.deinit();
+                try same(part, again);
+                counts.cut += 1;
+                if (reduction != 0) counts.cut_reduced += 1;
+                if (options.threads > 1) counts.cut_threads += 1;
+                if (view.header.transform == .irreversible_9_7) {
+                    if (view.header.mct != .none) counts.cut_ict += 1 else counts.cut_float += 1;
+                } else {
+                    if (view.header.mct != .none) counts.cut_rct += 1 else counts.cut_shifted += 1;
+                }
+            }
+        }
+    };
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/fuzz-ht-53-failed-block.j2c"),
+        @embedFile("testdata/kakadu-12bit-rgb-rct-tiles.jp2"),
+        @embedFile("testdata/kakadu-rate-truncated-rct.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-rct.j2c"),
+        @embedFile("testdata/kakadu-reduced-edge-column-rct.j2c"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/openjpeg-imf2kr-rgb12.j2k"),
+        @embedFile("testdata/kakadu-tile-cod-pcrl.j2c"),
+        @embedFile("testdata/kakadu-reduced-edge-column.j2c"),
+        @embedFile("testdata/kakadu-multitile-coc-pcrl.j2c"),
+        @embedFile("testdata/kakadu-qcd-shallow-component.j2c"),
+        @embedFile("testdata/kakadu-coc-block-clamping.j2c"),
+        @embedFile("testdata/kakadu-partial-qcc-ict.jp2"),
+        @embedFile("testdata/kakadu-broadcast-rgb12.j2c"),
+        @embedFile("testdata/kakadu-roi-ict-tiles.jp2"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/openjpeg-cinema2k-rgb12.j2k"),
+        @embedFile("testdata/kakadu-restart-truncated-97.j2c"),
+        @embedFile("testdata/kakadu-97-native-multitile.j2c"),
+        @embedFile("testdata/kakadu-tile-qcd-qcc-97.j2c"),
+        @embedFile("testdata/kakadu-97-no-mct-rgb.j2c"),
+    };
+    var prng = std.Random.DefaultPrng.init(0x7267_6221);
+    const random = prng.random();
+    var counts = Counts{};
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        var opened = try OpenedCodestream.open(allocator, fixture[soc..]);
+        defer opened.deinit();
+        switch (opened.state) {
+            .one_call => {},
+            .single_tile => |single| try Check.tile(allocator, single.header, single.catalog, random, &counts),
+            .tiles => |tiles| {
+                for (tiles.catalogs, 0..) |kept, tile_index| {
+                    const catalog = kept orelse continue;
+                    const tile = tiles.context.grid.tile(@intCast(tile_index)) catch continue;
+                    const tile_header = tiles.context.tileHeaderWith(allocator, tiles.header, tile) catch continue;
+                    try Check.tile(allocator, tile_header, catalog, random, &counts);
+                }
+            },
+        }
+    }
+    // Parts must be common after each of the four inverses, at reduced
+    // resolutions and on several threads; and there must be regions a view
+    // does not apply to, and ones no part is made for.
+    try std.testing.expect(counts.cut > 200 and counts.cut_rct > 100 and counts.cut_shifted > 40);
+    try std.testing.expect(counts.cut_ict > 40 and counts.cut_float > 6);
+    try std.testing.expect(counts.cut_reduced > 40 and counts.cut_threads > 90);
+    try std.testing.expect(counts.no_part > 30 and counts.no_view > 1000);
+}
+
 test "a block grid holds every block as a cell and marks what the tests of one block take" {
     const allocator = std.testing.allocator;
     const fixtures = [_][]const u8{
@@ -17287,7 +17473,7 @@ fn decodeStrictRpclImageFromBlockCatalog(
     catalog: StrictPacketBlockCatalog,
     options: DecodeOptions,
 ) !image.RgbImage {
-    return decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, null, null);
+    return decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, null, null, null);
 }
 
 /// The inverse 5/3 of a reduced decode's compact planes
@@ -17346,6 +17532,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
     options: DecodeOptions,
     timings: ?*DecodeTimings,
     rgb8: ?*Rgb8Raster,
+    crop: ?*StrictPlanarCrop,
 ) !image.RgbImage {
     if (headerHasMixedComponentTransforms(header)) return CodestreamError.UnsupportedPayload;
     const plan = temporaryPacketPlan(header);
@@ -17443,7 +17630,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
         }
         try wavelet.inverse97Parallel(std.heap.smp_allocator, tail_planes, first.width, first.height, first.levels, first.x0, first.y0, options.threads);
         if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
-        return reconstruction.finish(allocator, header, options.threads, 0, timings, rgb8);
+        return reconstruction.finish(allocator, header, options.threads, 0, timings, rgb8, crop);
     }
     if (header.transform == .irreversible_9_7) {
         return decodeIrreversibleImageFromQuantizedPlanesMeasured(
@@ -17455,6 +17642,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             timings,
             catalog,
             rgb8,
+            crop,
         );
     }
 
@@ -17506,10 +17694,68 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             return rgb8ImageShell(allocator, header);
         }
     }
+    if (rgb8 == null) {
+        if (try strictCroppedImage(i32, allocator, crop, strict_planes.planes, strict_planes.width, strict_planes.height, strict_planes.bit_depth, header.mct != .none, options.threads)) |cut| {
+            return cut;
+        }
+    }
     return if (header.mct == .none)
         color.inverseNoTransformSaturated(allocator, strict_planes)
     else
         color.inverseRctSaturatedThreaded(allocator, strict_planes, options.threads);
+}
+
+/// The image of the part `crop` asks for of three planes, `width` by
+/// `height` each: the inverse component transform of `Source` with
+/// `transform`, else the level shift, of that part's samples alone, as the
+/// cut of the whole planes' image (`cropStrictRgbImageToReferenceRect`).
+/// Sets `crop.applied`. Null with no crop, or one that is not a part of
+/// such planes: the caller writes the whole image then.
+fn strictCroppedImage(
+    comptime Source: type,
+    allocator: std.mem.Allocator,
+    crop: ?*StrictPlanarCrop,
+    planes: []const []Source,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    transform: bool,
+    threads: usize,
+) !?image.RgbImage {
+    const part = crop orelse return null;
+    if (planes.len != 3 or !part.ofThree(width, height)) return null;
+    const plane_samples = std.math.mul(usize, width, height) catch return null;
+    for (planes) |plane| {
+        if (plane.len != plane_samples) return null;
+    }
+    const part_width = part.widths[0];
+    const part_height = part.heights[0];
+    const sample_count = try std.math.mul(usize, try std.math.mul(usize, part_width, part_height), 3);
+    const samples = try allocator.alloc(u16, sample_count);
+    errdefer allocator.free(samples);
+    const first = part.offset(0);
+    const sources = [3][]const Source{ planes[0][first..], planes[1][first..], planes[2][first..] };
+    if (Source == i32) {
+        if (transform) {
+            try color.inverseRctWindowSaturated(&sources, width, part_width, part_height, bit_depth, samples, threads);
+        } else {
+            try color.inverseNoTransformWindowSaturated(&sources, width, part_width, part_height, bit_depth, samples, threads);
+        }
+    } else {
+        if (transform) {
+            try color.inverseIctWindow(&sources, width, part_width, part_height, bit_depth, samples, threads);
+        } else {
+            try color.inverseNoTransformFloatWindow(&sources, width, part_width, part_height, bit_depth, samples, threads);
+        }
+    }
+    part.applied = true;
+    return .{
+        .allocator = allocator,
+        .width = part_width,
+        .height = part_height,
+        .bit_depth = bit_depth,
+        .samples = samples,
+    };
 }
 
 /// Rows per band of `finishStrictRgb8InBands`.
@@ -21459,7 +21705,7 @@ fn decodeStrictMultiTileImageToSinkWithContext(
             try decodeStrictRpclImageRegionFromBlockCatalog(allocator, tile_header, block_catalog, options, timings, requested)
         else
             .{
-                .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, tile_header, block_catalog, options, timings, null),
+                .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, tile_header, block_catalog, options, timings, null, null),
                 .rect = tile.rect,
             };
         defer tile_decoded.image.deinit();
@@ -21610,7 +21856,7 @@ fn decodeIrreversibleImageFromQuantizedPlanes(
     header: TemporaryHeader,
     quantized: color.RctPlanes,
 ) !image.RgbImage {
-    return decodeIrreversibleImageFromQuantizedPlanesMeasured(allocator, header, quantized, 1, 0, null, null, null);
+    return decodeIrreversibleImageFromQuantizedPlanesMeasured(allocator, header, quantized, 1, 0, null, null, null, null);
 }
 
 const IrreversibleInversePlaneJob = struct {
@@ -21929,6 +22175,7 @@ fn decodeIrreversibleImageFromQuantizedPlanesMeasured(
     timings: ?*DecodeTimings,
     catalog: ?StrictPacketBlockCatalog,
     rgb8: ?*Rgb8Raster,
+    crop: ?*StrictPlanarCrop,
 ) !image.RgbImage {
     if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
     if (quantized.planes.len != 3) return CodestreamError.InvalidCodestream;
@@ -21949,7 +22196,7 @@ fn decodeIrreversibleImageFromQuantizedPlanesMeasured(
     // intra-plane inverse was bit-exact but regressed the maintained t16 gate.
     try runComponentJobs(IrreversibleInversePlaneJob, allocator, reconstruction.jobs[0..], componentThreadCountFor(thread_count), irreversibleInversePlaneWorker);
     if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);
-    return reconstruction.finish(allocator, header, thread_count, resolution_reduction, timings, rgb8);
+    return reconstruction.finish(allocator, header, thread_count, resolution_reduction, timings, rgb8, crop);
 }
 
 /// The irreversible back end's state besides the quantized planes: band
@@ -22108,7 +22355,9 @@ const IrreversibleReconstruction = struct {
         }
     }
 
-    /// Checks every job's output shape and undoes ICT or the level shift.
+    /// Checks every job's output shape and undoes ICT or the level shift:
+    /// of the part `crop` asks for alone where the planes are the ones it
+    /// is of (`strictCroppedImage`).
     fn finish(
         self: *IrreversibleReconstruction,
         allocator: std.mem.Allocator,
@@ -22117,6 +22366,7 @@ const IrreversibleReconstruction = struct {
         resolution_reduction: u8,
         timings: ?*DecodeTimings,
         rgb8: ?*Rgb8Raster,
+        crop: ?*StrictPlanarCrop,
     ) !image.RgbImage {
         try self.checkShapes(header, resolution_reduction);
         const decoded_width = try reducedGridLength(header.reference_x0, header.width, resolution_reduction);
@@ -22125,6 +22375,13 @@ const IrreversibleReconstruction = struct {
         const color_start = monotonicNs();
         defer {
             if (timings) |t| t.color_transform_ns += elapsedNs(color_start);
+        }
+        // Reduced planes are compact (`initPlanes`), so either way the
+        // planes are the decoded resolution's.
+        if (rgb8 == null and self.reconstructed.width == decoded_width and self.reconstructed.height == decoded_height) {
+            if (try strictCroppedImage(f32, allocator, crop, self.reconstructed.planes, decoded_width, decoded_height, self.reconstructed.bit_depth, header.mct != .none, thread_count)) |cut| {
+                return cut;
+            }
         }
         if (resolution_reduction == 0) {
             if (rgb8) |raster| {
@@ -25119,15 +25376,30 @@ fn decodeStrictRpclImageRegionFromBlockCatalog(
             var view = found;
             defer view.deinit();
             try validateStrictBlockCatalogForWindowView(allocator, header, catalog, options);
-            return .{
-                .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, view.header, view.catalog, options, timings, null),
-                .rect = view.rect,
-            };
+            // As the planar decode: only the region's samples leave the
+            // decode where it can cut them.
+            var crop: ?StrictPlanarCrop = if (referenceRectIntersection(view.rect, requested)) |wanted|
+                StrictPlanarCrop.init(view.header, view.rect, wanted, options.resolution_reduction)
+            else
+                null;
+            const decoded = try decodeStrictRpclImageFromBlockCatalogMeasured(
+                allocator,
+                view.header,
+                view.catalog,
+                options,
+                timings,
+                null,
+                if (crop) |*part| part else null,
+            );
+            if (crop) |part| {
+                if (part.applied) return .{ .image = decoded, .rect = part.rect };
+            }
+            return .{ .image = decoded, .rect = view.rect };
         }
     }
     if (catalog.partial) return CodestreamError.InvalidCodestream;
     return .{
-        .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null),
+        .image = try decodeStrictRpclImageFromBlockCatalogMeasured(allocator, header, catalog, options, timings, null, null),
         .rect = try strictImageReferenceRect(header),
     };
 }
@@ -25154,13 +25426,14 @@ fn strictNativeWindowView(
     return view;
 }
 
-/// The part of a planar decode's planes that its caller keeps: an area of
-/// the reference grid inside the one the planes cover. A decode that takes
-/// one writes the samples of that part alone, each plane the component's
-/// part of the area by ceiling division, as
+/// The part of a decode's planes that its caller keeps: an area of the
+/// reference grid inside the one the planes cover. A decode that takes one
+/// writes the samples of that part alone, each plane the component's part
+/// of the area by ceiling division, as
 /// `cropStrictSamplePlanesToReferenceRect` would cut it from the whole
-/// planes, and sets `applied`; a decode that does not leaves its planes
-/// whole.
+/// planes (and `cropStrictRgbImageToReferenceRect` from the image of three
+/// planes of one extent), and sets `applied`; a decode that does not leaves
+/// its planes whole.
 const StrictPlanarCrop = struct {
     rect: tile_grid.Rect,
     /// The carrier's extent: the area's on the reduced reference grid.
@@ -25259,6 +25532,13 @@ const StrictPlanarCrop = struct {
             }
         }
         return true;
+    }
+
+    /// Whether this is one part of three planes, `width` by `height` each.
+    fn ofThree(self: *const StrictPlanarCrop, width: usize, height: usize) bool {
+        return self.count == 3 and self.shared(0, 3) and
+            self.source_widths[0] == width and self.source_heights[0] == height and
+            self.width == self.widths[0] and self.height == self.heights[0];
     }
 
     /// Where a component's part starts in its plane.

@@ -496,6 +496,15 @@ the decode's threads, a band for each 65,536 samples; the lanes hold what
 the scalar forms give, the float sums in the scalar order and the integer
 sums wrapping.
 
+The interleaved RGB decode takes the same part, of three planes of one
+extent (`StrictPlanarCrop.ofThree`): `strictCroppedImage` puts the part's
+pixels alone through the inverse component transform or the level shift,
+after the reversible and the irreversible synthesis alike
+(`color.inverseRctWindowSaturated`, `inverseNoTransformWindowSaturated`,
+`inverseIctWindow`, `inverseNoTransformFloatWindow`, each over the row
+kernel its whole-plane form uses). A request in one tile returns the image a
+decode cut so; one across tiles copies each tile's part into its raster.
+
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
 `floor(reference/XRsiz)`, which for a subsampled component sits one sample

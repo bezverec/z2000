@@ -1400,11 +1400,18 @@ What is left, in the order of expected gain:
   the 64-square planar request asked again takes 0.054 ms
   where it took 0.074 (gray HT), 0.162 where 0.234 (RGB HT), and 0.44
   where 0.60 (gray 9/7 in 256-sample tiles), and a whole gray HT image
-  on eight threads 68 ms where 76. What is left of such a request is
-  the view, the copy of the decoded blocks, and the transform; a
-  request for interleaved RGB still writes its whole view (0.054 of
-  0.20 ms), and the reversible planar decode of a whole image runs its
-  inverse transform on one thread (36 of 68 ms).
+  on eight threads 68 ms where 76. A request for interleaved RGB does
+  the same (`strictCroppedImage`, the window forms of the four
+  inverses in `color`), and in one tile returns the image its decode
+  cut instead of a copy: the 64-square request asked again takes 0.158
+  ms where it took 0.201 (5/3 HT), 0.513 where 0.650 (9/7 HT), and
+  0.517 where 0.904 (9/7 without a component transform), a 256-square
+  one 0.554 where 0.699. What is left of such a request is the view,
+  the copy of the decoded blocks, the transform, and the first touch
+  of a large window's output; a planar request in one tile still
+  copies planes its decode has already cut, the native decode writes
+  its samples one at a time, and the reversible planar decode of a
+  whole image runs its inverse transform on one thread (36 of 68 ms).
   The planar and native
   decodes have the
   opened form since
