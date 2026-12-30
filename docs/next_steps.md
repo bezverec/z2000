@@ -1354,9 +1354,26 @@ What is left, in the order of expected gain:
   samples are slower on four threads than on one (a 512-square window
   at reduction 2 over them, 5.8 against 2.5 ms), which has not been
   looked into. Past it a small request is Tier-1 of whole
-  code-blocks: a 16-square window at reduction 3 of a lossless tile
-  decodes 2.7 ms of blocks, which only a cache of decoded code-blocks
-  across requests would spare a viewer that pans. The planar and native
+  code-blocks, and since 2026-12-30 an opened codestream keeps the
+  code-blocks its requests decode, in memory allocated at `open`
+  (`OpenOptions.decoded_block_bytes`, 32 MiB by default, one to four
+  bytes a sample, the oldest written over): a request that needs a
+  block again takes its samples. On the 3539x5120 images a 64-square
+  window at full resolution asked again takes 0.21 ms where it took
+  0.87 (gray HT), 0.59 where 2.73 (RGB HT), 0.92 where 17.5 (gray
+  Part 1), and 3.5 where 38.3 (RGB 9/7 Part 1); moved four samples at
+  a time it finds 94 to 98% of its blocks (0.67 to 0.25, 2.04 to 0.64,
+  11.2 to 1.5, and 36.7 to 5.6 ms a request), at random places of the
+  image 30 to 68% (0.57 to 0.36, 2.11 to 1.12, 9.9 to 6.9, and 22.5
+  to 17.1 ms). The request that decodes a block first pays for the
+  copy and for the page faults of memory not written before: 8 to 22%
+  of the first request after `open` on HT images, under 2% on Part 1
+  ones. What a request that finds everything still pays is the catalog
+  stage above (0.17 of 0.21 ms), the copy out, and the transform; on
+  four threads the gain on HT is smaller for the same reason. The
+  32- and 64-bit decodes do not share blocks, the blocks written over
+  are the oldest and not the least used, and the one call keeps
+  nothing. The planar and native
   decodes have the
   opened form since
   2026-12-28 (`decodePlanar`, `decodeNative`: a 512-square window at

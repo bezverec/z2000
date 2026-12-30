@@ -861,15 +861,39 @@ Primary public functions:
   first tile on, in what the catalogs leave. What was not kept of a tile
   is derived again at each request that selects it, and the answers are
   the same. `opened.keptTileBytes()` says how much is held. A codestream
-  that is one tile keeps both whatever the limit. A damaged codestream is
+  that is one tile keeps both whatever the limit.
+  An opened codestream also keeps the code-blocks its requests decode: a
+  request that needs a code-block an earlier one decoded, with the same
+  coding passes, takes its samples instead of decoding it again, and
+  Tier-1 is most of what a small request costs. Requests near one another
+  share most of their code-blocks, and every request shares those of the
+  coarse resolutions, so a viewer that pans or zooms decodes few blocks
+  twice. `.decoded_block_bytes = n` in the open options bounds the memory;
+  the default is `OpenedCodestream.default_decoded_block_bytes`, 32 MiB,
+  and an image all of whose samples fit in less takes less (five bytes a
+  sample and 128 KiB). The memory is allocated by `open` and never grows;
+  when it is full the blocks kept longest are written over. A block is
+  kept in one, two, or four bytes a sample, the fewest its samples fit in.
+  A request whose output would not fit in the memory at four bytes a
+  sample (a whole large image) decodes without it, and zero keeps
+  nothing. The answers are the same with any limit;
+  `opened.decodedBlockBytes()` says how much is held,
+  `opened.decodedBlockCounts()` how many blocks requests found, did not
+  find, and kept, and a profiled request counts the blocks it did not
+  decode in `DecodeTimings.t1_cached_blocks`. A block a request decodes
+  for the first time is copied into the memory, which costs about a
+  tenth of an HT block's decode while the memory has not been written
+  before, less after, and nothing measurable of a Part 1 block's.
+  A damaged codestream is
   refused by `open`, as is one the native decode's reader does not take;
   an image that one decode does not take (a grayscale image for
   `decodeRgb`, a signed one for `decodePlanar`) opens and is refused by
   that decode at the request. `bytes` is
   borrowed: it must outlive the opened codestream and not change. Requests
-  change nothing of an opened codestream that an answer depends on (the
-  one thing they leave is the coverage answer above, the same whichever
-  request finds it, set atomically), so threads may share one, each with
+  change nothing of an opened codestream that an answer depends on (they
+  leave the coverage answer above, the same whichever request finds it,
+  set atomically, and the decoded code-blocks, copied in and out under a
+  lock), so threads may share one, each with
   its own or a thread-safe allocator. For a JP2 or JPH file, open
   `jp2.extractCodestream(allocator, file)`. A stream with the private BP8
   sidecar is decoded, and checked, per request as by the one call

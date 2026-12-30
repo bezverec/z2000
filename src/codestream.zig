@@ -2,6 +2,7 @@ const std = @import("std");
 const worker_pool = @import("worker_pool.zig");
 const builtin = @import("builtin");
 const bitplane = @import("bitplane.zig");
+const block_cache = @import("block_cache.zig");
 const color = @import("color.zig");
 const ebcot = @import("ebcot.zig");
 const entropy = @import("entropy.zig");
@@ -709,6 +710,9 @@ pub const DecodeTimings = struct {
     packet_catalog_payload_bytes_discarded: u64 = 0,
     t1_skipped_blocks: u64 = 0,
     t1_skipped_payload_bytes: u64 = 0,
+    /// Code-blocks an `OpenedCodestream` had decoded for an earlier request
+    /// and did not decode again; `t1_pass_stats` does not count their passes.
+    t1_cached_blocks: u64 = 0,
     tiles_total: u64 = 0,
     tiles_decoded: u64 = 0,
     tiles_skipped: u64 = 0,
@@ -726,12 +730,14 @@ pub const DecodeTimings = struct {
         self.block_worker_payload_max = @max(self.block_worker_payload_max, stats.payload_bytes);
         self.t1_skipped_blocks += stats.skipped_blocks;
         self.t1_skipped_payload_bytes += stats.skipped_payload_bytes;
+        self.t1_cached_blocks += stats.cached_blocks;
     }
 };
 
 const StrictBlockWorkerStats = struct {
     ns: u64 = 0,
     blocks: u64 = 0,
+    cached_blocks: u64 = 0,
     payload_bytes: u64 = 0,
     skipped_blocks: u64 = 0,
     skipped_payload_bytes: u64 = 0,
@@ -3866,6 +3872,10 @@ pub const StrictPacketCatalog = struct {
     /// keeps them (`OpenedCodestream`): what a walk over the packets would
     /// otherwise derive from the tile's header first. Borrowed.
     geometries: ?*const StrictComponentGeometrySet = null,
+    /// The decoded code-blocks an `OpenedCodestream` keeps, for a request
+    /// it lends them to, and which of its tiles this is. Borrowed.
+    decoded_blocks: ?*block_cache.Cache = null,
+    tile_index: u32 = 0,
 
     pub fn deinit(self: *StrictPacketCatalog) void {
         if (self.entries.len > 0) self.allocator.free(self.entries);
@@ -3981,6 +3991,15 @@ pub const StrictPacketBlock = struct {
     coded_height: u16 = 0,
     clip_x: u16 = 0,
     clip_y: u16 = 0,
+    /// Which code-block of its tile this is, wherever a catalog lists it:
+    /// its component in the tile, and its index among the code-blocks of
+    /// that tile-component (`StrictComponentGeometry.blocks`). What an
+    /// `OpenedCodestream` keeps of its samples is kept by these
+    /// (`StrictCachedBlock`). `no_source`: not known.
+    source_index: u32 = no_source,
+    source_component: u16 = 0,
+
+    pub const no_source = std.math.maxInt(u32);
 
     fn clipped(self: StrictPacketBlock) bool {
         return self.coded_width != 0;
@@ -4026,6 +4045,17 @@ pub const StrictPacketBlockCatalog = struct {
     /// of all of them (`validateStrictBlockCatalogForWindowView`). Borrowed
     /// from an `OpenedCodestream`, which keeps it.
     tile_geometries: []?*const StrictComponentGeometry = &.{},
+    /// The decoded code-blocks an `OpenedCodestream` lends the request, and
+    /// the tile these blocks are of: a block that is held is not decoded
+    /// again, one that is decoded is kept (`StrictCachedBlock`). Borrowed.
+    decoded_blocks: ?*block_cache.Cache = null,
+    cache_tile: u32 = 0,
+
+    /// Takes what `packets`, the tile's packet catalog, carries of the two.
+    fn lendDecodedBlocks(self: *StrictPacketBlockCatalog, packets: StrictPacketCatalog) void {
+        self.decoded_blocks = packets.decoded_blocks;
+        self.cache_tile = packets.tile_index;
+    }
 
     fn init(allocator: std.mem.Allocator, component_count: u16) !StrictPacketBlockCatalog {
         if (component_count == 0) return CodestreamError.UnsupportedPayload;
@@ -5873,10 +5903,13 @@ fn assembleSingleTileCodestream(
 /// `bytes` is borrowed and must outlive the opened codestream. Requests
 /// change nothing of it that another request's answer depends on, so
 /// several threads may decode from one at a time, each with an allocator of
-/// its own or a thread-safe one. What a request does leave behind is an
-/// answer every request would find the same: whether a kept tile's
-/// code-blocks cover its bands at a reduction
-/// (`StrictComponentGeometry.coverage`), set atomically.
+/// its own or a thread-safe one. What a request does leave behind is what
+/// every request would find the same: whether a kept tile's code-blocks
+/// cover its bands at a reduction (`StrictComponentGeometry.coverage`), set
+/// atomically, and the code-blocks it decoded
+/// (`OpenOptions.decoded_block_bytes`), each copied in and out under a
+/// lock, so that a later request which needs one takes its samples
+/// instead of decoding it again.
 pub const OpenedCodestream = struct {
     bytes: []const u8,
     state: State,
@@ -5885,6 +5918,9 @@ pub const OpenedCodestream = struct {
     /// precision past sixteen bits): what those requests return. Where both
     /// readers take a header they return the same one.
     legacy_refusal: ?LegacyRefusal = null,
+    /// Code-blocks decoded for earlier requests, for later ones
+    /// (`OpenOptions.decoded_block_bytes`). Null where it keeps none.
+    decoded_blocks: ?*block_cache.Cache = null,
 
     const LegacyRefusal = @typeInfo(@typeInfo(@TypeOf(readStrictCodestreamMetadata)).@"fn".return_type.?).error_union.error_set;
 
@@ -5950,15 +5986,48 @@ pub const OpenedCodestream = struct {
         /// same. Zero keeps nothing. Both are always kept of a codestream
         /// that is one tile.
         kept_tile_bytes: usize = default_kept_tile_bytes,
+        /// The most memory `open` takes for the code-blocks requests
+        /// decode: a request that finds a code-block there does not decode
+        /// it again, which is most of what a small request costs. Requests
+        /// near one another share most of their code-blocks, and all share
+        /// those of the coarse resolutions. The memory is taken at `open`
+        /// and never grows, and less is taken for an image that all fits
+        /// in less. When it is full the code-blocks kept longest go first.
+        /// A request whose output, a sample in four bytes, does not fit
+        /// in the memory decodes without it, so that one large decode
+        /// does not push everything out. Zero keeps nothing. What a
+        /// request returns is the same either way.
+        decoded_block_bytes: usize = default_decoded_block_bytes,
     };
 
     pub const default_kept_tile_bytes: usize = 64 << 20;
+    pub const default_decoded_block_bytes: usize = 32 << 20;
+
+    /// How often requests found a code-block already decoded (`hits`), did
+    /// not (`misses`), and kept one they decoded (`stores`, in
+    /// `stored_bytes` of the memory).
+    pub const DecodedBlockCounts = block_cache.Counts;
 
     pub fn open(allocator: std.mem.Allocator, bytes: []const u8) !OpenedCodestream {
         return openWithOptions(allocator, bytes, .{});
     }
 
     pub fn openWithOptions(allocator: std.mem.Allocator, bytes: []const u8, open_options: OpenOptions) !OpenedCodestream {
+        var opened = try openState(allocator, bytes, open_options);
+        errdefer opened.deinit();
+        const header = switch (opened.state) {
+            .one_call => return opened,
+            .single_tile => |single| single.header,
+            .tiles => |tiles| tiles.header,
+        };
+        opened.decoded_blocks = try block_cache.Cache.create(
+            allocator,
+            strictDecodedBlockBudget(header, open_options.decoded_block_bytes),
+        );
+        return opened;
+    }
+
+    fn openState(allocator: std.mem.Allocator, bytes: []const u8, open_options: OpenOptions) !OpenedCodestream {
         if (try temporaryPayloadFromComments(allocator, bytes)) |payload| {
             allocator.free(payload);
             return .{ .bytes = bytes, .state = .one_call };
@@ -6025,6 +6094,7 @@ pub const OpenedCodestream = struct {
     }
 
     pub fn deinit(self: *OpenedCodestream) void {
+        if (self.decoded_blocks) |cache| cache.destroy();
         switch (self.state) {
             .one_call => {},
             .single_tile => |*single| {
@@ -6053,6 +6123,52 @@ pub const OpenedCodestream = struct {
             .tiles => |tiles| tiles.kept_bytes,
             else => 0,
         };
+    }
+
+    /// The memory taken for decoded code-blocks, which
+    /// `OpenOptions.decoded_block_bytes` bounds.
+    pub fn decodedBlockBytes(self: *const OpenedCodestream) usize {
+        return if (self.decoded_blocks) |cache| cache.heldBytes() else 0;
+    }
+
+    pub fn decodedBlockCounts(self: *const OpenedCodestream) DecodedBlockCounts {
+        return if (self.decoded_blocks) |cache| cache.counts() else .{};
+    }
+
+    /// The decoded code-blocks, for a request that may use them: one whose
+    /// output, a sample in four bytes, fits in what is kept. A larger one
+    /// would push out what the small ones around it share, and gains
+    /// little itself.
+    fn lentDecodedBlocks(self: *const OpenedCodestream, header: TemporaryHeader, options: DecodeOptions) ?*block_cache.Cache {
+        const cache = self.decoded_blocks orelse return null;
+        var width: u64 = header.width;
+        var height: u64 = header.height;
+        if (options.reference_region) |region| {
+            width = @min(width, region.width);
+            height = @min(height, region.height);
+        } else if (options.tile_index != null and header.tile_width != 0 and header.tile_height != 0) {
+            width = @min(width, header.tile_width);
+            height = @min(height, header.tile_height);
+        }
+        const shift: u6 = @intCast(@min(options.resolution_reduction, 32));
+        width = (width >> shift) + 1;
+        height = (height >> shift) + 1;
+        const samples = width *| height *| header.component_count;
+        return if (samples *| @sizeOf(i32) <= cache.capacity()) cache else null;
+    }
+
+    /// The one tile's packet catalog as a request takes it.
+    fn requestCatalog(self: *const OpenedCodestream, single: SingleTile, options: DecodeOptions) StrictPacketCatalog {
+        var catalog = single.catalog;
+        catalog.decoded_blocks = self.lentDecodedBlocks(single.header, options);
+        catalog.tile_index = 0;
+        return catalog;
+    }
+
+    fn requestTiles(self: *const OpenedCodestream, tiles: Tiles, options: DecodeOptions) StrictOpenedTiles {
+        var opened = tiles.opened();
+        opened.decoded_blocks = self.lentDecodedBlocks(tiles.header, options);
+        return opened;
     }
 
     /// What `decodeLosslessTemporaryWithOptions` returns for these options.
@@ -6090,7 +6206,7 @@ pub const OpenedCodestream = struct {
             .single_tile => |single| {
                 if (self.legacy_refusal) |refusal| return refusal;
                 try checkStrictRgbProfile(single.header, options);
-                return decodeStrictSingleTileImageMeasured(allocator, self.bytes, single.header, options, timings, single.catalog);
+                return decodeStrictSingleTileImageMeasured(allocator, self.bytes, single.header, options, timings, self.requestCatalog(single, options));
             },
             .tiles => |tiles| {
                 if (self.legacy_refusal) |refusal| return refusal;
@@ -6108,7 +6224,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.opened(),
+                    self.requestTiles(tiles, options),
                     options,
                     timings,
                     &assembling,
@@ -6160,7 +6276,7 @@ pub const OpenedCodestream = struct {
                     options,
                     .output_components,
                     timings,
-                    single.catalog,
+                    self.requestCatalog(single, options),
                 );
             },
             .tiles => |tiles| {
@@ -6173,7 +6289,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.opened(),
+                    self.requestTiles(tiles, options),
                     options,
                     .output_components,
                     timings,
@@ -6197,7 +6313,7 @@ pub const OpenedCodestream = struct {
             .one_call => return decodeLosslessNativeWithOptions(allocator, self.bytes, options, limits),
             .single_tile => |single| {
                 try checkStrictNativeProfile(single.header, options);
-                return decodeStrictSingleTileNative(allocator, self.bytes, single.header, options, limits, single.catalog);
+                return decodeStrictSingleTileNative(allocator, self.bytes, single.header, options, limits, self.requestCatalog(single, options));
             },
             .tiles => |tiles| {
                 try checkStrictNativeProfile(tiles.header, options);
@@ -6208,7 +6324,7 @@ pub const OpenedCodestream = struct {
                     self.bytes,
                     tiles.header,
                     tiles.context,
-                    tiles.opened(),
+                    self.requestTiles(tiles, options),
                     options,
                     limits,
                     &assembling,
@@ -6274,11 +6390,30 @@ fn auditStrictPacketCatalogKeepingGeometry(
 /// not select, whose packet headers `open` read: all a decode would still
 /// find in one of them is that the request asks for more than the tile has,
 /// which these say of every tile at once.
+/// The memory `OpenedCodestream.open` takes for decoded code-blocks: what
+/// the caller allows, or less when every sample of the image fits in less,
+/// four bytes each, with a quarter more for the table and for what the
+/// rings leave unused, and enough besides for the smallest image to have
+/// a ring.
+fn strictDecodedBlockBudget(header: TemporaryHeader, allowed: usize) usize {
+    var samples: u64 = 0;
+    for (0..header.component_count) |component| {
+        const xrsiz: u64 = @max(1, header.component_xrsiz[component]);
+        const yrsiz: u64 = @max(1, header.component_yrsiz[component]);
+        samples +|= ((@as(u64, header.width) + xrsiz - 1) / xrsiz) *| ((@as(u64, header.height) + yrsiz - 1) / yrsiz);
+    }
+    const enough = samples *| 5 +| (128 << 10);
+    return @intCast(@min(@as(u64, allowed), enough));
+}
+
 const StrictOpenedTiles = struct {
     catalogs: []const ?StrictPacketCatalog,
     fewest_levels: u8,
     fewest_native_levels: u8,
     native_profile: bool,
+    /// The decoded code-blocks the opened codestream keeps, when it lends
+    /// them to this request (`OpenedCodestream.lentDecodedBlocks`).
+    decoded_blocks: ?*block_cache.Cache = null,
 };
 
 const StrictCheckedTiles = struct {
@@ -8589,6 +8724,8 @@ const StrictTileComponentSelection = struct {
         errdefer kept_catalog.deinit();
         kept_catalog.payloads_borrowed = source.payloads_borrowed;
         kept_catalog.window_view = source.window_view;
+        kept_catalog.decoded_blocks = source.decoded_blocks;
+        kept_catalog.cache_tile = source.cache_tile;
         kept_catalog.partial = source.partial;
         if (source.tile_geometries.len != 0) {
             if (source.tile_geometries.len != count) return CodestreamError.InvalidCodestream;
@@ -9939,6 +10076,7 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
         threads,
     );
     errdefer build.catalog.deinit();
+    build.catalog.lendDecodedBlocks(catalog);
     if (build.stats.bytes != audit.retained_payload_bytes) return CodestreamError.InvalidCodestream;
     if (timings) |t| {
         t.packet_catalog_payload_bytes_materialized += build.stats.retained_bytes;
@@ -14050,6 +14188,7 @@ fn strictPacketBlockCatalogFromAssembliesChecked(
 /// `start_offset` (the payloads of the blocks before them).
 const StrictCatalogFillJob = struct {
     assembly: *StrictComponentAssembly,
+    component: u16,
     dest_blocks: []StrictPacketBlock,
     payloads: []u8,
     payload_total: usize,
@@ -14075,7 +14214,7 @@ const StrictCatalogFillJob = struct {
         if (self.begin == 0 and assembly.use_component_payloads and assembly.borrowed_payloads == null) {
             if (payloads.len != payload_total) return CodestreamError.InvalidCodestream;
         }
-        for (assembly.blocks[self.begin..self.end], dest_blocks[self.begin..self.end]) |source, *dest| {
+        for (assembly.blocks[self.begin..self.end], dest_blocks[self.begin..self.end], self.begin..) |source, *dest, block_index| {
             const payload_length = strictAssemblyBlockPayloadLength(assembly.*, source);
             const source_payload_offset = if (!source.payload_retained)
                 0
@@ -14113,6 +14252,8 @@ const StrictCatalogFillJob = struct {
                 .payload_length = payload_length,
                 .payload_retained = source.payload_retained,
                 .ht_cleanup_pass = source.ht_cleanup_pass,
+                .source_index = std.math.cast(u32, block_index) orelse StrictPacketBlock.no_source,
+                .source_component = self.component,
             };
             if (source.segment_lengths.items.len != 0) {
                 const count = source.segment_lengths.items.len;
@@ -14215,6 +14356,7 @@ fn strictPacketBlockCatalogFromAssembliesCheckedThreaded(
             const last = range + 1 == range_starts.items.len;
             try fills.append(allocator, .{
                 .assembly = assembly,
+                .component = @intCast(component),
                 .dest_blocks = catalog.components[component],
                 .payloads = catalog.payloads[component],
                 .payload_total = payload_total,
@@ -14422,6 +14564,8 @@ fn strictPartialBlockCatalogFromAssemblies(
                 .payload_length = payload_length,
                 .payload_retained = source.payload_retained,
                 .ht_cleanup_pass = source.ht_cleanup_pass,
+                .source_index = @intCast(block_index),
+                .source_component = @intCast(component),
             };
             if (source.segment_lengths.items.len != 0) {
                 const count = source.segment_lengths.items.len;
@@ -14961,6 +15105,371 @@ test "an opened codestream finds out once whether a tile's code-blocks cover it"
                     try std.testing.expectEqual(try Probe.expected(geometry, @intCast(reduction)), value);
                 }
             }
+        }
+    }
+}
+
+test "an opened codestream keeps the code-blocks it decoded for the requests to come" {
+    const allocator = std.testing.allocator;
+    const Kind = enum { native, planar, rgb };
+    const Answer = union(enum) { decoded: u64, refused: anyerror };
+    const Probe = struct {
+        fn hashOf(comptime T: type, hasher: *std.hash.Wyhash, samples: []const T) void {
+            hasher.update(std.mem.sliceAsBytes(samples));
+        }
+
+        fn ask(gpa: std.mem.Allocator, opened: *const OpenedCodestream, kind: Kind, options: DecodeOptions) !Answer {
+            var hasher = std.hash.Wyhash.init(0);
+            switch (kind) {
+                .native => {
+                    var planes = opened.decodeNative(gpa, options, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(i64, &hasher, plane.samples);
+                },
+                .planar => {
+                    var planes = opened.decodePlanar(gpa, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(u16, &hasher, plane);
+                },
+                .rgb => {
+                    var decoded = opened.decodeRgb(gpa, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer decoded.deinit();
+                    hashOf(u16, &hasher, decoded.samples);
+                },
+            }
+            return .{ .decoded = hasher.final() };
+        }
+
+        /// What the one call answers.
+        fn one(gpa: std.mem.Allocator, bytes: []const u8, kind: Kind, options: DecodeOptions) !Answer {
+            var hasher = std.hash.Wyhash.init(0);
+            switch (kind) {
+                .native => {
+                    var planes = decodeLosslessNativeWithOptions(gpa, bytes, options, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(i64, &hasher, plane.samples);
+                },
+                .planar => {
+                    var planes = decodeLosslessPlanarWithOptions(gpa, bytes, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer planes.deinit();
+                    for (planes.planes) |plane| hashOf(u16, &hasher, plane);
+                },
+                .rgb => {
+                    var decoded = decodeLosslessTemporaryWithOptions(gpa, bytes, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return .{ .refused = err },
+                    };
+                    defer decoded.deinit();
+                    hashOf(u16, &hasher, decoded.samples);
+                },
+            }
+            return .{ .decoded = hasher.final() };
+        }
+
+        /// Changes every sample the cache holds.
+        fn spoil(cache: *block_cache.Cache) void {
+            for (cache.bytes) |*byte| byte.* ^= 0x15;
+        }
+
+        fn header(opened: *const OpenedCodestream) TemporaryHeader {
+            return switch (opened.state) {
+                .one_call => unreachable,
+                .single_tile => |single| single.header,
+                .tiles => |tiles| tiles.header,
+            };
+        }
+    };
+    // HT and Part 1 blocks of every kind of codeword segment, layers, ROI,
+    // tiles, sampled components, origins, and both transforms.
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-gray.j2c"),
+        @embedFile("testdata/kakadu-ht-layers-causal-b8.j2c"),
+        @embedFile("testdata/kakadu-ht-mixed-roi.j2c"),
+        @embedFile("testdata/kakadu-all-six-style-bits.jp2"),
+        @embedFile("testdata/kakadu-bypass-multilayer-tiles.jp2"),
+        @embedFile("testdata/kakadu-bypass-lossy-truncated.jp2"),
+        @embedFile("testdata/kakadu-restart-truncated-97.j2c"),
+        @embedFile("testdata/kakadu-roi-ict-tiles.jp2"),
+        @embedFile("testdata/kakadu-sampled-97-multitile.j2c"),
+        @embedFile("testdata/kakadu-multitile-coc-ict.j2c"),
+        @embedFile("testdata/kakadu-odd-origin-layers.j2c"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-empty-tile-component-rct-alpha.j2c"),
+        @embedFile("testdata/kakadu-mixed-signed-8-16-20.j2c"),
+        @embedFile("testdata/kakadu-12bit-gray-97-tiles.jp2"),
+        @embedFile("testdata/kakadu-coc-block-clamping.j2c"),
+    };
+    const small_memory: usize = 80 << 10;
+    const rounds: usize = if (builtin.mode == .debug) 8 else 30;
+    var prng = std.Random.DefaultPrng.init(0x6b65_7074);
+    const random = prng.random();
+    var asked: usize = 0;
+    var decoded: usize = 0;
+    var found_again: usize = 0;
+    var found_all_again: usize = 0;
+    var spoiled: usize = 0;
+    var total = OpenedCodestream.DecodedBlockCounts{};
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const bytes = fixture[soc..];
+        // SIZ: Xsiz, Ysiz, XOsiz, YOsiz.
+        const x1 = std.mem.readInt(u32, bytes[8..12], .big);
+        const y1 = std.mem.readInt(u32, bytes[12..16], .big);
+        const ox = std.mem.readInt(u32, bytes[16..20], .big);
+        const oy = std.mem.readInt(u32, bytes[20..24], .big);
+        const whole_image = try Probe.one(allocator, bytes, .native, .{});
+
+        // With no memory allowed nothing is kept.
+        {
+            var none = try OpenedCodestream.openWithOptions(allocator, bytes, .{ .decoded_block_bytes = 0 });
+            defer none.deinit();
+            try std.testing.expectEqual(@as(usize, 0), none.decodedBlockBytes());
+            try std.testing.expectEqual(whole_image, try Probe.ask(allocator, &none, .native, .{}));
+            try std.testing.expectEqual(OpenedCodestream.DecodedBlockCounts{}, none.decodedBlockCounts());
+        }
+
+        var opened = try OpenedCodestream.open(allocator, bytes);
+        defer opened.deinit();
+        // In so little that the writer comes round to what it wrote.
+        var small = try OpenedCodestream.openWithOptions(allocator, bytes, .{ .decoded_block_bytes = small_memory });
+        defer small.deinit();
+        const cache = opened.decoded_blocks orelse return error.TestUnexpectedResult;
+        // The memory is what the image needs at most, however much is allowed.
+        const image_samples = @as(usize, x1 - ox) * (y1 - oy) * Probe.header(&opened).component_count;
+        try std.testing.expect(opened.decodedBlockBytes() == cache.heldBytes());
+        try std.testing.expect(opened.decodedBlockBytes() <= image_samples * 5 + (128 << 10));
+        try std.testing.expect(small.decodedBlockBytes() > 0 and small.decodedBlockBytes() <= small_memory);
+
+        for (0..rounds) |round| {
+            const width = 1 + random.uintLessThan(u32, x1 - ox);
+            const height = 1 + random.uintLessThan(u32, y1 - oy);
+            const options = DecodeOptions{
+                .reference_region = if (round % 7 == 6) null else .{
+                    .x0 = ox + random.uintLessThan(u32, x1 - ox),
+                    .y0 = oy + random.uintLessThan(u32, y1 - oy),
+                    .width = if (round % 2 == 0) width else 1 + width / 6,
+                    .height = if (round % 2 == 0) height else 1 + height / 6,
+                },
+                .resolution_reduction = random.uintLessThan(u8, 4),
+                .quality_layer_limit = if (round % 3 == 1) 1 + random.uintLessThan(u16, 3) else 0,
+                .threads = if (round % 3 == 2) 3 else 1,
+            };
+            for ([_]Kind{ .native, .planar, .rgb }) |kind| {
+                const alone = try Probe.one(allocator, bytes, kind, options);
+                const first = try Probe.ask(allocator, &opened, kind, options);
+                try std.testing.expectEqual(alone, first);
+                try std.testing.expectEqual(alone, try Probe.ask(allocator, &small, kind, options));
+                asked += 1;
+                if (first != .decoded) continue;
+                decoded += 1;
+
+                // The request again finds what the first one kept.
+                const before = opened.decodedBlockCounts();
+                try std.testing.expectEqual(first, try Probe.ask(allocator, &opened, kind, options));
+                const after = opened.decodedBlockCounts();
+                if (after.hits == before.hits) continue;
+                found_again += 1;
+                if (after.misses == before.misses) {
+                    found_all_again += 1;
+                    try std.testing.expectEqual(before.stores, after.stores);
+                }
+
+                // What it finds is what it returns: with other samples
+                // there the request decodes to something else.
+                Probe.spoil(cache);
+                if (!std.meta.eql(first, try Probe.ask(allocator, &opened, kind, options))) spoiled += 1;
+                // And with nothing there it decodes anew.
+                cache.clear();
+                try std.testing.expectEqual(first, try Probe.ask(allocator, &opened, kind, options));
+            }
+        }
+        // A request for the whole image, kept or not, is the whole image.
+        try std.testing.expectEqual(whole_image, try Probe.ask(allocator, &opened, .native, .{}));
+        try std.testing.expectEqual(whole_image, try Probe.ask(allocator, &small, .native, .{}));
+
+        const counts = opened.decodedBlockCounts();
+        total.hits += counts.hits;
+        total.misses += counts.misses;
+        total.stores += counts.stores;
+    }
+    // Many requests ask for more than a stream has and are refused, by the
+    // one call too. Those that decode find blocks when asked again, most of
+    // them every block, and nearly all return something else from other
+    // samples.
+    try std.testing.expect(asked == fixtures.len * rounds * 3);
+    try std.testing.expect(decoded > asked / 6);
+    try std.testing.expect(found_again > decoded * 9 / 10);
+    try std.testing.expect(found_all_again > found_again / 2);
+    try std.testing.expect(spoiled > found_again * 9 / 10);
+    try std.testing.expect(total.hits > total.stores and total.stores > 0 and total.misses >= total.stores);
+
+    // In memory for a few code-blocks of an image of many, the writer comes
+    // round to what it wrote again and again, and the requests still decode
+    // what the one call decodes. Samples of 8 bits are kept in one and two
+    // bytes, samples of 16 in two and four.
+    for ([_]u8{ 8, 16 }, 0..) |bit_depth, variant| {
+        const width = 208;
+        const height = 176;
+        const samples = try allocator.alloc(u16, width * height * 3);
+        defer allocator.free(samples);
+        const most: u32 = (@as(u32, 1) << @intCast(bit_depth)) - 1;
+        for (samples, 0..) |*sample, index| {
+            const x: u32 = @intCast((index / 3) % width);
+            const y: u32 = @intCast((index / 3) / width);
+            const smooth = (x * (5 + @as(u32, @intCast(index % 3))) + y * 3) * (most / 2048 + 1);
+            const noise = if ((x / 40 + y / 40) % 2 == 0) random.uintLessThan(u32, most / 3 + 1) else random.uintLessThan(u32, 4);
+            sample.* = @intCast(@min(most, (smooth + noise) % (most + 1)));
+        }
+        const encoded = try encodeLosslessWithOptions(allocator, .{
+            .allocator = allocator,
+            .width = width,
+            .height = height,
+            .bit_depth = bit_depth,
+            .samples = samples,
+        }, if (variant == 0) .{
+            .levels = 3,
+            .high_throughput = true,
+        } else .{
+            .levels = 2,
+            .tile_width = 128,
+            .tile_height = 96,
+            .block_width = 32,
+            .block_height = 32,
+            .bypass = true,
+        });
+        defer allocator.free(encoded);
+        var small = try OpenedCodestream.openWithOptions(allocator, encoded, .{ .decoded_block_bytes = small_memory });
+        defer small.deinit();
+        const capacity = small.decoded_blocks.?.capacity();
+        for (0..if (builtin.mode == .debug) 20 else 60) |round| {
+            const options = DecodeOptions{
+                .reference_region = .{
+                    .x0 = random.uintLessThan(u32, width - 48),
+                    .y0 = random.uintLessThan(u32, height - 48),
+                    .width = 4 + random.uintLessThan(u32, 44),
+                    .height = 4 + random.uintLessThan(u32, 44),
+                },
+                .resolution_reduction = random.uintLessThan(u8, 3),
+                .threads = if (round % 4 == 3) 3 else 1,
+            };
+            const kind: Kind = if (round % 3 == 0) .native else .rgb;
+            try std.testing.expect(small.lentDecodedBlocks(Probe.header(&small), options) != null);
+            const alone = try Probe.one(allocator, encoded, kind, options);
+            try std.testing.expect(alone == .decoded);
+            try std.testing.expectEqual(alone, try Probe.ask(allocator, &small, kind, options));
+        }
+        const counts = small.decodedBlockCounts();
+        try std.testing.expect(counts.stored_bytes > 3 * capacity);
+        try std.testing.expect(counts.hits > 0 and counts.misses == counts.stores);
+        // Of the samples kept, some took fewer bytes than others.
+        const kept_samples = counts.stores * 32 * 32;
+        if (variant == 1) try std.testing.expect(counts.stored_bytes > kept_samples and counts.stored_bytes < 4 * kept_samples);
+    }
+
+    // A request too large for the memory decodes without it.
+    {
+        const fixture: []const u8 = @embedFile("testdata/grok-roi-shift-below-bitplanes.jp2");
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const bytes = fixture[soc..];
+        var small = try OpenedCodestream.openWithOptions(allocator, bytes, .{ .decoded_block_bytes = small_memory });
+        defer small.deinit();
+        const header = Probe.header(&small);
+        const window = DecodeOptions{ .reference_region = .{ .x0 = 40, .y0 = 30, .width = 12, .height = 9 } };
+        try std.testing.expect(header.width * header.height * header.component_count * 4 > small.decoded_blocks.?.capacity());
+        try std.testing.expect(small.lentDecodedBlocks(header, .{}) == null);
+        try std.testing.expect(small.lentDecodedBlocks(header, .{ .resolution_reduction = 2 }) != null);
+        try std.testing.expect(small.lentDecodedBlocks(header, window) != null);
+        const whole_image = try Probe.one(allocator, bytes, .rgb, .{});
+        try std.testing.expect(whole_image == .decoded);
+        try std.testing.expectEqual(whole_image, try Probe.ask(allocator, &small, .rgb, .{}));
+        try std.testing.expectEqual(OpenedCodestream.DecodedBlockCounts{}, small.decodedBlockCounts());
+        const alone = try Probe.one(allocator, bytes, .rgb, window);
+        try std.testing.expectEqual(alone, try Probe.ask(allocator, &small, .rgb, window));
+        const first = small.decodedBlockCounts();
+        try std.testing.expect(first.stores > 0 and first.hits == 0);
+        // Profiled, the request says how many blocks it did not decode.
+        var timings: DecodeTimings = .{};
+        var again = try small.decodeRgbProfiled(allocator, window, &timings);
+        again.deinit();
+        const second = small.decodedBlockCounts();
+        try std.testing.expect(second.hits > 0);
+        try std.testing.expectEqual(second.hits - first.hits, timings.t1_cached_blocks);
+    }
+
+    // Threads that share an opened codestream share what it keeps.
+    for ([_][]const u8{
+        @embedFile("testdata/kakadu-rpcl-420-multitile.jp2"),
+        @embedFile("testdata/kakadu-ht-layers-gray.j2c"),
+    }) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        const bytes = fixture[soc..];
+        const x1 = std.mem.readInt(u32, bytes[8..12], .big);
+        const y1 = std.mem.readInt(u32, bytes[12..16], .big);
+        var requests: [24]DecodeOptions = undefined;
+        var answers: [requests.len]Answer = undefined;
+        for (&requests, &answers, 0..) |*options, *answer, index| {
+            options.* = .{
+                .reference_region = .{
+                    .x0 = @intCast((3 + 5 * index) % x1),
+                    .y0 = @intCast((2 + 3 * index) % y1),
+                    .width = 6,
+                    .height = 5,
+                },
+                .resolution_reduction = @intCast(index % 3),
+            };
+            answer.* = try Probe.one(allocator, bytes, .native, options.*);
+        }
+        const Shared = struct {
+            opened: *const OpenedCodestream,
+            requests: []const DecodeOptions,
+            answers: []const Answer,
+            failed: bool = false,
+
+            fn run(self: *@This()) void {
+                for (self.requests, self.answers) |options, answer| {
+                    const got = Probe.ask(std.heap.smp_allocator, self.opened, .native, options) catch {
+                        self.failed = true;
+                        return;
+                    };
+                    if (!std.meta.eql(got, answer)) self.failed = true;
+                }
+            }
+        };
+        for ([_]usize{ OpenedCodestream.default_decoded_block_bytes, small_memory }) |memory| {
+            var opened = try OpenedCodestream.openWithOptions(allocator, bytes, .{ .decoded_block_bytes = memory });
+            defer opened.deinit();
+            for (0..6) |_| {
+                var shared: [4]Shared = @splat(.{ .opened = &opened, .requests = &requests, .answers = &answers });
+                var threads: [shared.len]std.Thread = undefined;
+                var started: usize = 0;
+                defer for (threads[0..started]) |thread| thread.join();
+                for (&shared, &threads) |*job, *thread| {
+                    thread.* = try std.Thread.spawn(.{}, Shared.run, .{job});
+                    started += 1;
+                }
+                for (threads[0..started]) |thread| thread.join();
+                started = 0;
+                for (shared) |job| try std.testing.expect(!job.failed);
+            }
+            const counts = opened.decodedBlockCounts();
+            try std.testing.expect(counts.hits > counts.stores and counts.stores > 0);
         }
     }
 }
@@ -18437,10 +18946,17 @@ fn strictRequestTileCatalog(
     tile_index: u32,
     tile_header: TemporaryHeader,
     kept_catalogs: ?[]const ?StrictPacketCatalog,
+    /// `StrictOpenedTiles.decoded_blocks`.
+    decoded_blocks: ?*block_cache.Cache,
 ) !StrictRequestTileCatalog {
     if (kept_catalogs) |kept| {
         if (tile_index >= kept.len) return CodestreamError.InvalidCodestream;
-        if (kept[tile_index]) |catalog| return .{ .catalog = catalog, .kept = true };
+        if (kept[tile_index]) |kept_catalog| {
+            var catalog = kept_catalog;
+            catalog.decoded_blocks = decoded_blocks;
+            catalog.tile_index = tile_index;
+            return .{ .catalog = catalog, .kept = true };
+        }
     }
     var effective_poc_records: std.ArrayList(poc.Record) = .empty;
     defer effective_poc_records.deinit(allocator);
@@ -18466,6 +18982,8 @@ fn strictRequestTileCatalog(
         null,
     );
     catalog.headers_checked = kept_catalogs != null;
+    catalog.decoded_blocks = decoded_blocks;
+    catalog.tile_index = tile_index;
     return .{ .catalog = catalog, .kept = false };
 }
 
@@ -18601,6 +19119,7 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
             tile_index,
             tile_header,
             kept_catalogs,
+            if (opened) |tiles| tiles.decoded_blocks else null,
         );
         defer tile_catalog.deinit();
         const catalog = tile_catalog.catalog;
@@ -18651,6 +19170,7 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
+        block_catalog.lendDecodedBlocks(catalog);
         if (build.stats.bytes != audit.retained_payload_bytes) return CodestreamError.InvalidCodestream;
         if (timings) |t| {
             t.packet_catalog_payload_bytes_materialized += build.stats.retained_bytes;
@@ -19097,6 +19617,7 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
             tile_index,
             tile_header,
             kept_catalogs,
+            if (opened) |tiles| tiles.decoded_blocks else null,
         );
         defer tile_catalog.deinit();
         const catalog = tile_catalog.catalog;
@@ -19141,6 +19662,7 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
+        block_catalog.lendDecodedBlocks(catalog);
         if (build.stats.bytes != audit.retained_payload_bytes or
             block_catalog.component_count != header.component_count)
         {
@@ -19496,6 +20018,7 @@ fn decodeStrictMultiTileImageToSinkWithContext(
             tile_index,
             tile_header,
             kept_catalogs,
+            if (opened) |tiles| tiles.decoded_blocks else null,
         );
         defer tile_catalog.deinit();
         const catalog = tile_catalog.catalog;
@@ -19551,6 +20074,7 @@ fn decodeStrictMultiTileImageToSinkWithContext(
         );
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
+        block_catalog.lendDecodedBlocks(catalog);
         if (build.stats.bytes != audit.retained_payload_bytes) return CodestreamError.InvalidCodestream;
         if (timings) |t| {
             t.packet_catalog_payload_bytes_materialized += build.stats.retained_bytes;
@@ -20938,8 +21462,19 @@ fn strictBlockDecodeWorker(job: anytype) void {
             job.worker_stats.blocks += 1;
             job.worker_stats.payload_bytes += @intCast(payload.len);
         }
+        const cached = StrictCachedBlock.of(Coefficient, job.catalog, block, job.options);
+        if (cached) |held| {
+            const found = held.read(target.plane, target.width, target.height, block) catch |err| {
+                job.result = err;
+                return;
+            };
+            if (found) {
+                if (job.profile_worker) job.worker_stats.cached_blocks += 1;
+                continue;
+            }
+        }
         if (block.code_block_style.high_throughput) {
-            decodeStrictHighThroughputBlock(Coefficient, &ht_decoder, block, payload, target.plane, target.width, target.height) catch |err| {
+            decodeStrictHighThroughputBlock(Coefficient, &ht_decoder, block, payload, target.plane, target.width, target.height, cached) catch |err| {
                 job.result = err;
                 return;
             };
@@ -20968,6 +21503,7 @@ fn strictBlockDecodeWorker(job: anytype) void {
                 job.result = err;
                 return;
             };
+            if (cached) |held| held.keep(Coefficient, decoded);
             continue;
         }
         if (block.code_block_style.terminate_all) {
@@ -20993,6 +21529,7 @@ fn strictBlockDecodeWorker(job: anytype) void {
                 job.result = err;
                 return;
             };
+            if (cached) |held| held.keep(Coefficient, decoded);
             continue;
         }
 
@@ -21039,6 +21576,7 @@ fn strictBlockDecodeWorker(job: anytype) void {
                     job.result = err;
                     return;
                 };
+                if (cached) |held| held.keep(Coefficient, decoded);
             },
         }
     }
@@ -21453,6 +21991,97 @@ fn decodeStrictComponentBlocksSerial(
     }
 }
 
+/// A code-block's entry among the decoded code-blocks an `OpenedCodestream`
+/// lends a request (`StrictPacketBlockCatalog.decoded_blocks`): the samples
+/// Tier-1 gives for it, before any dequantization or ROI shift, by the
+/// block, the passes and bytes decoded, and the decoder. A decode that
+/// succeeded keeps them; a later decode with the same key would read the
+/// same bytes and give the same samples, so it takes those instead. What
+/// fails is never kept, and fails again.
+const StrictCachedBlock = struct {
+    cache: *block_cache.Cache,
+    key: block_cache.Key,
+
+    fn of(
+        comptime Coefficient: type,
+        catalog: *const StrictPacketBlockCatalog,
+        block: StrictPacketBlock,
+        options: DecodeOptions,
+    ) ?StrictCachedBlock {
+        const cache = catalog.decoded_blocks orelse return null;
+        if (block.source_index == StrictPacketBlock.no_source or options.t1_backend != .iso_mq) return null;
+        const width = std.math.cast(u16, block.codedWidth()) orelse return null;
+        const height = std.math.cast(u16, block.codedHeight()) orelse return null;
+        if (@as(usize, width) * height > block_cache.max_block_samples) return null;
+        const bytes = std.math.cast(u32, block.payload_length) orelse return null;
+        return .{
+            .cache = cache,
+            .key = .{
+                .tile = catalog.cache_tile,
+                .block = block.source_index,
+                .bytes = bytes,
+                .component = block.source_component,
+                .passes = block.cumulative_passes,
+                .width = width,
+                .height = height,
+                // A wider coefficient takes blocks a narrower one refuses.
+                .kind = if (Coefficient == i32) 0 else 1,
+            },
+        };
+    }
+
+    /// Fills the block's rectangle of `plane` with its samples, as
+    /// `scatterStrictBlockSamples` does with decoded ones. False when the
+    /// block is not held.
+    fn read(
+        self: StrictCachedBlock,
+        plane: anytype,
+        plane_width: usize,
+        plane_height: usize,
+        block: StrictPacketBlock,
+    ) !bool {
+        const rect = block.rect;
+        if (block.clip_x + rect.width > self.key.width or block.clip_y + rect.height > self.key.height) {
+            return CodestreamError.InvalidCodestream;
+        }
+        const end_x = try std.math.add(usize, rect.x, rect.width);
+        const end_y = try std.math.add(usize, rect.y, rect.height);
+        if (end_x > plane_width or end_y > plane_height or
+            plane.len < try std.math.mul(usize, plane_width, plane_height))
+        {
+            return CodestreamError.InvalidCodestream;
+        }
+        return self.cache.read(
+            self.key,
+            std.meta.Elem(@TypeOf(plane)),
+            plane[rect.y * plane_width + rect.x ..],
+            plane_width,
+            block.clip_x,
+            block.clip_y,
+            rect.width,
+            rect.height,
+        );
+    }
+
+    /// Keeps the whole block's samples, row after row in `decoded`.
+    fn keep(self: StrictCachedBlock, comptime Coefficient: type, decoded: []const Coefficient) void {
+        if (decoded.len != self.key.samples()) return;
+        self.cache.write(self.key, Coefficient, decoded, self.key.width);
+    }
+
+    /// Keeps the samples of a block that is not clipped from its rectangle
+    /// of `plane`, where it was just decoded.
+    fn keepFromPlane(self: StrictCachedBlock, plane: anytype, plane_width: usize, block: StrictPacketBlock) void {
+        if (block.clipped() or block.rect.width != self.key.width or block.rect.height != self.key.height) return;
+        self.cache.write(
+            self.key,
+            std.meta.Elem(@TypeOf(plane)),
+            plane[block.rect.y * plane_width + block.rect.x ..],
+            plane_width,
+        );
+    }
+};
+
 /// One block of `decodeStrictComponentBlocksSerial`, into `target.plane`
 /// at `block.rect`; `block_index` is its catalog index.
 fn decodeStrictBlockSerial(
@@ -21500,8 +22129,15 @@ fn decodeStrictBlockSerial(
     if (!block.payload_retained) return CodestreamError.InvalidCodestream;
     const payload = catalog.blockPayload(component, block_index);
     if (payload.len != block.payload_length) return CodestreamError.InvalidCodestream;
+    const cached = StrictCachedBlock.of(Coefficient, &catalog, block, options);
+    if (cached) |held| {
+        if (try held.read(plane, width, height, block)) {
+            if (timings) |t| t.t1_cached_blocks += 1;
+            return;
+        }
+    }
     if (block.code_block_style.high_throughput) {
-        try decodeStrictHighThroughputBlock(Coefficient, ht_decoder, block, payload, plane, width, height);
+        try decodeStrictHighThroughputBlock(Coefficient, ht_decoder, block, payload, plane, width, height, cached);
         return;
     }
     if (block.code_block_style.bypass) {
@@ -21518,6 +22154,7 @@ fn decodeStrictBlockSerial(
             t1_stats,
         );
         try scatterStrictBlockSamples(plane, width, height, block, decoded);
+        if (cached) |held| held.keep(Coefficient, decoded);
         return;
     }
     if (block.code_block_style.terminate_all) {
@@ -21536,6 +22173,7 @@ fn decodeStrictBlockSerial(
             t1_stats,
         );
         try scatterStrictBlockSamples(plane, width, height, block, decoded);
+        if (cached) |held| held.keep(Coefficient, decoded);
         return;
     }
 
@@ -21567,6 +22205,7 @@ fn decodeStrictBlockSerial(
                 t1_stats,
             );
             try scatterStrictBlockSamples(plane, width, height, block, decoded);
+            if (cached) |held| held.keep(Coefficient, decoded);
         },
     }
 }
@@ -21582,6 +22221,8 @@ fn decodeStrictHighThroughputBlock(
     plane: []Coefficient,
     plane_width: usize,
     plane_height: usize,
+    /// Where to keep the decoded samples, if anywhere.
+    cached: ?StrictCachedBlock,
 ) !void {
     if (block.nominal_bitplanes > ht.Decoder(Coefficient).max_bitplanes) return CodestreamError.UnsupportedPayload;
     var request = ht.Block{
@@ -21624,13 +22265,14 @@ fn decodeStrictHighThroughputBlock(
         return CodestreamError.InvalidCodestream;
     }
     if (block.clipped()) {
-        return decodeStrictClippedHighThroughputBlock(Coefficient, decoder, request, block, plane, plane_width, plane_height);
+        return decodeStrictClippedHighThroughputBlock(Coefficient, decoder, request, block, plane, plane_width, plane_height, cached);
     }
     const origin = block.rect.y * plane_width + block.rect.x;
     decoder.decodeInto(request, plane[origin..], plane_width) catch |err| switch (err) {
         error.InvalidBlock => return CodestreamError.InvalidCodestream,
         error.OutOfMemory => return error.OutOfMemory,
     };
+    if (cached) |held| held.keepFromPlane(plane, plane_width, block);
 }
 
 /// The largest code-block (ISO/IEC 15444-1 Table A.18: xcb + ycb <= 12).
@@ -21646,6 +22288,7 @@ noinline fn decodeStrictClippedHighThroughputBlock(
     plane: []Coefficient,
     plane_width: usize,
     plane_height: usize,
+    cached: ?StrictCachedBlock,
 ) !void {
     var samples: [strict_max_code_block_samples]Coefficient = undefined;
     const coded = try std.math.mul(usize, request.width, request.height);
@@ -21654,7 +22297,8 @@ noinline fn decodeStrictClippedHighThroughputBlock(
         error.InvalidBlock => return CodestreamError.InvalidCodestream,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return scatterStrictBlockSamples(plane, plane_width, plane_height, block, samples[0..coded]);
+    try scatterStrictBlockSamples(plane, plane_width, plane_height, block, samples[0..coded]);
+    if (cached) |held| held.keep(Coefficient, samples[0..coded]);
 }
 
 /// ISO/IEC 15444-1 E.3.3 Maxshift reconstruction. Coefficients whose
@@ -22237,6 +22881,8 @@ const StrictWindowView = struct {
         errdefer view_catalog.deinit();
         view_catalog.payloads_borrowed = true;
         view_catalog.window_view = true;
+        view_catalog.decoded_blocks = catalog.decoded_blocks;
+        view_catalog.cache_tile = catalog.cache_tile;
         for (0..component_count) |component| {
             view_catalog.payloads[component] = catalog.payloads[component];
             view_catalog.component_x0[component] = span_x.lo;
@@ -22368,6 +23014,8 @@ const StrictWindowView = struct {
         defer if (!view_catalog_kept) view_catalog.deinit();
         view_catalog.payloads_borrowed = true;
         view_catalog.window_view = true;
+        view_catalog.decoded_blocks = catalog.decoded_blocks;
+        view_catalog.cache_tile = catalog.cache_tile;
         for (0..count) |component| {
             const geometry = (try PlanarComponent.of(header, catalog, component, tile_rect)) orelse return null;
             const view_x0 = ceilDivU32(view_rect.x0, geometry.xrsiz);

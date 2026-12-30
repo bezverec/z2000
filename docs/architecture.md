@@ -376,6 +376,47 @@ that placed a block otherwise would fail its own coverage check. The
 one call takes none of this, so it stays the reference the opened
 requests are held to.
 
+Past the catalog a small request is Tier-1 of whole code-blocks, and the
+next request nearby decodes most of them again. An opened codestream
+therefore keeps decoded code-blocks (`src/block_cache.zig`, lent to a
+request as `StrictPacketBlockCatalog.decoded_blocks`). A block is known
+by what its decode reads (`StrictCachedBlock`): the tile, the component
+and the block's index among the tile-component's code-blocks
+(`StrictPacketBlock.source_component` and `source_index`, which the
+catalog builds set and views and selections carry along), the coding
+passes and payload bytes the request's layers give it, the size Tier-1
+decodes, and whether the coefficients are 32 or 64 bits wide. Two
+decodes with one key read the same bytes with the same decoder, so the
+second takes the first's samples. They are the samples Tier-1 gives,
+before dequantization and the ROI shift, whole even where a view places
+a part of the block (`coded_width`, `clip_x`): the serial decode and the
+block workers ask for the block right after the checks of its catalog
+entry, fill its rectangle from the cache on a hit, and after a decode
+that succeeded hand the samples over. A failed decode keeps nothing, so
+it fails again with the same error.
+
+The cache allocates once, at `open`, from the allocator `open` was
+given: requests allocate nothing from it, as that allocator need not
+serve several threads. The memory is cut into up to sixteen shards by
+the key's hash, each a ring of bytes written in order and a four-way
+table of what lies where. An entry stands while the ring's writer has
+not come round to its bytes, which its position alone tells
+(`Shard.stands`), so nothing is freed, moved, or invalidated: the
+oldest blocks are written over. A shard's lock (an atomic flag, spun on
+briefly, then yielding) is held for one copy of a block. Blocks are
+stored in one, two, or four bytes a sample, the narrowest type every
+sample fits in, found in one pass over the block; for 8-bit images that
+is one or two, which halves or quarters both the memory and the page
+faults that writing to memory not written before costs, the larger part
+of what keeping a block costs. A shard's table is cleared a page at a
+time, where a block is first recorded (`Shard.cleared`), so `open` pays
+for the allocation and no more, and neither does the first request for
+a table it hardly uses. A request is lent the cache only when its
+output, at four bytes a sample, fits in it
+(`OpenedCodestream.lentDecodedBlocks`): a whole large image would write
+over everything the small requests share and find little of itself the
+next time. The one call has no cache.
+
 The reference-grid upsampled path takes a banded contract instead, and the
 arithmetic forces it: replication reads the component sample at
 `floor(reference/XRsiz)`, which for a subsampled component sits one sample

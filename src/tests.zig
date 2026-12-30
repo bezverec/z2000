@@ -4,6 +4,7 @@ const batch = @import("batch.zig");
 const cli_dispatch = @import("cli_dispatch.zig");
 const convert = @import("convert.zig");
 const bitplane = @import("bitplane.zig");
+const block_cache = @import("block_cache.zig");
 const bmp = @import("formats/bmp.zig");
 const color = @import("color.zig");
 const codec = @import("codec.zig");
@@ -43,6 +44,10 @@ const wavelet_int = @import("wavelet_int.zig");
 
 test "Part 1 corpus runner unit tests are linked into the main test binary" {
     _ = part1_corpus;
+}
+
+test "decoded block cache unit tests are linked into the main test binary" {
+    _ = block_cache;
 }
 
 test "HT block decoder unit tests are linked into the main test binary" {

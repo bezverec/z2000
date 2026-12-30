@@ -5,6 +5,147 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### An Opened Codestream Keeps The Code-Blocks It Decoded (0.3.0 line)
+
+- With the entries below a small request on an opened codestream is
+  Tier-1 of whole code-blocks and little else: block decode was 65 to
+  75% of a 16- or 64-square request on an HT image and nearly all of
+  one on a Part 1 image. A request decodes every code-block its window
+  needs whole, at every resolution, so the next request nearby decodes
+  most of the same blocks again, and any two requests share those of
+  the coarse resolutions.
+- An opened codestream now keeps what Tier-1 gave for a block and hands
+  it to the next request that asks for the same decode. A block is
+  known by its tile, its component, its index among the
+  tile-component's code-blocks, the coding passes and payload bytes the
+  request's layers give it, the size decoded, and whether the
+  coefficients are 32 or 64 bits wide
+  (`StrictPacketBlock.source_index`, `StrictCachedBlock`). Two decodes
+  with one key read the same bytes with the same decoder. What is kept
+  is the samples before dequantization and the ROI shift, the whole
+  block even where a window view uses a part of it. A decode that fails
+  keeps nothing and fails again with the same error. The serial decode
+  and the block workers ask right after the checks of the block's
+  catalog entry, in the reversible, irreversible, planar, and native
+  decodes alike.
+- The memory (`src/block_cache.zig`) is allocated once by `open`, from
+  the allocator `open` was given, and never grows: up to
+  `OpenOptions.decoded_block_bytes`, 32 MiB by default, and less for an
+  image all of whose samples fit in less (five bytes a sample and
+  128 KiB). It is cut into up to sixteen shards, each a ring of bytes
+  written in order with a four-way table of what lies where; a block
+  stands until the ring's writer comes round to it, so the blocks kept
+  longest are written over and nothing is freed or moved. A block is
+  kept in one, two, or four bytes a sample, the fewest its samples fit
+  in: one or two for most blocks of an 8-bit image. A request whose
+  output would not fit in the memory at four bytes a sample decodes
+  without it, so that one whole-image decode does not write over what
+  the small requests share. Zero keeps nothing.
+  `opened.decodedBlockBytes()` says what is held,
+  `opened.decodedBlockCounts()` how many blocks were found, not found,
+  and kept, and `DecodeTimings.t1_cached_blocks` how many a profiled
+  request did not decode. Threads that share an opened codestream share
+  the memory; a shard's lock is held for one copy of a block.
+- The same answers. The 220 files of the entries below and 20 damaged
+  copies of each, as RGB, planar, and native requests, each asked of the
+  one call, twice of an opened codestream with the default memory, and
+  twice of one with 80 KiB or none (and about half, three quarters, or
+  none of the tiles' catalogs), in ReleaseSafe: 529,584 requests, 85,553
+  decoded the same, 280,615 refused by all with the same error, 163,416
+  refused at `open` and by the one call, none answered by one and
+  refused by another, the totals of the entries below. Of the undamaged
+  files' 28,908 requests the opened codestreams with the default memory
+  took 628,077 blocks from it and decoded 236,571. Nine 3539x5120
+  images: 1,188 requests, 440 decoded the same and 748 refused alike,
+  189,365 blocks taken and 27,937 decoded. The decode commands of the
+  command line, which keep nothing, write the same bytes and messages as
+  before in 5,058 runs over the 220 files. A new test asks random
+  windows of eighteen fixtures (HT, mixed HT with ROI, every Part 1
+  code-block style, layers, tiles, sampled components, origins, both
+  transforms) at reductions to 3 and layer limits to 3 as native,
+  planar, and RGB requests: each answers as its one call, with the
+  default memory and with 80 KiB; a request that decoded finds blocks
+  when asked again and answers the same; with every kept sample changed
+  it answers something else nearly every time, which shows the samples
+  it returns are the kept ones, and with the memory emptied it decodes
+  anew. With no memory nothing is kept. In 80 KiB over a 208x176 image
+  of 8- and of 16-bit samples the writer comes round several times, the
+  requests answering as the one call throughout; the cache's own tests
+  check each width a block is kept in at its limits. A request too large
+  for the memory leaves it alone. Four threads that share an opened
+  codestream decode 24 windows each as the one call does, six times
+  over, with both sizes of memory.
+- 3539x5120 images made with Kakadu 8.4.1, a request on an opened
+  codestream without the memory and with it, in ms. "Again" is the same
+  request repeated, the best of 30 to 1,500 requests in each of seven
+  interleaved runs on one thread and five on four. "Pan" is the
+  window moved four samples right and down 300 times, and "anywhere"
+  30 to 1,500 such windows at random places of the image, both the
+  mean request of the best of five runs on one thread, with the share
+  of blocks found.
+
+  | file | window, reduction | again, one thread | again, four threads | pan | anywhere |
+  |---|---|---|---|---|---|
+  | gray 5/3 HT, one tile | 64, 0 | 0.87 to 0.21 | 0.41 to 0.23 | 0.67 to 0.25 (97%) | 0.57 to 0.36 (68%) |
+  | gray 5/3 HT, one tile | 256, 0 | 1.29 to 0.40 | 0.67 to 0.48 | 1.35 to 0.48 (98%) | 1.40 to 0.78 (67%) |
+  | gray 5/3 HT, one tile | 512, 2 | 0.49 to 0.15 | 0.28 to 0.18 | | |
+  | gray 5/3 HT, one tile | 16, 3 | 0.137 to 0.045 | 0.089 to 0.060 | | 0.161 to 0.063 (98%) |
+  | gray 5/3 HT, one tile, native | 64, 0 | 1.15 to 0.48 | 0.69 to 0.53 | 1.12 to 0.53 (97%) | 0.93 to 0.76 (68%) |
+  | RGB 5/3 HT, one tile | 64, 0 | 2.73 to 0.59 | 1.16 to 0.56 | 2.04 to 0.64 (97%) | 2.11 to 1.12 (63%) |
+  | RGB 5/3 HT, one tile | 256, 0 | 4.02 to 1.09 | 1.69 to 0.95 | 4.89 to 1.39 (97%) | 4.04 to 3.42 (50%) |
+  | RGB 5/3 HT, one tile | 128, 1 | 2.00 to 0.40 | 0.85 to 0.39 | | |
+  | RGB 5/3 HT, one tile | 16, 3 | 0.41 to 0.13 | 0.28 to 0.21 | | 0.51 to 0.21 (97%) |
+  | RGB 9/7 HT, one tile | 64, 0 | 3.76 to 1.06 | 1.65 to 0.96 | 3.39 to 1.23 (97%) | 3.13 to 2.04 (58%) |
+  | gray 5/3, one tile | 64, 0 | 17.5 to 0.92 | 5.56 to 1.01 | 11.2 to 1.48 (96%) | 9.85 to 6.93 (35%) |
+  | RGB 9/7, one tile | 64, 0 | 38.3 to 3.53 | 11.2 to 2.21 | 36.7 to 5.59 (94%) | 22.5 to 17.1 (30%) |
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 64, 0 | 16.7 to 0.20 | 4.75 to 0.21 | 10.5 to 0.50 (97%) | 9.16 to 5.21 (43%) |
+  | RGB 9/7 HT, 512-sample tiles | 64, 0 | 3.06 to 1.22 | 2.08 to 1.61 | 2.12 to 1.09 (97%) | 2.03 to 1.44 (63%) |
+  | RGB 9/7 HT, 512-sample tiles | 16, 3 | 0.074 to 0.032 | 0.244 to 0.241 | | 0.118 to 0.050 (93%) |
+  | gray 5/3, 64-sample tiles | 16, 0 | 0.248 to 0.009 | 0.068 to 0.018 | | 0.59 to 0.49 (23%) |
+
+  A request at random places decodes its finest code-blocks anew and
+  finds the coarser ones, which a growing part of the image shares; the
+  Part 1 images gain less there because their finest blocks, three
+  quarters of the samples, are what costs. The windows of a moving
+  request lie where the still one does at first and cost less further
+  on, which is why its times without the memory are below those of the
+  request asked again.
+
+- What a block costs the request that decodes it first: a pass to find
+  its width, a copy, and the page faults of memory not written before
+  (about 0.5 µs for every 4 KiB): for a 64-square block kept in one or
+  two bytes a sample 0.6 to 0.8 µs into memory written before and 1.1
+  to 1.8 µs into memory that was not, against roughly 20 µs to decode
+  it with HT. The first request after `open`, which finds nothing, is
+  8 to 22% slower with the memory on HT images (2.11 to 2.30 ms for a
+  64-square gray window, 4.07 to 4.50 ms for an RGB one, 0.58 to 0.71
+  ms for a 512-square gray window at reduction 2; on four threads 2 to
+  11%) and within 2% on Part 1 images; the worst is a request of very
+  small blocks, a 16-square window at reduction 3 of 512-sample HT
+  tiles, 0.083 to 0.134 ms. Once the rings have been written through,
+  the page faults are gone. Kept as 32-bit samples a block cost up to
+  three times as much; a table cleared whole, at `open` or at the first
+  block, cost 0.3 to 0.4 ms, so the table is cleared a page at a time
+  where a block is first recorded. `open` itself is unchanged: with and
+  without the memory in one process it takes the same.
+- A request for the whole image at a reduction where its output fits
+  the memory is kept like any other: the gray HT image at reduction 1
+  (1770x2560) takes 26.8 ms on one thread without the memory, 29.5 the
+  first time with it, and 11.4 asked again (15.7, 17.0, and 11.1 on
+  four threads); the gray Part 1 image 426 ms and, asked again, 11.1;
+  the RGB HT image at reduction 2 20.3, 23.1, and 8.7 ms. At full
+  resolution these images do not fit 32 MiB and decode as before.
+- On four threads a repeated HT request gains less (a 64-square gray
+  window 0.41 to 0.23 ms, an RGB one 1.16 to 0.56 ms, and nothing for
+  a 16-square window of 512-sample tiles), because what is left is not
+  block decode. What a request that finds everything still pays is the
+  catalog stage, the copy out of the memory, and the transform; of a
+  64-square gray HT window the stage is then 0.17 of 0.21 ms.
+- Not done: the 32- and 64-bit decodes do not share blocks (a planar
+  and a native request of one window each decode it once); the blocks
+  written over are the oldest kept, not the least used; the one call
+  and the command line keep nothing.
+
 ### An Opened Codestream Finds Out Once Whether A Tile's Code-Blocks Cover It (0.3.0 line)
 
 - Before a window of a tile is decoded, the tile's code-blocks are
