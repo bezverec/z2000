@@ -3876,8 +3876,13 @@ pub const StrictPacketCatalog = struct {
     /// it lends them to, and which of its tiles this is. Borrowed.
     decoded_blocks: ?*block_cache.Cache = null,
     tile_index: u32 = 0,
+    /// What the packets hold of each code-block, where the catalog's holder
+    /// keeps that too (`OpenedCodestream`): a request then reads no packet
+    /// header again. Owned.
+    contributions: ?*StrictTileContributions = null,
 
     pub fn deinit(self: *StrictPacketCatalog) void {
+        if (self.contributions) |kept| kept.destroy();
         if (self.entries.len > 0) self.allocator.free(self.entries);
         if (self.owns_packet_bytes and self.packet_bytes.len > 0) self.allocator.free(self.packet_bytes);
         if (self.auxiliary_packet_headers.len > 0) self.allocator.free(self.auxiliary_packet_headers);
@@ -3888,6 +3893,7 @@ pub const StrictPacketCatalog = struct {
     fn heldBytes(self: StrictPacketCatalog) usize {
         var held = self.entries.len *| @sizeOf(StrictPacketEntry);
         if (self.owns_packet_bytes) held +|= self.packet_bytes.len;
+        if (self.contributions) |kept| held +|= kept.heldBytes();
         return held +| self.auxiliary_packet_headers.len;
     }
 
@@ -3918,6 +3924,267 @@ pub const StrictPacketCatalog = struct {
             .body = self.packet_bytes[entry.body_offset..body_end],
             .split_header_body = true,
         };
+    }
+};
+
+/// What the packets of a tile hold of each of its code-blocks, as reading
+/// every packet header of the tile found it: per code-block, in the order
+/// of the layers, the coding passes and bytes a packet adds and where the
+/// bytes lie. `OpenedCodestream` keeps it beside the tile's packet catalog,
+/// and a request with a window makes its code-blocks of it
+/// (`strictPartialBlockCatalogFromContributions`) instead of reading the
+/// headers of the window's precincts again, which read every code-block of
+/// those precincts for the few the window holds.
+const StrictTileContributions = struct {
+    allocator: std.mem.Allocator,
+    /// Per component, where its code-blocks start in `heads`; one more
+    /// closes the last.
+    block_base: []u32,
+    /// Per code-block, in the order of its tile-component's geometry: its
+    /// first item, or `none`.
+    heads: []u32,
+    /// In the order the packets were read.
+    items: []Item,
+    segment_lengths: []u32,
+
+    const none = std.math.maxInt(u32);
+
+    /// What one packet holds of one code-block: a `t2.DecodedPacketBlock`
+    /// that was included, and its bytes.
+    const Item = struct {
+        /// Where the bytes start in the catalog's `packet_bytes`.
+        offset: u64,
+        byte_length: u32,
+        /// The block's item of a later layer, or `none`.
+        next: u32,
+        /// Where its codeword segment lengths start in `segment_lengths`;
+        /// `none` for the one segment that is all its bytes.
+        segments: u32,
+        layer: u16,
+        pass_count: u16,
+        /// `no_cleanup_pass`: none.
+        ht_cleanup_pass: u16,
+        zero_bitplanes: u8,
+        segment_count: u8,
+        first_inclusion: bool,
+        part1_in_mixed: bool,
+
+        const no_cleanup_pass = std.math.maxInt(u16);
+    };
+
+    fn destroy(self: *StrictTileContributions) void {
+        const allocator = self.allocator;
+        allocator.free(self.block_base);
+        allocator.free(self.heads);
+        allocator.free(self.items);
+        allocator.free(self.segment_lengths);
+        allocator.destroy(self);
+    }
+
+    fn heldBytes(self: *const StrictTileContributions) usize {
+        var held: usize = @sizeOf(StrictTileContributions);
+        held +|= (self.block_base.len + self.heads.len + self.segment_lengths.len) *| @sizeOf(u32);
+        held +|= self.items.len *| @sizeOf(Item);
+        return held;
+    }
+};
+
+/// Gathers a tile's `StrictTileContributions` while its packet headers are
+/// read, by the tile's reader where it reads them itself to find the
+/// packets and by the audit of the headers otherwise. Whatever it cannot
+/// hold makes it give up (`failed`), and the tile is then kept without.
+const StrictContributionRecorder = struct {
+    allocator: std.mem.Allocator,
+    /// The packet bytes the offsets count in: the catalog's.
+    packet_bytes: []const u8 = &.{},
+    block_base: []u32 = &.{},
+    heads: []u32 = &.{},
+    /// Per code-block, its last item so far.
+    tails: []u32 = &.{},
+    items: std.ArrayList(StrictTileContributions.Item) = .empty,
+    segment_lengths: std.ArrayList(u32) = .empty,
+    /// The packets whose headers were given.
+    packets: usize = 0,
+    failed: bool = true,
+    /// `begin` started on the tile whose headers are being read.
+    active: bool = false,
+
+    const none = StrictTileContributions.none;
+
+    fn deinit(self: *StrictContributionRecorder) void {
+        self.release();
+        self.items.deinit(self.allocator);
+        self.segment_lengths.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn release(self: *StrictContributionRecorder) void {
+        self.allocator.free(self.block_base);
+        self.allocator.free(self.heads);
+        self.allocator.free(self.tails);
+        self.block_base = &.{};
+        self.heads = &.{};
+        self.tails = &.{};
+    }
+
+    /// Starts on a tile whose code-blocks are `geometries`' and whose
+    /// packets lie in `packet_bytes`.
+    fn begin(
+        self: *StrictContributionRecorder,
+        geometries: *const StrictComponentGeometrySet,
+        component_count: u16,
+        packet_bytes: []const u8,
+    ) error{OutOfMemory}!void {
+        self.idle();
+        self.block_base = try self.allocator.alloc(u32, @as(usize, component_count) + 1);
+        var blocks: usize = 0;
+        for (self.block_base[0..component_count], 0..) |*base, component| {
+            const geometry = geometries.geometryFor(component) catch return;
+            base.* = std.math.cast(u32, blocks) orelse return;
+            blocks += geometry.blocks.len;
+        }
+        self.block_base[component_count] = std.math.cast(u32, blocks) orelse return;
+        self.heads = try self.allocator.alloc(u32, blocks);
+        self.tails = try self.allocator.alloc(u32, blocks);
+        // A block of one layer has one item.
+        self.items.clearRetainingCapacity();
+        try self.items.ensureTotalCapacity(self.allocator, blocks);
+        self.active = true;
+        self.restart(packet_bytes);
+    }
+
+    /// Gathers nothing of the tile whose headers are read next.
+    fn idle(self: *StrictContributionRecorder) void {
+        self.release();
+        self.active = false;
+        self.failed = true;
+    }
+
+    /// Forgets what was gathered of the tile `begin` started on, to gather
+    /// it again.
+    fn restart(self: *StrictContributionRecorder, packet_bytes: []const u8) void {
+        if (!self.active) return;
+        @memset(self.heads, none);
+        @memset(self.tails, none);
+        self.items.clearRetainingCapacity();
+        self.segment_lengths.clearRetainingCapacity();
+        self.packets = 0;
+        self.packet_bytes = packet_bytes;
+        self.failed = false;
+    }
+
+    fn giveUp(self: *StrictContributionRecorder) void {
+        self.failed = true;
+    }
+
+    /// The header of `packet` was read into `groups`; the packet's
+    /// code-block data starts at `body_offset` of the packet bytes.
+    fn add(
+        self: *StrictContributionRecorder,
+        packet: packet_plan.Packet,
+        groups: []const StrictPacketAuditBandGroup,
+        present: bool,
+        body_offset: usize,
+    ) error{OutOfMemory}!void {
+        self.packets += 1;
+        if (self.failed or !present) return;
+        if (packet.component >= self.block_base.len - 1) return self.giveUp();
+        const base = self.block_base[packet.component];
+        const count = self.block_base[packet.component + 1] - base;
+        const heads = self.heads[base..][0..count];
+        const tails = self.tails[base..][0..count];
+        var offset: u64 = body_offset;
+        for (groups) |group| {
+            if (group.source_indexes.len != group.decoded.len) return self.giveUp();
+            for (group.source_indexes, group.decoded) |block, decoded| {
+                if (!decoded.included) continue;
+                const byte_length = std.math.cast(u32, decoded.byte_length) orelse return self.giveUp();
+                const cleanup_pass = decoded.ht_cleanup_pass orelse StrictTileContributions.Item.no_cleanup_pass;
+                if (block >= count or
+                    decoded.segment_count > decoded.segment_lengths.len or
+                    decoded.segment_count > ebcot.max_block_segments or
+                    (decoded.ht_cleanup_pass != null and cleanup_pass == StrictTileContributions.Item.no_cleanup_pass) or
+                    self.items.items.len >= none or
+                    self.segment_lengths.items.len > none - ebcot.max_block_segments or
+                    offset > self.packet_bytes.len or byte_length > self.packet_bytes.len - offset)
+                {
+                    return self.giveUp();
+                }
+                const index: u32 = @intCast(self.items.items.len);
+                // A block is first included once, and its layers go up.
+                const before = tails[block];
+                if (before == none) {
+                    if (!decoded.first_inclusion) return self.giveUp();
+                    heads[block] = index;
+                } else {
+                    const earlier = &self.items.items[before];
+                    if (decoded.first_inclusion or earlier.layer >= packet.layer) return self.giveUp();
+                    earlier.next = index;
+                }
+                tails[block] = index;
+                var segments: u32 = none;
+                if (decoded.segment_count != 1 or decoded.segment_lengths[0] != byte_length) {
+                    segments = @intCast(self.segment_lengths.items.len);
+                    try self.segment_lengths.ensureUnusedCapacity(self.allocator, decoded.segment_count);
+                    for (decoded.segment_lengths[0..decoded.segment_count]) |length| {
+                        self.segment_lengths.appendAssumeCapacity(std.math.cast(u32, length) orelse return self.giveUp());
+                    }
+                }
+                try self.items.append(self.allocator, .{
+                    .offset = offset,
+                    .byte_length = byte_length,
+                    .next = none,
+                    .segments = segments,
+                    .layer = packet.layer,
+                    .pass_count = decoded.pass_count,
+                    .ht_cleanup_pass = cleanup_pass,
+                    .zero_bitplanes = decoded.zero_bitplanes,
+                    .segment_count = decoded.segment_count,
+                    .first_inclusion = decoded.first_inclusion,
+                    .part1_in_mixed = decoded.part1_in_mixed,
+                });
+                offset += byte_length;
+            }
+        }
+    }
+
+    /// `add` for a packet whose data lies at `body` of `packet_bytes`.
+    fn addAt(
+        self: *StrictContributionRecorder,
+        packet: packet_plan.Packet,
+        groups: []const StrictPacketAuditBandGroup,
+        present: bool,
+        body: []const u8,
+    ) error{OutOfMemory}!void {
+        const base = @intFromPtr(self.packet_bytes.ptr);
+        const at = @intFromPtr(body.ptr);
+        if (present and (at < base or at - base > self.packet_bytes.len)) self.giveUp();
+        return self.add(packet, groups, present, at -% base);
+    }
+
+    /// What was gathered, for the tile whose packets are `catalog`'s; null
+    /// where it does not stand for every packet header of the tile.
+    fn finish(self: *StrictContributionRecorder, catalog: StrictPacketCatalog) error{OutOfMemory}!?*StrictTileContributions {
+        if (self.failed or self.packets != catalog.entries.len) return null;
+        if (self.packet_bytes.ptr != catalog.packet_bytes.ptr or self.packet_bytes.len != catalog.packet_bytes.len) return null;
+        const allocator = self.allocator;
+        const result = try allocator.create(StrictTileContributions);
+        errdefer allocator.destroy(result);
+        // The lists keep their room for the next tile.
+        const items = try allocator.dupe(StrictTileContributions.Item, self.items.items);
+        errdefer allocator.free(items);
+        const segment_lengths = try allocator.dupe(u32, self.segment_lengths.items);
+        result.* = .{
+            .allocator = allocator,
+            .block_base = self.block_base,
+            .heads = self.heads,
+            .items = items,
+            .segment_lengths = segment_lengths,
+        };
+        self.block_base = &.{};
+        self.heads = &.{};
+        self.idle();
+        return result;
     }
 };
 
@@ -6371,7 +6638,11 @@ fn auditStrictPacketCatalogKeepingGeometry(
         geometries = try StrictComponentGeometrySet.create(allocator, header);
     }
     catalog.geometries = geometries;
-    _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, header, catalog.*, 0, 0);
+    var recorder = StrictContributionRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    if (geometries) |set| try recorder.begin(set, header.component_count, catalog.packet_bytes);
+    _ = try auditStrictPacketCatalogHeadersRecording(allocator, header, catalog.*, 0, 0, &recorder);
+    catalog.contributions = try recorder.finish(catalog.*);
     if (geometries == null) {
         // The tile's reader read every header without leaving a geometry
         // and the audit took its word: none was asked for, so one that
@@ -6440,6 +6711,8 @@ fn checkStrictMultiTilePacketHeaders(
     // has had to take a geometry's room: no more geometry is kept then.
     var geometries_top: u32 = 0;
     var geometry_room = true;
+    var recorder = StrictContributionRecorder{ .allocator = allocator };
+    defer recorder.deinit();
     var tile_index: u32 = 0;
     while (tile_index < context.grid.tileCount()) : (tile_index += 1) {
         const tile = context.grid.tile(tile_index) catch return CodestreamError.InvalidCodestream;
@@ -6458,7 +6731,9 @@ fn checkStrictMultiTilePacketHeaders(
         const geometries = try StrictComponentGeometrySet.create(allocator, tile_header);
         var geometries_kept = false;
         defer if (!geometries_kept) geometries.destroy();
-        var catalog = try readStrictMultiTilePacketCatalogForTile(
+        // What the headers hold is kept with the geometry.
+        if (geometry_room) try recorder.begin(geometries, tile_header.component_count, bytes) else recorder.idle();
+        var catalog = try readStrictMultiTilePacketCatalogForTileRecording(
             allocator,
             bytes,
             context.spans.items,
@@ -6473,11 +6748,15 @@ fn checkStrictMultiTilePacketHeaders(
             if (context.main_header.ppm_headers) |headers| headers else null,
             true,
             geometries,
+            &recorder,
         );
         var kept = false;
         defer if (!kept) catalog.deinit();
         catalog.geometries = geometries;
-        _ = try auditStrictPacketCatalogHeadersDiscardingPayload(allocator, tile_header, catalog, 0, 0);
+        // The reader recorded the headers it read; where it did not read
+        // them all, the audit reads them all and records.
+        if (catalog.parsed_payload_bytes == null) recorder.restart(catalog.packet_bytes);
+        _ = try auditStrictPacketCatalogHeadersRecording(allocator, tile_header, catalog, 0, 0, &recorder);
         checked.fewest_levels = @min(checked.fewest_levels, tile_header.levels);
         var native_levels = tile_header.levels;
         if (componentCodingSliceForHeader(tile_header)) |coding| {
@@ -6497,7 +6776,15 @@ fn checkStrictMultiTilePacketHeaders(
                 keep.bytes.* -= set.heldBytes();
                 set.destroy();
                 keep.geometries[geometries_top] = null;
-                if (keep.catalogs[geometries_top]) |*lender| lender.geometries = null;
+                if (keep.catalogs[geometries_top]) |*lender| {
+                    lender.geometries = null;
+                    // Of no use without the geometry.
+                    if (lender.contributions) |contributions| {
+                        keep.bytes.* -= contributions.heldBytes();
+                        contributions.destroy();
+                        lender.contributions = null;
+                    }
+                }
             }
         }
         if (held <= keep.limit -| keep.bytes.*) {
@@ -6509,6 +6796,15 @@ fn checkStrictMultiTilePacketHeaders(
                 keep.bytes.* += geometry_held;
                 geometries_kept = true;
                 geometries_top = tile_index + 1;
+                if (try recorder.finish(catalog)) |contributions| {
+                    const contributions_held = contributions.heldBytes();
+                    if (contributions_held <= keep.limit -| keep.bytes.*) {
+                        catalog.contributions = contributions;
+                        keep.bytes.* += contributions_held;
+                    } else {
+                        contributions.destroy();
+                    }
+                }
             } else {
                 catalog.geometries = null;
             }
@@ -10053,28 +10349,40 @@ fn readStrictPacketBlockCatalogWithHeaderProfiled(
         null;
     defer if (frame) |*found| found.deinit();
     var audit = StrictPacketHeaderAudit{};
-    var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+    var finalize_start = header_start;
+    var build = (try strictPartialBlockCatalogFromContributions(
         allocator,
         header,
         catalog,
         resolution_reduction,
         quality_layer_limit,
-        true,
         region,
-        &audit,
-        threads,
-        frame != null,
-    );
-    defer assemblies.deinit();
-    if (timings) |t| t.packet_catalog_header_ns += elapsedNs(header_start);
-
-    const finalize_start = monotonicNs();
-    var build = try strictPacketBlockCatalogFromAssembliesForFrame(
-        allocator,
-        assemblies.assemblies[0..assemblies.initialized],
         if (frame) |*found| found else null,
-        threads,
-    );
+        &audit,
+    )) orelse walked: {
+        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+            allocator,
+            header,
+            catalog,
+            resolution_reduction,
+            quality_layer_limit,
+            true,
+            region,
+            &audit,
+            threads,
+            frame != null,
+        );
+        defer assemblies.deinit();
+        if (timings) |t| t.packet_catalog_header_ns += elapsedNs(header_start);
+
+        finalize_start = monotonicNs();
+        break :walked try strictPacketBlockCatalogFromAssembliesForFrame(
+            allocator,
+            assemblies.assemblies[0..assemblies.initialized],
+            if (frame) |*found| found else null,
+            threads,
+        );
+    };
     errdefer build.catalog.deinit();
     build.catalog.lendDecodedBlocks(catalog);
     if (build.stats.bytes != audit.retained_payload_bytes) return CodestreamError.InvalidCodestream;
@@ -12975,6 +13283,20 @@ fn auditStrictPacketCatalogHeadersDiscardingPayload(
     resolution_reduction: u8,
     quality_layer_limit: u16,
 ) !u64 {
+    return auditStrictPacketCatalogHeadersRecording(allocator, header, catalog, resolution_reduction, quality_layer_limit, null);
+}
+
+/// `auditStrictPacketCatalogHeadersDiscardingPayload` that leaves in
+/// `recorder` what the headers it reads hold. A tile whose reader read them
+/// (`parsed_payload_bytes`) leaves nothing here: the reader was to record.
+fn auditStrictPacketCatalogHeadersRecording(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketCatalog,
+    resolution_reduction: u8,
+    quality_layer_limit: u16,
+    recorder: ?*StrictContributionRecorder,
+) !u64 {
     if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
     const retained_layer_count = if (quality_layer_limit == 0)
         header.layers
@@ -13026,6 +13348,7 @@ fn auditStrictPacketCatalogHeadersDiscardingPayload(
         .use_packet_group_arena = !persistent_precinct_state,
         .persistent_precinct_state = persistent_precinct_state,
         .stateful_groups = if (stateful_groups) |*groups| groups else null,
+        .recorder = recorder,
     };
     defer state.deinit();
     var audit = StrictPacketHeaderAudit{};
@@ -13336,6 +13659,9 @@ const StrictCatalogEntryState = struct {
     active_group_count: usize = 0,
     /// Where a chunked walk puts the payloads instead.
     payload_target: StrictPayloadTarget = .{},
+    /// Where the walk that checks a tile for `OpenedCodestream` leaves what
+    /// the headers hold.
+    recorder: ?*StrictContributionRecorder = null,
 
     fn deinit(self: *StrictCatalogEntryState) void {
         if (!self.persistent_precinct_state and !self.use_packet_group_arena) {
@@ -13371,6 +13697,7 @@ fn assembleStrictCatalogEntry(
         } else false;
         if (!keeps_block) {
             audit.skipped_packets += 1;
+            if (state.recorder) |gathered| gathered.giveUp();
             return;
         }
     }
@@ -13402,7 +13729,7 @@ fn assembleStrictCatalogEntry(
     } else state.active_group_storage[0..state.active_group_count];
 
     if (selected.len == 0) {
-        const read = try readStrictPacketHeaderForAudit(packet_view, entry.packet, &.{}, null, &.{}, .{});
+        const read = try readStrictPacketHeaderForAudit(packet_view, entry.packet, &.{}, null, &.{}, .{}, state.recorder);
         if (read.included_blocks != 0 or read.payload_length != 0) {
             return CodestreamError.InvalidCodestream;
         }
@@ -13425,6 +13752,7 @@ fn assembleStrictCatalogEntry(
         if (retain_payload) &assemblies[entry.packet.component] else null,
         geometry.blocks,
         state.payload_target,
+        state.recorder,
     );
     audit.header_decoded_packets += 1;
     audit.header_bytes += read.header_length;
@@ -13726,6 +14054,7 @@ fn readStrictPacketHeaderForAudit(
     assembly: ?*StrictComponentAssembly,
     source_blocks: []const subband.CodeBlock,
     payload_target: StrictPayloadTarget,
+    recorder: ?*StrictContributionRecorder,
 ) !StrictPacketHeaderRead {
     const header_bytes = if (view.split_header_body) view.header else view.header_and_body;
     const payload_bytes = if (view.split_header_body) view.body else view.header_and_body;
@@ -13757,6 +14086,7 @@ fn readStrictPacketHeaderForAudit(
         if (view.split_header_body) {
             if (header_length != view.header.len or view.body.len != 0) return CodestreamError.InvalidCodestream;
         } else if (header_length != view.header_and_body.len) return CodestreamError.InvalidCodestream;
+        if (recorder) |gathered| try gathered.add(packet, groups, false, 0);
         return .{
             .present = false,
             .header_length = @intCast(header_length),
@@ -13786,6 +14116,9 @@ fn readStrictPacketHeaderForAudit(
         }
     }
     if (cursor != payload_bytes.len) return CodestreamError.InvalidCodestream;
+    if (recorder) |gathered| {
+        try gathered.addAt(packet, groups, true, payload_bytes[if (view.split_header_body) 0 else header_length..]);
+    }
 
     return .{
         .present = packet_included,
@@ -14398,6 +14731,134 @@ fn strictPacketBlockCatalogFromAssembliesForFrame(
     return strictPacketBlockCatalogFromAssembliesCheckedThreaded(allocator, assemblies, threads);
 }
 
+/// The partial catalog of a request on a tile whose packets' contributions
+/// an `OpenedCodestream` kept (`StrictTileContributions`): what the walk over
+/// the tile's packets and `strictPartialBlockCatalogFromAssemblies` give of
+/// the code-blocks the request keeps the data of, made of what the packet
+/// headers were found to hold when the codestream was opened, without
+/// reading one again. The walk read the header of every packet that holds
+/// data of such a block, and with it every other block of the packet's
+/// precinct: all the blocks of a resolution where the tile has one precinct
+/// a resolution. A block's contributions are given to its assembly as the
+/// walk gives them, in the order of the layers. In a stream of one layer
+/// the data stays in the packet bytes.
+///
+/// Null, with `audit` as it was, where the walk has to decide: nothing was
+/// kept for the tile, no view is foreseen, a contribution is refused, or no
+/// partial catalog stands in for the whole one.
+fn strictPartialBlockCatalogFromContributions(
+    allocator: std.mem.Allocator,
+    header: TemporaryHeader,
+    catalog: StrictPacketCatalog,
+    resolution_reduction: u8,
+    quality_layer_limit: u16,
+    region: ?tile_grid.Rect,
+    frame: ?*const StrictWindowFrame,
+    audit: *StrictPacketHeaderAudit,
+) !?StrictPacketBlockCatalogBuild {
+    const contributions = catalog.contributions orelse return null;
+    const view = frame orelse return null;
+    const geometries = catalog.geometries orelse return null;
+    if (!catalog.headers_checked or contributions.block_base.len != @as(usize, header.component_count) + 1) return null;
+    // What the walk refuses before it reads a packet.
+    if (resolution_reduction > header.levels) return CodestreamError.InvalidCodestream;
+    const retained_layer_count = if (quality_layer_limit == 0)
+        header.layers
+    else if (quality_layer_limit <= header.layers)
+        quality_layer_limit
+    else
+        return CodestreamError.InvalidCodestream;
+
+    const one_layer = header.layers == 1;
+    var assemblies = try StrictComponentAssemblySet.initLazy(allocator, header.component_count, geometries, one_layer);
+    defer assemblies.deinit();
+    try initializeStrictLazyAssembliesGeometry(geometries, assemblies.assemblies, header, resolution_reduction, region);
+
+    var retained_bytes: u64 = 0;
+    var included_blocks: u64 = 0;
+    var segment_lengths: [ebcot.max_block_segments]u64 = undefined;
+    const word_bits = @bitSizeOf(usize);
+    const none = StrictTileContributions.none;
+    for (assemblies.assemblies, 0..) |*assembly, component| {
+        const lazy = &assembly.lazy.?;
+        const base = contributions.block_base[component];
+        if (contributions.block_base[component + 1] - base != lazy.source.len) return null;
+        const heads = contributions.heads[base..][0..lazy.source.len];
+        if (one_layer) assembly.borrowed_payloads = catalog.packet_bytes;
+        const target = StrictPayloadTarget{
+            .borrowed = if (one_layer) catalog.packet_bytes else null,
+            .segment_allocator = if (one_layer) null else assembly.payloadAllocator(),
+        };
+        for (lazy.retained, 0..) |word, word_index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const block_index = word_index * word_bits + @ctz(bits);
+                var index = heads[block_index];
+                while (index != none) {
+                    const item = contributions.items[index];
+                    // The layers go up: the rest is past the request's last.
+                    if (item.layer >= retained_layer_count) break;
+                    if (item.segments == none) {
+                        segment_lengths[0] = item.byte_length;
+                    } else {
+                        for (segment_lengths[0..item.segment_count], contributions.segment_lengths[item.segments..][0..item.segment_count]) |*wide, length| {
+                            wide.* = length;
+                        }
+                    }
+                    const decoded = t2.DecodedPacketBlock{
+                        .included = true,
+                        .first_inclusion = item.first_inclusion,
+                        .zero_bitplanes = item.zero_bitplanes,
+                        .pass_count = item.pass_count,
+                        .byte_length = item.byte_length,
+                        .segment_count = item.segment_count,
+                        .segment_lengths = segment_lengths[0..item.segment_count],
+                        .ht_cleanup_pass = if (item.ht_cleanup_pass == StrictTileContributions.Item.no_cleanup_pass) null else item.ht_cleanup_pass,
+                        .part1_in_mixed = item.part1_in_mixed,
+                    };
+                    const offset = std.math.cast(usize, item.offset) orelse return null;
+                    if (offset > catalog.packet_bytes.len or item.byte_length > catalog.packet_bytes.len - offset) return null;
+                    appendStrictPacketAuditBlock(
+                        assembly,
+                        lazy.source,
+                        block_index,
+                        &decoded,
+                        catalog.packet_bytes[offset..][0..item.byte_length],
+                        target,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return null,
+                    };
+                    retained_bytes += item.byte_length;
+                    included_blocks += 1;
+                    // A later item was read later.
+                    if (item.next <= index) return null;
+                    index = item.next;
+                }
+            }
+        }
+    }
+
+    const partial = strictPartialBlockCatalogFromAssemblies(allocator, assemblies.assemblies[0..assemblies.initialized], view) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const build = partial orelse return null;
+    if (build.stats.bytes != retained_bytes) {
+        var refused = build.catalog;
+        refused.deinit();
+        return null;
+    }
+    // Every packet's header was read when the codestream was opened; of
+    // their data, what the request keeps.
+    audit.packets += catalog.entries.len;
+    audit.skipped_packets += catalog.entries.len;
+    audit.payload_bytes += retained_bytes;
+    audit.retained_payload_bytes += retained_bytes;
+    audit.included_blocks += included_blocks;
+    return build;
+}
+
 /// `strictPacketBlockCatalogFromAssembliesChecked` for lazy assemblies and
 /// the view `frame` foresees: a catalog that lists, of every component, the
 /// blocks the view holds and no other (`StrictPacketBlockCatalog.partial`),
@@ -14417,8 +14878,12 @@ fn strictPartialBlockCatalogFromAssemblies(
 ) !?StrictPacketBlockCatalogBuild {
     if (assemblies.len < 1 or assemblies.len > std.math.maxInt(u16)) return CodestreamError.UnsupportedPayload;
     if (frame.kept.len != assemblies.len) return null;
+    // Payloads left in the packet bytes
+    // (`strictPartialBlockCatalogFromContributions`) are every component's
+    // or none's.
+    const borrowed = assemblies[0].borrowed_payloads != null;
     for (assemblies) |assembly| {
-        if (assembly.lazy == null or assembly.borrowed_payloads != null) return null;
+        if (assembly.lazy == null or (assembly.borrowed_payloads != null) != borrowed) return null;
     }
 
     const Tally = struct {
@@ -14486,7 +14951,7 @@ fn strictPartialBlockCatalogFromAssemblies(
             }
         }
         if (kept != null and tally.listed_count == 0) return null;
-        if (assembly.use_component_payloads and assembly.payloads.items.len != tally.payload_total) {
+        if (assembly.use_component_payloads and !borrowed and assembly.payloads.items.len != tally.payload_total) {
             return CodestreamError.InvalidCodestream;
         }
     }
@@ -14494,6 +14959,7 @@ fn strictPartialBlockCatalogFromAssemblies(
     var catalog = try StrictPacketBlockCatalog.init(allocator, @intCast(assemblies.len));
     errdefer catalog.deinit();
     catalog.partial = true;
+    catalog.payloads_borrowed = borrowed;
     catalog.tile_geometries = try allocator.alloc(?*const StrictComponentGeometry, assemblies.len);
     @memset(catalog.tile_geometries, null);
     for (assemblies, tallies, 0..) |*assembly, tally, component| {
@@ -14509,7 +14975,9 @@ fn strictPartialBlockCatalogFromAssemblies(
         catalog.components[component] = dest_blocks;
         if (tally.segment_total > 0) catalog.segment_pools[component] = try allocator.alloc(u64, tally.segment_total);
         const segments = catalog.segment_pools[component];
-        catalog.payloads[component] = if (assembly.use_component_payloads)
+        catalog.payloads[component] = if (assembly.borrowed_payloads) |packet_bytes|
+            packet_bytes
+        else if (assembly.use_component_payloads)
             try assembly.payloads.toOwnedSlice(allocator)
         else if (tally.payload_total > 0)
             try allocator.alloc(u8, tally.payload_total)
@@ -14595,6 +15063,10 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
         untouched_listed: usize = 0,
         set_aside: usize = 0,
         threaded: usize = 0,
+        from_kept: usize = 0,
+        from_kept_in_place: usize = 0,
+        from_kept_blocks: usize = 0,
+        nothing_kept: usize = 0,
     };
     const Check = struct {
         fn blocksEqual(
@@ -14733,6 +15205,59 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
                         try std.testing.expectEqual(next, partial.components[component].len);
                     }
                     counts.partial += 1;
+
+                    // The same catalog made of what the opened codestream
+                    // kept of the packet headers: every block the walk kept
+                    // the data of, as the walk has it.
+                    if (catalog.contributions == null) {
+                        counts.nothing_kept += 1;
+                        continue;
+                    }
+                    var kept_audit = StrictPacketHeaderAudit{};
+                    const kept_build = (try strictPartialBlockCatalogFromContributions(
+                        gpa,
+                        header,
+                        catalog,
+                        reduction,
+                        layer_limit,
+                        region,
+                        &frame,
+                        &kept_audit,
+                    )) orelse return error.TestUnexpectedResult;
+                    var from_kept = kept_build.catalog;
+                    defer from_kept.deinit();
+                    try std.testing.expect(from_kept.partial);
+                    try std.testing.expectEqual(header.layers == 1, from_kept.payloads_borrowed);
+                    try std.testing.expectEqual(kept_build.stats.bytes, kept_audit.retained_payload_bytes);
+                    try std.testing.expectEqual(partial_build.stats.retained_bytes, kept_build.stats.retained_bytes);
+                    for (0..header.component_count) |component| {
+                        try std.testing.expectEqual(partial.components[component].len, from_kept.components[component].len);
+                        try std.testing.expectEqual(partial.tile_geometries[component], from_kept.tile_geometries[component]);
+                        try std.testing.expectEqual(partial.component_widths[component], from_kept.component_widths[component]);
+                        try std.testing.expectEqual(partial.component_heights[component], from_kept.component_heights[component]);
+                        try std.testing.expectEqual(partial.component_x0[component], from_kept.component_x0[component]);
+                        try std.testing.expectEqual(partial.component_y0[component], from_kept.component_y0[component]);
+                        for (partial.components[component], from_kept.components[component], 0..) |walked, made, index| {
+                            try std.testing.expectEqual(walked.source_index, made.source_index);
+                            try std.testing.expectEqual(walked.source_component, made.source_component);
+                            try std.testing.expectEqual(walked.payload_retained, made.payload_retained);
+                            if (walked.payload_retained) {
+                                try blocksEqual(partial, from_kept, component, index, index);
+                                counts.from_kept_blocks += 1;
+                            } else {
+                                // Its data is not read. The walk met it
+                                // where its precinct held a block it kept,
+                                // and has its passes; here it is as it was
+                                // set up.
+                                try std.testing.expectEqual(walked.band_index, made.band_index);
+                                try std.testing.expectEqual(walked.rect, made.rect);
+                                try std.testing.expectEqual(walked.nominal_bitplanes, made.nominal_bitplanes);
+                                try std.testing.expectEqual(@as(u16, 0), made.cumulative_passes);
+                            }
+                        }
+                    }
+                    counts.from_kept += 1;
+                    if (from_kept.payloads_borrowed) counts.from_kept_in_place += 1;
                 }
             }
         }
@@ -14813,6 +15338,11 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
     try std.testing.expect(counts.listed > 500 * rounds and counts.left_out > 500 * rounds);
     try std.testing.expect(counts.untouched_listed > 50 * rounds and counts.set_aside > 5 * rounds);
     try std.testing.expect(counts.refused > 5 * rounds and counts.threaded > 20 * rounds);
+    // And made of the kept contributions, in streams of one layer, whose
+    // data stays in the packets, and of several.
+    try std.testing.expect(counts.from_kept > 60 * rounds and counts.from_kept_blocks > 500 * rounds);
+    try std.testing.expect(counts.from_kept_in_place > 30 * rounds);
+    try std.testing.expect(counts.from_kept - counts.from_kept_in_place > 20 * rounds);
 }
 
 test "an opened codestream finds out once whether a tile's code-blocks cover it" {
@@ -17752,6 +18282,11 @@ fn readStrictMultiTileTilePartPacketCatalog(
                 }
                 const packet_end = try std.math.add(usize, body_start, packet_span.payload_length);
                 if (packet_end > span.end) return CodestreamError.TruncatedData;
+                if (stateful.recorder) |recorder| {
+                    // Offsets are kept only of packets left in `bytes`.
+                    if (!borrowing) recorder.giveUp();
+                    try recorder.add(packet, groups, packet_span.present, body_start);
+                }
 
                 const byte_offset = if (borrowing) packet_start else packet_bytes.items.len;
                 if (!borrowing) {
@@ -17891,6 +18426,46 @@ fn readStrictMultiTilePacketCatalogForTile(
     /// reader derives first otherwise.
     geometries: ?*const StrictComponentGeometrySet,
 ) !StrictPacketCatalog {
+    return readStrictMultiTilePacketCatalogForTileRecording(
+        allocator,
+        bytes,
+        spans,
+        tile_index,
+        tile_header,
+        tile_plan,
+        layers,
+        progression,
+        poc_records,
+        marker_policy,
+        plm_lengths,
+        ppm_headers,
+        borrow_packet_bytes,
+        geometries,
+        null,
+    );
+}
+
+/// `readStrictMultiTilePacketCatalogForTile` that leaves in `recorder` what
+/// the packet headers hold, where the reader read them all itself
+/// (`StrictPacketCatalog.parsed_payload_bytes`) and left the packets in
+/// `bytes`.
+fn readStrictMultiTilePacketCatalogForTileRecording(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    spans: []const StrictMultiTileTilePartSpan,
+    tile_index: u16,
+    tile_header: TemporaryHeader,
+    tile_plan: packet_plan.Plan,
+    layers: u16,
+    progression: ProgressionOrder,
+    poc_records: ?[]const poc.Record,
+    marker_policy: MainHeaderPacketMarkers,
+    plm_lengths: ?plm.PacketLengths,
+    ppm_headers: ?ppm.PackedHeaders,
+    borrow_packet_bytes: bool,
+    geometries: ?*const StrictComponentGeometrySet,
+    recorder: ?*StrictContributionRecorder,
+) !StrictPacketCatalog {
     if (borrow_packet_bytes and ppm_headers == null) {
         if (try readStrictMultiTilePacketCatalogForTileAs(
             allocator,
@@ -17907,6 +18482,7 @@ fn readStrictMultiTilePacketCatalogForTile(
             ppm_headers,
             true,
             geometries,
+            recorder,
         )) |catalog| return catalog;
     }
     return (try readStrictMultiTilePacketCatalogForTileAs(
@@ -17924,6 +18500,7 @@ fn readStrictMultiTilePacketCatalogForTile(
         ppm_headers,
         false,
         geometries,
+        recorder,
     )) orelse CodestreamError.InvalidCodestream;
 }
 
@@ -17944,7 +18521,9 @@ fn readStrictMultiTilePacketCatalogForTileAs(
     ppm_headers: ?ppm.PackedHeaders,
     borrow: bool,
     geometries: ?*const StrictComponentGeometrySet,
+    recorder: ?*StrictContributionRecorder,
 ) !?StrictPacketCatalog {
+    if (recorder) |gathered| gathered.restart(bytes);
     var entries: std.ArrayList(StrictPacketEntry) = .empty;
     errdefer entries.deinit(allocator);
     var packet_bytes: std.ArrayList(u8) = .empty;
@@ -17961,6 +18540,7 @@ fn readStrictMultiTilePacketCatalogForTileAs(
     defer packed_carry.deinit(allocator);
     var stateful = try StrictStatefulPrecinctGroups.initWith(allocator, tile_header, geometries);
     defer stateful.deinit();
+    stateful.recorder = recorder;
     var tile_sequence: ?[]packet_plan.Packet = null;
     defer if (tile_sequence) |sequence| allocator.free(sequence);
     // Stays set while every part read its packet headers to delimit them.
@@ -19149,25 +19729,36 @@ fn decodeStrictMultiTilePlanarToSinkWithContext(
         );
         defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+        const build = (try strictPartialBlockCatalogFromContributions(
             allocator,
             tile_header,
             catalog,
             options.resolution_reduction,
             options.quality_layer_limit,
-            true,
             window.pruningRect(),
-            &audit,
-            1,
-            frame != null,
-        );
-        defer assemblies.deinit();
-        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
-            allocator,
-            assemblies.assemblies[0..assemblies.initialized],
             if (frame) |*found| found else null,
-            1,
-        );
+            &audit,
+        )) orelse walked: {
+            var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+                allocator,
+                tile_header,
+                catalog,
+                options.resolution_reduction,
+                options.quality_layer_limit,
+                true,
+                window.pruningRect(),
+                &audit,
+                1,
+                frame != null,
+            );
+            defer assemblies.deinit();
+            break :walked try strictPacketBlockCatalogFromAssembliesForFrame(
+                allocator,
+                assemblies.assemblies[0..assemblies.initialized],
+                if (frame) |*found| found else null,
+                1,
+            );
+        };
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
         block_catalog.lendDecodedBlocks(catalog);
@@ -19641,25 +20232,36 @@ fn decodeStrictMultiTileNativeToSinkWithContext(
         );
         defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+        const build = (try strictPartialBlockCatalogFromContributions(
             allocator,
             tile_header,
             catalog,
             options.resolution_reduction,
             options.quality_layer_limit,
-            true,
             window.pruningRect(),
-            &audit,
-            1,
-            frame != null,
-        );
-        defer assemblies.deinit();
-        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
-            allocator,
-            assemblies.assemblies[0..assemblies.initialized],
             if (frame) |*found| found else null,
-            1,
-        );
+            &audit,
+        )) orelse walked: {
+            var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+                allocator,
+                tile_header,
+                catalog,
+                options.resolution_reduction,
+                options.quality_layer_limit,
+                true,
+                window.pruningRect(),
+                &audit,
+                1,
+                frame != null,
+            );
+            defer assemblies.deinit();
+            break :walked try strictPacketBlockCatalogFromAssembliesForFrame(
+                allocator,
+                assemblies.assemblies[0..assemblies.initialized],
+                if (frame) |*found| found else null,
+                1,
+            );
+        };
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
         block_catalog.lendDecodedBlocks(catalog);
@@ -20051,27 +20653,39 @@ fn decodeStrictMultiTileImageToSinkWithContext(
         );
         defer if (frame) |*found| found.deinit();
         var audit = StrictPacketHeaderAudit{};
-        var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+        var finalize_start = header_start;
+        const build = (try strictPartialBlockCatalogFromContributions(
             allocator,
             tile_header,
             catalog,
             options.resolution_reduction,
             options.quality_layer_limit,
-            true,
             window.pruningRect(),
-            &audit,
-            1,
-            frame != null,
-        );
-        defer assemblies.deinit();
-        const finalize_start = monotonicNs();
-        if (timings) |t| t.packet_catalog_header_ns += finalize_start - header_start;
-        const build = try strictPacketBlockCatalogFromAssembliesForFrame(
-            allocator,
-            assemblies.assemblies[0..assemblies.initialized],
             if (frame) |*found| found else null,
-            1,
-        );
+            &audit,
+        )) orelse walked: {
+            var assemblies = try assembleStrictPacketCatalogHeadersThreaded(
+                allocator,
+                tile_header,
+                catalog,
+                options.resolution_reduction,
+                options.quality_layer_limit,
+                true,
+                window.pruningRect(),
+                &audit,
+                1,
+                frame != null,
+            );
+            defer assemblies.deinit();
+            finalize_start = monotonicNs();
+            if (timings) |t| t.packet_catalog_header_ns += finalize_start - header_start;
+            break :walked try strictPacketBlockCatalogFromAssembliesForFrame(
+                allocator,
+                assemblies.assemblies[0..assemblies.initialized],
+                if (frame) |*found| found else null,
+                1,
+            );
+        };
         var block_catalog = build.catalog;
         defer block_catalog.deinit();
         block_catalog.lendDecodedBlocks(catalog);
@@ -22424,6 +23038,20 @@ fn compactStrictPacketBlockCatalogForReductionWithComponentCoding(
                 needs_compaction = needs_compaction or block.payload_retained;
             }
         }
+        if (catalog.payloads_borrowed) {
+            // The packet bytes hold more than the payloads, and nothing is
+            // moved in them: a block that is not required lets go of its.
+            for (blocks) |*block| {
+                if (strictBlockRequiredForDecode(block.*, bands, reduction) catch unreachable) continue;
+                block.payload_offset = 0;
+                block.payload_retained = false;
+            }
+            retained_total = std.math.add(u64, retained_total, @intCast(retained_len)) catch
+                return CodestreamError.InvalidCodestream;
+            discarded_total = std.math.add(u64, discarded_total, @intCast(discarded_len)) catch
+                return CodestreamError.InvalidCodestream;
+            continue;
+        }
         if (payload_total != payload.len) return CodestreamError.InvalidCodestream;
 
         if (!needs_compaction) {
@@ -24763,6 +25391,9 @@ const StrictStatefulPrecinctGroups = struct {
     owned_geometries: ?*StrictComponentGeometrySet = null,
     component_slots: [][]?Slot,
     initialized_components: usize = 0,
+    /// Where the tile's reader leaves what the headers it reads hold, for
+    /// `OpenedCodestream`.
+    recorder: ?*StrictContributionRecorder = null,
 
     const Slot = struct {
         groups: [max_rpcl_packet_band_groups]StrictPacketAuditBandGroup,
@@ -24875,6 +25506,8 @@ const StrictStatefulPrecinctGroups = struct {
 const StrictPacketSpanRead = struct {
     header_length: usize,
     payload_length: usize,
+    /// The packet's first header bit: a packet without it holds nothing.
+    present: bool,
 };
 
 /// Open-ended variant of readStrictPacketHeaderForAudit for the PLT-less
@@ -24918,7 +25551,7 @@ fn readStrictPacketHeaderSpan(
             }
         }
     }
-    return .{ .header_length = header_length, .payload_length = payload_length };
+    return .{ .header_length = header_length, .payload_length = payload_length, .present = packet_included };
 }
 
 /// ISO A.6.6 and B.12.3 precedence: Tile-part POC > Main POC > COD. A tile

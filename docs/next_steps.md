@@ -1373,7 +1373,21 @@ What is left, in the order of expected gain:
   four threads the gain on HT is smaller for the same reason. The
   32- and 64-bit decodes do not share blocks, the blocks written over
   are the oldest and not the least used, and the one call keeps
-  nothing. The planar and native
+  nothing. Since 2026-12-30 `open` also keeps what the packet headers
+  say of each code-block (the passes and bytes each layer adds and
+  where the bytes lie, 32 bytes for each layer a block is in), and a
+  request with a window makes its code-blocks of that without reading
+  a packet header again; in a codestream of one layer the bytes stay
+  in the packets. The 64-square window asked again takes 0.11 ms where
+  it took 0.20 (gray HT), 0.31 where 0.58 (RGB HT), 0.115 where 0.92
+  (gray Part 1, one precinct a resolution), and 0.79 where 3.7 (RGB
+  9/7 Part 1); a window asked for the first time saves the same 0.15
+  to 4 ms. `open` takes 2 to 7% longer on one-layer images and up to
+  16% on an 8-layer one, and keeps 0.16 to 2 MB more for a 3539x5120
+  image. What the stage still pays is two passes over every code-block
+  of the tile, the listing, and the view; a request without a view and
+  the one call walk the packets as before.
+  The planar and native
   decodes have the
   opened form since
   2026-12-28 (`decodePlanar`, `decodeNative`: a 512-square window at

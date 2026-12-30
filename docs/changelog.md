@@ -5,6 +5,118 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Request On An Opened Codestream Reads No Packet Header Again (0.3.0 line)
+
+- With the entry below, a request that finds its code-blocks decoded
+  is the catalog stage and little else: 0.17 of 0.21 ms of a 64-square
+  gray HT window, 1.2 of 1.4 ms on a Part 1 image with one precinct a
+  resolution. The stage walked the packets of the precincts the window
+  meets and read their headers again, and a packet header is one run
+  of bits about every code-block of its precinct: all the blocks of a
+  resolution, where the image has one precinct a resolution, for the
+  few the window holds. Every block so met was set up, and the bytes
+  of the ones kept were copied into the request's catalog.
+- `open` reads every packet header of every tile. It now keeps what
+  they say of each code-block (`StrictTileContributions`): for every
+  layer that holds data of the block, the coding passes and bytes the
+  layer adds, the zero bit-planes, the codeword segment lengths where
+  there is more than one segment, and where the bytes lie among the
+  tile's packets. That is 32 bytes for each layer a block is in and 4
+  a block. Whichever pass reads the headers at `open` records it
+  (`StrictContributionRecorder`): the tile's reader where it reads
+  them itself to find the packets, the audit of the headers where the
+  packet lengths are signalled, so `open` still reads each header
+  once. A tiled codestream keeps it with the tile's geometry, inside
+  `kept_tile_bytes`; a codestream of one tile always keeps it.
+- A request with a window makes its code-blocks of that
+  (`strictPartialBlockCatalogFromContributions`): each block its
+  region keeps is given its layers' contributions, up to the request's
+  layer limit, by the step the walk gives them with
+  (`appendStrictPacketAuditBlock`), and ends as the walk leaves it. No
+  header is read and no precinct's tag trees are built. In a
+  codestream of one layer the block's bytes stay where they are in the
+  packets and the catalog points at them (`payloads_borrowed`, which
+  the reduction's compaction now leaves in place); with several layers
+  they are gathered into the catalog once, as before. Where it does
+  not apply (nothing kept for the tile, no window view, a contribution
+  the step refuses) the request walks the packets as before, and the
+  walk decides and reports.
+- A request no longer looks at the blocks outside its window in a
+  precinct its window meets, as it has not looked at the blocks of the
+  other precincts since their packets were first passed over: `open`
+  read their headers, and their data is not decoded.
+- The same answers. The 220 files of the entries below, as RGB,
+  planar, and native requests, each asked of the one call, twice of an
+  opened codestream with the default memory, and twice of one with 80
+  KiB or none, in ReleaseSafe: 28,908 requests, 6,610 decoded the
+  same, 22,034 refused by all with the same error, 264 refused at
+  `open` and by the one call, none answered by one and refused by
+  another. (The damaged copies and the large images were run with the
+  entry above, which builds on this one.) A test makes the partial
+  catalog both ways, by the walk and of the kept contributions, for
+  random windows, reductions, and layer limits of 26 fixtures and of
+  damaged copies that still open: 711 catalogs in a Debug run, 421 of
+  one-layer streams with the bytes left in the packets, every block
+  whose data the request keeps equal field for field and byte for
+  byte, the others listed alike.
+- 3539x5120 images made with Kakadu 8.4.1, a request asked again of an
+  opened codestream with the default memory for decoded blocks, the
+  entry below against this one, in ms: the best of 100 to 1,500
+  requests in each of five interleaved runs on one thread and four on
+  four.
+
+  | file | window, reduction | again, one thread | again, four threads |
+  |---|---|---|---|
+  | gray 5/3 HT, one tile | 16, 3 | 0.047 to 0.023 | 0.064 to 0.033 |
+  | gray 5/3 HT, one tile | 64, 0 | 0.199 to 0.111 | 0.239 to 0.136 |
+  | gray 5/3 HT, one tile | 256, 0 | 0.39 to 0.31 | 0.51 to 0.37 |
+  | gray 5/3 HT, one tile | 512, 2 | 0.154 to 0.092 | 0.175 to 0.115 |
+  | gray 5/3 HT, one tile, native | 64, 0 | 0.49 to 0.38 | 0.54 to 0.43 |
+  | RGB 5/3 HT, one tile | 16, 3 | 0.134 to 0.061 | 0.211 to 0.114 |
+  | RGB 5/3 HT, one tile | 64, 0 | 0.58 to 0.31 | 0.58 to 0.36 |
+  | RGB 5/3 HT, one tile | 256, 0 | 1.10 to 0.81 | 1.05 to 0.98 |
+  | RGB 5/3 HT, one tile | 128, 1 | 0.41 to 0.19 | 0.44 to 0.26 |
+  | RGB 9/7 HT, one tile | 64, 0 | 1.05 to 0.78 | 0.97 to 0.77 |
+  | gray 5/3, one tile | 64, 0 | 0.92 to 0.115 | 1.03 to 0.14 |
+  | RGB 9/7, one tile | 64, 0 | 3.68 to 0.79 | 2.28 to 1.01 |
+  | gray 9/7, 256-sample tiles, 12 layers | 64, 0 | 0.73 to 0.59 | 0.87 to 0.80 |
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 64, 0 | 0.193 to 0.107 | 0.239 to 0.129 |
+  | RGB 5/3, 1024-sample tiles, 8 layers | 64, 0 | 0.59 to 0.31 | 0.78 to 0.44 |
+  | RGB 9/7 HT, 512-sample tiles | 64, 0 | 1.28 to 1.02 | 1.76 to 1.51 |
+  | RGB 9/7 HT, 512-sample tiles | 16, 3 | 0.034 to 0.014 | 0.264 to 0.226 |
+  | RGB 9/7, 256-sample tiles, 12 layers | 64, 0 | 1.17 to 1.05 | 1.83 to 1.71 |
+  | gray 5/3, 64-sample tiles | 16, 0 | 0.009 to 0.006 | 0.017 to 0.012 |
+
+  The stage itself, as the mean over a run's requests on one thread:
+  0.21 to 0.07 ms for the 64-square gray HT window, 0.46 to 0.23 for
+  the RGB one, 1.0 to 0.07 for the gray Part 1 image, 4.0 to 0.28 for
+  the RGB 9/7 Part 1 one, and 0.49 to 0.14 on the 8-layer tiles. A
+  window asked for the first time saves the same: 0.23 to 0.08, 0.63
+  to 0.20, 1.34 to 0.07, 4.3 to 0.22, and 0.67 to 0.18 ms of requests
+  that take 2.4, 4.2, 18, 37, and 32 ms, most of it block decode.
+
+- What it costs. `open` takes 2 to 7% longer on these images where the
+  codestream has one layer (1.94 to 2.04 ms for the gray HT image,
+  5.27 to 5.56 for the RGB one, 1.27 to 1.33 and 4.05 to 4.22 for the
+  Part 1 ones, 3.49 to 3.71 for 512-sample HT tiles) and 10 and 16% on
+  two with 12 and 8 layers (6.0 to 6.6 and 5.8 to 6.7 ms; a third, of
+  12 layers, 13.0 to 13.4), the median of the best of 40 opens in each
+  of twelve interleaved runs. The memory: 162 KiB for the gray image
+  of one tile and 485 KiB for the RGB one (4,494 and 13,482 code-
+  blocks, files of 11.7 and 26 MB), 1.5 MB for the RGB image of
+  8-layer tiles and 1.8 MB for the gray one of 12-layer tiles, which
+  hold 2.9 and 4.9 MB of catalogs and geometry in all, and 2.0 MB of
+  21 for 4,480 tiles of 64 samples. The 104 tiled fixtures keep 28.5
+  MB where they kept 26.6. Recording first into lists that were then
+  sorted by block cost two to three times as much, so the items are
+  kept in the order read, each naming the block's next.
+- What a request that finds its blocks still pays in the stage is two
+  passes over a bit or a record per code-block of the tile (which
+  blocks the region keeps, which the view holds), the listing of its
+  own blocks, and the window view; then the copy out of the memory and
+  the transform. A request without a view (more than half of the tile)
+  walks the packets as before, and so does the one call.
+
 ### An Opened Codestream Keeps The Code-Blocks It Decoded (0.3.0 line)
 
 - With the entries below a small request on an opened codestream is

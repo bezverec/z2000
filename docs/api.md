@@ -850,12 +850,16 @@ Primary public functions:
   small window of an image in one tile costs little more than its own
   code-blocks. The check that such a tile's code-blocks cover its bands
   is made by the first request at each resolution reduction and its
-  answer kept with the geometry.
+  answer kept with the geometry. With the geometry `open` keeps what the
+  packet headers say of each code-block, so such a request reads no
+  packet header again.
   `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
   bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
   catalog (a record of about 80 bytes per packet, and a copy of the packets
-  of a tile with packed packet headers) and the geometry of its code-blocks
-  (a record per code-block and precinct, and a few kilobytes a tile); the
+  of a tile with packed packet headers), the geometry of its code-blocks
+  (a record per code-block and precinct, and a few kilobytes a tile), and
+  with the geometry what the packet headers hold of each code-block (32
+  bytes for each layer a block is in and 4 a block); the
   default is `OpenedCodestream.default_kept_tile_bytes`, 64 MiB. Tiles are
   taken in order while their catalogs fit, and geometry is kept, from the
   first tile on, in what the catalogs leave. What was not kept of a tile

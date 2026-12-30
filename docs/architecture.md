@@ -376,6 +376,39 @@ that placed a block otherwise would fail its own coverage check. The
 one call takes none of this, so it stays the reference the opened
 requests are held to.
 
+The lazy walk still read the header of every packet that holds data of a
+block the region keeps, and a packet header is one run of bits about every
+code-block of its precinct: the tag trees have to be read through for the
+blocks before the one wanted, and on an image with one precinct a
+resolution that is every block of the resolution. `open` reads all the
+headers once anyway, so it keeps what they said
+(`StrictTileContributions`, owned by the tile's packet catalog): an item
+for each layer that holds data of a block, with the passes, bytes, zero
+bit-planes, and segment lengths the header gave (`t2.DecodedPacketBlock`)
+and the place of the bytes in the catalog's packet bytes. Items lie in the
+order the packets were read, each naming the block's item of the next
+layer, with the first item of every block beside them: nothing is sorted,
+and a block's layers are met in order whatever the progression.
+`StrictContributionRecorder` gathers them in the pass that reads the
+headers at `open`: `readStrictPacketHeaderSpan` in the tile's reader, for
+a tile whose packets have no lengths signalled, and
+`readStrictPacketHeaderForAudit` in the audit otherwise. It gives up, and
+the tile is kept without, on anything it cannot hold (a field too wide, a
+block included out of order, bytes outside the packet bytes), and what it
+gathered counts only when it stands for every packet of the tile.
+`strictPartialBlockCatalogFromContributions` then serves a request that
+has a frame: lazy assemblies as for the walk, the same bit per block for
+what the region keeps, and for each such block its items up to the
+request's layer limit, handed to `appendStrictPacketAuditBlock` as the
+walk hands a header's blocks, so the assembly is the walk's for those
+blocks and `strictPartialBlockCatalogFromAssemblies` builds the catalog of
+it. A codestream of one layer leaves the bytes in the packets
+(`StrictComponentAssembly.borrowed_payloads`, a catalog with
+`payloads_borrowed`, which `compactStrictPacketBlockCatalogForReduction`
+does not move); several layers are gathered into the catalog's own buffer.
+Any refusal on this path returns null and the walk runs instead, so errors
+are still the walk's.
+
 Past the catalog a small request is Tier-1 of whole code-blocks, and the
 next request nearby decodes most of them again. An opened codestream
 therefore keeps decoded code-blocks (`src/block_cache.zig`, lent to a
