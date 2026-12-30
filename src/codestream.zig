@@ -4764,13 +4764,16 @@ const StrictComponentAssembly = struct {
         const retained = try allocator.alloc(usize, (source.len + @bitSizeOf(usize) - 1) / @bitSizeOf(usize));
         errdefer allocator.free(retained);
         @memset(retained, 0);
+        const met = try allocator.alloc(usize, retained.len);
+        errdefer allocator.free(met);
+        @memset(met, 0);
         const bands = try allocator.alloc(StrictLazyAssemblyBlocks.BandStart, band_count);
         for (bands) |*band| band.* = .{};
         return .{
             .allocator = allocator,
             .blocks = &.{},
             .payload_arena = std.heap.ArenaAllocator.init(allocator),
-            .lazy = .{ .geometry = geometry, .source = source, .slots = slots, .retained = retained, .bands = bands },
+            .lazy = .{ .geometry = geometry, .source = source, .slots = slots, .retained = retained, .met = met, .bands = bands },
         };
     }
 
@@ -4802,6 +4805,7 @@ const StrictComponentAssembly = struct {
         }
         self.allocator.free(lazy.slots);
         self.allocator.free(lazy.retained);
+        self.allocator.free(lazy.met);
         self.allocator.free(lazy.bands);
         self.lazy = null;
         self.blocks = blocks;
@@ -4839,6 +4843,7 @@ const StrictComponentAssembly = struct {
             // The chunks of blocks were in the arena.
             self.allocator.free(lazy.slots);
             self.allocator.free(lazy.retained);
+            self.allocator.free(lazy.met);
             self.allocator.free(lazy.bands);
         }
         self.allocator.free(self.blocks);
@@ -4860,6 +4865,8 @@ const StrictLazyAssemblyBlocks = struct {
     count: u32 = 0,
     /// A bit per block: `StrictRpclBlockAssembly.payload_retained`.
     retained: []usize,
+    /// A bit per block: it has a place in `chunks`.
+    met: []usize,
     /// Per band: what a block of the band starts with.
     bands: []BandStart,
 
@@ -4912,6 +4919,8 @@ const StrictLazyAssemblyBlocks = struct {
         const block = &self.chunks.items[slot / chunk_blocks][slot % chunk_blocks];
         block.* = self.start(block_index);
         self.slots[block_index] = slot;
+        const bits = @bitSizeOf(usize);
+        self.met[block_index / bits] |= @as(usize, 1) << @intCast(block_index % bits);
         self.count += 1;
         return block;
     }
@@ -5191,6 +5200,220 @@ const RpclBlockIndex = struct {
     }
 };
 
+/// The code-blocks of a tile-component as the grid they form in each band:
+/// its column and row edges, in the band's absolute coordinates, and the
+/// block of each cell. With it the blocks a window meets are found without
+/// looking at the others (`mark`), where the tests of one block
+/// (`StrictRegionBandWindows.retainsBlock`, `StrictWindowView.viewPart`)
+/// had to be made of every block of the tile-component. `build` makes one
+/// only where those tests can fail of no block and every block is a cell,
+/// so that what `mark` sets is what they answer.
+const StrictBlockGrid = struct {
+    bands: []Band,
+    /// The block of each cell, row after row, band after band.
+    cells: []u32,
+    /// Each band's column edges, one more than its columns, then its row
+    /// edges.
+    edges: []u32,
+    /// The bands that hold a block, by their first block.
+    order: []u32,
+
+    const Band = struct {
+        cells: u32 = 0,
+        edges: u32 = 0,
+        columns: u32 = 0,
+        rows: u32 = 0,
+    };
+
+    const Span = struct { x0: u32, x1: u32, y0: u32, y1: u32 };
+
+    /// A tile-component of fewer blocks is given none at `open`: about a
+    /// block a band, where asking every block costs no more.
+    const min_blocks = 64;
+
+    /// The block in its band's absolute coordinates, as the tests of one
+    /// block place it; null where they would refuse it.
+    fn span(band: subband.Band, rect: subband.Rect) ?Span {
+        if (rect.x < band.rect.x or rect.y < band.rect.y) return null;
+        const x0 = std.math.add(u64, band.origin_x, rect.x - band.rect.x) catch return null;
+        const y0 = std.math.add(u64, band.origin_y, rect.y - band.rect.y) catch return null;
+        const x1 = std.math.add(u64, x0, rect.width) catch return null;
+        const y1 = std.math.add(u64, y0, rect.height) catch return null;
+        if (x1 <= x0 or y1 <= y0) return null;
+        return .{
+            .x0 = std.math.cast(u32, x0) orelse return null,
+            .x1 = std.math.cast(u32, x1) orelse return null,
+            .y0 = std.math.cast(u32, y0) orelse return null,
+            .y1 = std.math.cast(u32, y1) orelse return null,
+        };
+    }
+
+    /// Where `value` is among the ascending `starts`. A block's follows the
+    /// one before it in the row, or is in its column or row.
+    fn find(starts: []const u32, value: u32, hint: *u32) ?u32 {
+        var at = hint.*;
+        if (at < starts.len and starts[at] != value) at += 1;
+        if (at >= starts.len or starts[at] != value) {
+            var lo: usize = 0;
+            var hi: usize = starts.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (starts[mid] < value) lo = mid + 1 else hi = mid;
+            }
+            if (lo == starts.len or starts[lo] != value) return null;
+            at = @intCast(lo);
+        }
+        hint.* = at;
+        return at;
+    }
+
+    /// Null where the blocks are not such a grid.
+    fn build(allocator: std.mem.Allocator, bands: []const subband.Band, blocks: []const subband.CodeBlock) error{OutOfMemory}!?StrictBlockGrid {
+        if (bands.len == 0 or blocks.len == 0 or blocks.len >= std.math.maxInt(u32)) return null;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const PerBand = struct {
+            count: u32 = 0,
+            /// Where its starts lie in `xs` and `ys`.
+            first: u32 = 0,
+            columns: u32 = 0,
+            rows: u32 = 0,
+            x_end: u32 = 0,
+            y_end: u32 = 0,
+            x_hint: u32 = 0,
+            y_hint: u32 = 0,
+        };
+        const per_band = try scratch.alloc(PerBand, bands.len);
+        @memset(per_band, .{});
+        const order = try scratch.alloc(u32, bands.len);
+        var ordered: usize = 0;
+        for (blocks) |block| {
+            if (block.band_index >= bands.len) return null;
+            const of = &per_band[block.band_index];
+            if (of.count == 0) {
+                // What a block of a level past the first band's is refused for.
+                if (bands[block.band_index].level > bands[0].level) return null;
+                order[ordered] = @intCast(block.band_index);
+                ordered += 1;
+            }
+            of.count += 1;
+        }
+        var total: u32 = 0;
+        for (per_band) |*of| {
+            of.first = total;
+            total += of.count;
+        }
+        // Each band's column and row starts, in the order new ones are met:
+        // ascending where the blocks come precinct after precinct, row
+        // after row.
+        const xs = try scratch.alloc(u32, blocks.len);
+        const ys = try scratch.alloc(u32, blocks.len);
+        for (blocks) |block| {
+            const of = &per_band[block.band_index];
+            const at = span(bands[block.band_index], block.rect) orelse return null;
+            if (of.columns == 0 or at.x0 > xs[of.first + of.columns - 1]) {
+                xs[of.first + of.columns] = at.x0;
+                of.columns += 1;
+            }
+            if (of.rows == 0 or at.y0 > ys[of.first + of.rows - 1]) {
+                ys[of.first + of.rows] = at.y0;
+                of.rows += 1;
+            }
+            of.x_end = @max(of.x_end, at.x1);
+            of.y_end = @max(of.y_end, at.y1);
+        }
+        var edge_total: usize = 0;
+        for (per_band) |of| {
+            if (of.count == 0) continue;
+            if (@as(u64, of.columns) * of.rows != of.count) return null;
+            edge_total += @as(usize, of.columns) + of.rows + 2;
+        }
+        if (edge_total >= std.math.maxInt(u32)) return null;
+
+        var grid = StrictBlockGrid{ .bands = &.{}, .cells = &.{}, .edges = &.{}, .order = &.{} };
+        var kept = false;
+        defer if (!kept) grid.deinit(allocator);
+        grid.bands = try allocator.alloc(Band, bands.len);
+        @memset(grid.bands, .{});
+        grid.cells = try allocator.alloc(u32, blocks.len);
+        @memset(grid.cells, std.math.maxInt(u32));
+        grid.edges = try allocator.alloc(u32, edge_total);
+        grid.order = try allocator.dupe(u32, order[0..ordered]);
+        var edge_cursor: u32 = 0;
+        for (per_band, grid.bands) |of, *band| {
+            if (of.count == 0) continue;
+            band.* = .{ .cells = of.first, .edges = edge_cursor, .columns = of.columns, .rows = of.rows };
+            const column_edges = grid.edges[edge_cursor..][0 .. of.columns + 1];
+            @memcpy(column_edges[0..of.columns], xs[of.first..][0..of.columns]);
+            column_edges[of.columns] = of.x_end;
+            const row_edges = grid.edges[edge_cursor + of.columns + 1 ..][0 .. of.rows + 1];
+            @memcpy(row_edges[0..of.rows], ys[of.first..][0..of.rows]);
+            row_edges[of.rows] = of.y_end;
+            edge_cursor += of.columns + of.rows + 2;
+        }
+        // Every block is a cell of its own, from edge to edge.
+        for (blocks, 0..) |block, block_index| {
+            const of = &per_band[block.band_index];
+            const band = grid.bands[block.band_index];
+            const at = span(bands[block.band_index], block.rect) orelse return null;
+            const column_edges = grid.columnEdges(band);
+            const row_edges = grid.rowEdges(band);
+            const column = find(column_edges[0..band.columns], at.x0, &of.x_hint) orelse return null;
+            const row = find(row_edges[0..band.rows], at.y0, &of.y_hint) orelse return null;
+            if (column_edges[column + 1] != at.x1 or row_edges[row + 1] != at.y1) return null;
+            const cell = &grid.cells[band.cells + @as(usize, row) * band.columns + column];
+            if (cell.* != std.math.maxInt(u32)) return null;
+            cell.* = @intCast(block_index);
+        }
+        kept = true;
+        return grid;
+    }
+
+    fn deinit(self: *StrictBlockGrid, allocator: std.mem.Allocator) void {
+        allocator.free(self.bands);
+        allocator.free(self.cells);
+        allocator.free(self.edges);
+        allocator.free(self.order);
+        self.* = undefined;
+    }
+
+    fn heldBytes(self: *const StrictBlockGrid) usize {
+        return self.bands.len *| @sizeOf(Band) +| (self.cells.len + self.edges.len + self.order.len) *| @sizeOf(u32);
+    }
+
+    fn columnEdges(self: *const StrictBlockGrid, band: Band) []const u32 {
+        return self.edges[band.edges..][0 .. band.columns + 1];
+    }
+
+    fn rowEdges(self: *const StrictBlockGrid, band: Band) []const u32 {
+        return self.edges[band.edges + band.columns + 1 ..][0 .. band.rows + 1];
+    }
+
+    /// Sets in `bits` the blocks of band `band_index` whose column
+    /// `select.column` takes and whose row `select.row` takes, each given
+    /// the block's edges on its axis.
+    fn mark(self: *const StrictBlockGrid, band_index: usize, bits: []usize, select: anytype) void {
+        const band = self.bands[band_index];
+        if (band.columns == 0) return;
+        const column_edges = self.columnEdges(band);
+        const row_edges = self.rowEdges(band);
+        var first: u32 = 0;
+        while (first < band.columns and !select.column(column_edges[first], column_edges[first + 1])) first += 1;
+        if (first == band.columns) return;
+        var last = band.columns;
+        while (!select.column(column_edges[last - 1], column_edges[last])) last -= 1;
+        const word_bits = @bitSizeOf(usize);
+        for (0..band.rows) |row| {
+            if (!select.row(row_edges[row], row_edges[row + 1])) continue;
+            const cells = self.cells[band.cells + row * band.columns ..][0..band.columns];
+            for (cells[first..last], column_edges[first..last], column_edges[first + 1 .. last + 1]) |block, lo, hi| {
+                if (select.column(lo, hi)) bits[block / word_bits] |= @as(usize, 1) << @intCast(block % word_bits);
+            }
+        }
+    }
+};
+
 const StrictComponentGeometry = struct {
     allocator: std.mem.Allocator,
     plan: packet_plan.Plan,
@@ -5213,6 +5436,9 @@ const StrictComponentGeometry = struct {
     /// out once. Requests on several threads may set a cell at once, all to
     /// the same answer.
     coverage: []std.atomic.Value(u8),
+    /// The blocks as a grid, where an `OpenedCodestream` keeps the
+    /// geometry for its requests' windows and the blocks are one.
+    grid: ?StrictBlockGrid = null,
 
     const coverage_unknown: u8 = 0;
     const coverage_whole: u8 = 1;
@@ -5241,6 +5467,7 @@ const StrictComponentGeometry = struct {
     }
 
     fn deinit(self: *StrictComponentGeometry) void {
+        if (self.grid) |*grid| grid.deinit(self.allocator);
         self.rpcl_index.deinit();
         self.allocator.free(self.coverage);
         self.allocator.free(self.blocks);
@@ -5382,6 +5609,15 @@ const StrictComponentGeometrySet = struct {
         allocator.destroy(self);
     }
 
+    /// Makes each geometry's `StrictBlockGrid`, for a holder whose requests
+    /// have windows.
+    fn indexBlocks(self: *StrictComponentGeometrySet) error{OutOfMemory}!void {
+        for (self.geometries[0..self.initialized]) |*geometry| {
+            if (geometry.grid != null or geometry.blocks.len < StrictBlockGrid.min_blocks) continue;
+            geometry.grid = try StrictBlockGrid.build(geometry.allocator, geometry.bands, geometry.blocks);
+        }
+    }
+
     /// The memory the set owns.
     fn heldBytes(self: *const StrictComponentGeometrySet) usize {
         var held: usize = @sizeOf(StrictComponentGeometrySet);
@@ -5391,6 +5627,7 @@ const StrictComponentGeometrySet = struct {
             held +|= geometry.bands.len *| @sizeOf(subband.Band);
             held +|= geometry.blocks.len *| @sizeOf(subband.CodeBlock);
             held +|= geometry.coverage.len;
+            if (geometry.grid) |grid| held +|= grid.heldBytes();
             held +|= geometry.rpcl_index.cells.len *| @sizeOf(RpclBlockIndexCell);
             for (geometry.rpcl_index.cells) |cell| held +|= cell.indexes.capacity *| @sizeOf(usize);
         }
@@ -6653,6 +6890,7 @@ fn auditStrictPacketCatalogKeepingGeometry(
         };
         catalog.geometries = geometries;
     }
+    if (geometries) |set| try set.indexBlocks();
     return geometries;
 }
 
@@ -6790,6 +7028,7 @@ fn checkStrictMultiTilePacketHeaders(
         if (held <= keep.limit -| keep.bytes.*) {
             catalog.headers_checked = true;
             keep.bytes.* += held;
+            if (geometry_room) try geometries.indexBlocks();
             const geometry_held = geometries.heldBytes();
             if (geometry_room and geometry_held <= keep.limit -| keep.bytes.*) {
                 keep.geometries[tile_index] = geometries;
@@ -14412,6 +14651,22 @@ fn initializeStrictLazyAssembliesGeometry(
         );
         const levels = dwtLevelsFromBands(bands);
         const style = componentCodeBlockStyleForHeader(header, component);
+        if (geometry.grid) |*grid| {
+            // Band after band as the blocks first meet them: what fails,
+            // fails at a band's first block.
+            for (grid.order) |band_index| {
+                const band = bands[band_index];
+                if (strictBandRequiredForReduction(band, resolution_reduction)) {
+                    grid.mark(band_index, lazy.retained, try windows.bandSelect(band));
+                }
+                lazy.bands[band_index] = .{
+                    .known = true,
+                    .nominal_bitplanes = try bandNominalBitplanesForHeader(header, component, band.kind, band.level, levels),
+                    .code_block_style = codeBlockStyleForBand(style, band.kind),
+                };
+            }
+            continue;
+        }
         for (geometry.blocks, 0..) |source, block_index| {
             if (source.band_index >= bands.len) return CodestreamError.InvalidCodestream;
             const band = bands[source.band_index];
@@ -14892,6 +15147,37 @@ fn strictPartialBlockCatalogFromAssemblies(
         listed_count: usize = 0,
         payload_total: usize = 0,
         segment_total: usize = 0,
+
+        /// The checks and the count of a block a packet held data of.
+        fn met(
+            tally: *@This(),
+            assembly: *const StrictComponentAssembly,
+            block: *const StrictRpclBlockAssembly,
+            stats: *StrictAssemblyStats,
+        ) !void {
+            const payload_length = strictAssemblyBlockPayloadLength(assembly.*, block.*);
+            const retained_payload_length = strictAssemblyBlockRetainedPayloadLength(assembly.*, block.*);
+            if (block.payload_retained) {
+                if (retained_payload_length != payload_length) return CodestreamError.InvalidCodestream;
+                tally.payload_total = try std.math.add(usize, tally.payload_total, payload_length);
+            } else if (retained_payload_length != 0) {
+                return CodestreamError.InvalidCodestream;
+            }
+            if (block.cumulative_bytes != 0 or block.cumulative_passes != 0) {
+                if (payload_length != block.cumulative_bytes) return CodestreamError.InvalidCodestream;
+                if (!block.metadata_ready or block.rect.width == 0 or block.rect.height == 0) {
+                    return CodestreamError.InvalidCodestream;
+                }
+                if (block.encoded_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
+                stats.blocks += 1;
+                stats.bytes = try std.math.add(u64, stats.bytes, block.cumulative_bytes);
+                if (block.payload_retained) {
+                    stats.retained_bytes = try std.math.add(u64, stats.retained_bytes, block.cumulative_bytes);
+                }
+                stats.passes = try std.math.add(u64, stats.passes, block.cumulative_passes);
+                stats.t1_ready_blocks += 1;
+            }
+        }
     };
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -14909,32 +15195,42 @@ fn strictPartialBlockCatalogFromAssemblies(
         tally.* = .{ .listed = try scratch.allocator().alloc(usize, (lazy.source.len + word_bits - 1) / word_bits) };
         @memset(tally.listed, 0);
         const kept = frame.kept[component];
-        for (lazy.source, 0..) |source, block_index| {
-            const touched = lazy.touched(block_index);
-            if (touched) |block| {
-                const payload_length = strictAssemblyBlockPayloadLength(assembly.*, block.*);
-                const retained_payload_length = strictAssemblyBlockRetainedPayloadLength(assembly.*, block.*);
-                if (block.payload_retained) {
-                    if (retained_payload_length != payload_length) return CodestreamError.InvalidCodestream;
-                    tally.payload_total = try std.math.add(usize, tally.payload_total, payload_length);
-                } else if (retained_payload_length != 0) {
-                    return CodestreamError.InvalidCodestream;
-                }
-                if (block.cumulative_bytes != 0 or block.cumulative_passes != 0) {
-                    if (payload_length != block.cumulative_bytes) return CodestreamError.InvalidCodestream;
-                    if (!block.metadata_ready or block.rect.width == 0 or block.rect.height == 0) {
-                        return CodestreamError.InvalidCodestream;
+        // With a grid of the blocks, the view's and the region's are found
+        // without the others, and only they and the blocks a packet held
+        // data of are looked at, in the order of the blocks as below. A
+        // component set aside has no block placed.
+        var needed: []const usize = &.{};
+        const by_bits = by_bits: {
+            const kept_component = kept orelse break :by_bits true;
+            if (kept_component >= frame.initialized) break :by_bits false;
+            const grid = if (lazy.geometry.grid) |*made| made else break :by_bits false;
+            if (!frame.placesAs(kept_component, lazy.geometry)) break :by_bits false;
+            const region_bits = try scratch.allocator().alloc(usize, tally.listed.len);
+            @memset(region_bits, 0);
+            frame.markPlacements(kept_component, grid, tally.listed, region_bits);
+            needed = region_bits;
+            break :by_bits true;
+        };
+        if (by_bits) {
+            for (tally.listed, lazy.met, lazy.retained, 0..) |listed_word, met_word, retained_word, word_index| {
+                const missing_word = if (kept == null) 0 else (retained_word | needed[word_index]) & ~listed_word;
+                var bits = listed_word | met_word | missing_word;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bit = bits & (~bits +% 1);
+                    const block_index = word_index * word_bits + @ctz(bits);
+                    const touched = if (met_word & bit != 0) lazy.touched(block_index) else null;
+                    if (touched) |block| try tally.met(assembly, block, &stats);
+                    if (listed_word & bit != 0) {
+                        tally.listed_count += 1;
+                        if (touched) |block| tally.segment_total += block.segment_lengths.items.len;
+                    } else if (missing_word & bit != 0) {
+                        return null;
                     }
-                    if (block.encoded_bitplanes > block.nominal_bitplanes) return CodestreamError.InvalidCodestream;
-                    stats.blocks += 1;
-                    stats.bytes = try std.math.add(u64, stats.bytes, block.cumulative_bytes);
-                    if (block.payload_retained) {
-                        stats.retained_bytes = try std.math.add(u64, stats.retained_bytes, block.cumulative_bytes);
-                    }
-                    stats.passes = try std.math.add(u64, stats.passes, block.cumulative_passes);
-                    stats.t1_ready_blocks += 1;
                 }
             }
+        } else for (lazy.source, 0..) |source, block_index| {
+            const touched = lazy.touched(block_index);
+            if (touched) |block| try tally.met(assembly, block, &stats);
             // A component set aside is decoded without: none of its blocks
             // is read past this point.
             const kept_component = kept orelse continue;
@@ -14988,62 +15284,65 @@ fn strictPartialBlockCatalogFromAssemblies(
         var next: usize = 0;
         var payload_offset: usize = 0;
         var segment_cursor: usize = 0;
-        for (0..lazy.source.len) |block_index| {
-            if ((tally.listed[block_index / word_bits] >> @intCast(block_index % word_bits)) & 1 == 0) continue;
-            // A block no packet held data of is as it was set up.
-            const source = if (lazy.touched(block_index)) |block| block.* else lazy.start(block_index);
-            const payload_length = strictAssemblyBlockPayloadLength(assembly.*, source);
-            const source_payload_offset = if (!source.payload_retained)
-                0
-            else if (assembly.use_component_payloads)
-                source.payload_offset
-            else
-                payload_offset;
-            if (assembly.use_component_payloads and source.payload_retained) {
-                const source_payload_end = try std.math.add(usize, source_payload_offset, payload_length);
-                if (source_payload_end > payloads.len) return CodestreamError.InvalidCodestream;
-            }
-            if (!assembly.use_component_payloads and source.payload_retained and payload_length > 0) {
-                if (payload_offset + payload_length > payloads.len) return CodestreamError.InvalidCodestream;
-                if (source.payload_segments.items.len != 0) {
-                    var gathered: usize = 0;
-                    for (source.payload_segments.items) |segment| {
-                        if (gathered + segment.len > payload_length) return CodestreamError.InvalidCodestream;
-                        @memcpy(payloads[payload_offset + gathered ..][0..segment.len], segment);
-                        gathered += segment.len;
-                    }
-                    if (gathered != payload_length) return CodestreamError.InvalidCodestream;
-                } else {
-                    @memcpy(payloads[payload_offset..][0..payload_length], source.payload.items);
+        for (tally.listed, 0..) |listed_word, word_index| {
+            var listed_bits = listed_word;
+            while (listed_bits != 0) : (listed_bits &= listed_bits - 1) {
+                const block_index = word_index * word_bits + @ctz(listed_bits);
+                // A block no packet held data of is as it was set up.
+                const source = if (lazy.touched(block_index)) |block| block.* else lazy.start(block_index);
+                const payload_length = strictAssemblyBlockPayloadLength(assembly.*, source);
+                const source_payload_offset = if (!source.payload_retained)
+                    0
+                else if (assembly.use_component_payloads)
+                    source.payload_offset
+                else
+                    payload_offset;
+                if (assembly.use_component_payloads and source.payload_retained) {
+                    const source_payload_end = try std.math.add(usize, source_payload_offset, payload_length);
+                    if (source_payload_end > payloads.len) return CodestreamError.InvalidCodestream;
                 }
+                if (!assembly.use_component_payloads and source.payload_retained and payload_length > 0) {
+                    if (payload_offset + payload_length > payloads.len) return CodestreamError.InvalidCodestream;
+                    if (source.payload_segments.items.len != 0) {
+                        var gathered: usize = 0;
+                        for (source.payload_segments.items) |segment| {
+                            if (gathered + segment.len > payload_length) return CodestreamError.InvalidCodestream;
+                            @memcpy(payloads[payload_offset + gathered ..][0..segment.len], segment);
+                            gathered += segment.len;
+                        }
+                        if (gathered != payload_length) return CodestreamError.InvalidCodestream;
+                    } else {
+                        @memcpy(payloads[payload_offset..][0..payload_length], source.payload.items);
+                    }
+                }
+                const dest = &dest_blocks[next];
+                next += 1;
+                dest.* = .{
+                    .metadata_ready = source.metadata_ready,
+                    .band_index = source.band_index,
+                    .rect = source.rect,
+                    .nominal_bitplanes = source.nominal_bitplanes,
+                    .encoded_bitplanes = source.encoded_bitplanes,
+                    .code_block_style = source.code_block_style,
+                    .cumulative_passes = source.cumulative_passes,
+                    .cumulative_bytes = source.cumulative_bytes,
+                    .payload_offset = source_payload_offset,
+                    .payload_length = payload_length,
+                    .payload_retained = source.payload_retained,
+                    .ht_cleanup_pass = source.ht_cleanup_pass,
+                    .source_index = @intCast(block_index),
+                    .source_component = @intCast(component),
+                };
+                if (source.segment_lengths.items.len != 0) {
+                    const count = source.segment_lengths.items.len;
+                    if (segment_cursor + count > segments.len) return CodestreamError.InvalidCodestream;
+                    const lengths = segments[segment_cursor..][0..count];
+                    @memcpy(lengths, source.segment_lengths.items);
+                    dest.segment_lengths = lengths;
+                    segment_cursor += count;
+                }
+                if (!assembly.use_component_payloads and source.payload_retained) payload_offset += payload_length;
             }
-            const dest = &dest_blocks[next];
-            next += 1;
-            dest.* = .{
-                .metadata_ready = source.metadata_ready,
-                .band_index = source.band_index,
-                .rect = source.rect,
-                .nominal_bitplanes = source.nominal_bitplanes,
-                .encoded_bitplanes = source.encoded_bitplanes,
-                .code_block_style = source.code_block_style,
-                .cumulative_passes = source.cumulative_passes,
-                .cumulative_bytes = source.cumulative_bytes,
-                .payload_offset = source_payload_offset,
-                .payload_length = payload_length,
-                .payload_retained = source.payload_retained,
-                .ht_cleanup_pass = source.ht_cleanup_pass,
-                .source_index = @intCast(block_index),
-                .source_component = @intCast(component),
-            };
-            if (source.segment_lengths.items.len != 0) {
-                const count = source.segment_lengths.items.len;
-                if (segment_cursor + count > segments.len) return CodestreamError.InvalidCodestream;
-                const lengths = segments[segment_cursor..][0..count];
-                @memcpy(lengths, source.segment_lengths.items);
-                dest.segment_lengths = lengths;
-                segment_cursor += count;
-            }
-            if (!assembly.use_component_payloads and source.payload_retained) payload_offset += payload_length;
         }
         if (next != dest_blocks.len) return CodestreamError.InvalidCodestream;
         if (!assembly.use_component_payloads and payload_offset != tally.payload_total) return CodestreamError.InvalidCodestream;
@@ -15067,6 +15366,8 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
         from_kept_in_place: usize = 0,
         from_kept_blocks: usize = 0,
         nothing_kept: usize = 0,
+        gridded: usize = 0,
+        without_grid: usize = 0,
     };
     const Check = struct {
         fn blocksEqual(
@@ -15101,6 +15402,15 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
         /// One tile of an opened codestream, with requests of its own.
         fn tile(gpa: std.mem.Allocator, header: TemporaryHeader, catalog: StrictPacketCatalog, random: std.Random, counts: *Counts) !void {
             const geometries = catalog.geometries orelse return;
+            // `open` gives a tile-component of few blocks no grid. Here
+            // each has one, so that every catalog is made both ways.
+            {
+                const set: *StrictComponentGeometrySet = @constCast(geometries);
+                for (set.geometries[0..set.initialized]) |*geometry| {
+                    try std.testing.expectEqual(geometry.blocks.len >= StrictBlockGrid.min_blocks, geometry.grid != null);
+                    if (geometry.grid == null) geometry.grid = try StrictBlockGrid.build(geometry.allocator, geometry.bands, geometry.blocks);
+                }
+            }
             const tile_rect = strictImageReferenceRect(header) catch return;
             for (0..12) |request| {
                 // Small windows mostly: a view has to be half the tile or less.
@@ -15205,6 +15515,42 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
                         try std.testing.expectEqual(next, partial.components[component].len);
                     }
                     counts.partial += 1;
+
+                    // The opened codestream's geometry has the blocks as
+                    // grids, which found the blocks above. Without them
+                    // every block is asked, and the catalog is the same.
+                    {
+                        const set: *StrictComponentGeometrySet = @constCast(geometries);
+                        const grids = try gpa.alloc(?StrictBlockGrid, set.initialized);
+                        defer gpa.free(grids);
+                        var gridded = true;
+                        for (set.geometries[0..set.initialized], grids) |*geometry, *grid| {
+                            grid.* = geometry.grid;
+                            if (geometry.grid == null and geometry.blocks.len != 0) gridded = false;
+                            geometry.grid = null;
+                        }
+                        defer for (set.geometries[0..set.initialized], grids) |*geometry, grid| {
+                            geometry.grid = grid;
+                        };
+                        if (gridded) counts.gridded += 1;
+                        var plain_audit = StrictPacketHeaderAudit{};
+                        var plain = try assembleStrictPacketCatalogHeadersThreaded(gpa, header, catalog, reduction, layer_limit, true, region, &plain_audit, threads, true);
+                        defer plain.deinit();
+                        try std.testing.expectEqual(lazy_audit, plain_audit);
+                        const plain_build = (try strictPartialBlockCatalogFromAssemblies(gpa, plain.assemblies[0..plain.initialized], &frame)) orelse
+                            return error.TestUnexpectedResult;
+                        var plain_catalog = plain_build.catalog;
+                        defer plain_catalog.deinit();
+                        try std.testing.expectEqual(partial_build.stats, plain_build.stats);
+                        for (0..header.component_count) |component| {
+                            try std.testing.expectEqual(partial.components[component].len, plain_catalog.components[component].len);
+                            for (partial.components[component], plain_catalog.components[component], 0..) |found, asked, index| {
+                                try std.testing.expectEqual(found.source_index, asked.source_index);
+                                try blocksEqual(partial, plain_catalog, component, index, index);
+                            }
+                        }
+                        counts.without_grid += 1;
+                    }
 
                     // The same catalog made of what the opened codestream
                     // kept of the packet headers: every block the walk kept
@@ -15343,6 +15689,169 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
     try std.testing.expect(counts.from_kept > 60 * rounds and counts.from_kept_blocks > 500 * rounds);
     try std.testing.expect(counts.from_kept_in_place > 30 * rounds);
     try std.testing.expect(counts.from_kept - counts.from_kept_in_place > 20 * rounds);
+    // Every tile's blocks are grids, and the catalogs were the same without.
+    try std.testing.expectEqual(counts.partial, counts.gridded);
+    try std.testing.expectEqual(counts.partial, counts.without_grid);
+}
+
+test "a block grid holds every block as a cell and marks what the tests of one block take" {
+    const allocator = std.testing.allocator;
+    const fixtures = [_][]const u8{
+        @embedFile("testdata/kakadu-ht-rgb.j2c"),
+        @embedFile("testdata/kakadu-odd-origin-layers.j2c"),
+        @embedFile("testdata/kakadu-rpcl-420-origin-multitile-poc.jp2"),
+        @embedFile("testdata/kakadu-tile-origin-offset-grid.jp2"),
+        @embedFile("testdata/kakadu-97-narrow-tiles.jp2"),
+        @embedFile("testdata/kakadu-mixed-transform-tile.j2c"),
+    };
+    const Select = struct {
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+
+        fn column(self: @This(), lo: u32, hi: u32) bool {
+            return lo < self.x1 and self.x0 < hi;
+        }
+
+        fn row(self: @This(), lo: u32, hi: u32) bool {
+            return lo < self.y1 and self.y0 < hi;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x6772_6964);
+    const random = prng.random();
+    var grids: usize = 0;
+    var marked: usize = 0;
+    var refused: usize = 0;
+    for (fixtures) |fixture| {
+        const soc = std.mem.indexOf(u8, fixture, "\xff\x4f\xff\x51") orelse return error.TestUnexpectedResult;
+        var opened = try OpenedCodestream.open(allocator, fixture[soc..]);
+        defer opened.deinit();
+        var sets: std.ArrayList(*const StrictComponentGeometrySet) = .empty;
+        defer sets.deinit(allocator);
+        switch (opened.state) {
+            .one_call => {},
+            .single_tile => |single| if (single.geometries) |set| try sets.append(allocator, set),
+            .tiles => |tiles| for (tiles.geometries) |kept| if (kept) |set| try sets.append(allocator, set),
+        }
+        try std.testing.expect(sets.items.len != 0);
+        for (sets.items) |set| {
+            for (set.geometries[0..set.initialized]) |*geometry| {
+                try std.testing.expectEqual(geometry.blocks.len >= StrictBlockGrid.min_blocks, geometry.grid != null);
+                if (geometry.blocks.len == 0) continue;
+                var whole = (try StrictBlockGrid.build(allocator, geometry.bands, geometry.blocks)) orelse return error.TestUnexpectedResult;
+                defer whole.deinit(allocator);
+                const grid = &whole;
+                grids += 1;
+                // Every block is one cell, from edge to edge.
+                const seen = try allocator.alloc(bool, geometry.blocks.len);
+                defer allocator.free(seen);
+                @memset(seen, false);
+                var ordered: usize = 0;
+                for (grid.bands, 0..) |band, band_index| {
+                    if (band.columns == 0) continue;
+                    ordered += 1;
+                    const column_edges = grid.columnEdges(band);
+                    const row_edges = grid.rowEdges(band);
+                    for (0..band.rows) |row| {
+                        for (0..band.columns) |column| {
+                            const block_index = grid.cells[band.cells + row * band.columns + column];
+                            try std.testing.expect(!seen[block_index]);
+                            seen[block_index] = true;
+                            const block = geometry.blocks[block_index];
+                            try std.testing.expectEqual(band_index, block.band_index);
+                            const at = StrictBlockGrid.span(geometry.bands[band_index], block.rect).?;
+                            try std.testing.expectEqual(column_edges[column], at.x0);
+                            try std.testing.expectEqual(column_edges[column + 1], at.x1);
+                            try std.testing.expectEqual(row_edges[row], at.y0);
+                            try std.testing.expectEqual(row_edges[row + 1], at.y1);
+                        }
+                    }
+                }
+                try std.testing.expectEqual(ordered, grid.order.len);
+                for (seen) |was| try std.testing.expect(was);
+                // The bands by their first block.
+                var before: ?u32 = null;
+                for (grid.order) |band_index| {
+                    var first: u32 = std.math.maxInt(u32);
+                    for (geometry.blocks, 0..) |block, block_index| {
+                        if (block.band_index == band_index) {
+                            first = @intCast(block_index);
+                            break;
+                        }
+                    }
+                    try std.testing.expect(first != std.math.maxInt(u32));
+                    if (before) |earlier| try std.testing.expect(earlier < first);
+                    before = first;
+                }
+
+                // `mark` sets the blocks whose edges the selection takes.
+                const words = (geometry.blocks.len + @bitSizeOf(usize) - 1) / @bitSizeOf(usize);
+                const by_grid = try allocator.alloc(usize, words);
+                defer allocator.free(by_grid);
+                const by_block = try allocator.alloc(usize, words);
+                defer allocator.free(by_block);
+                for (0..64) |_| {
+                    @memset(by_grid, 0);
+                    @memset(by_block, 0);
+                    const band_index = grid.order[random.uintLessThan(usize, grid.order.len)];
+                    const band = grid.bands[band_index];
+                    const column_edges = grid.columnEdges(band);
+                    const row_edges = grid.rowEdges(band);
+                    const span_x = column_edges[band.columns] - column_edges[0];
+                    const span_y = row_edges[band.rows] - row_edges[0];
+                    // Around the band, so that some selections miss it.
+                    const x0 = column_edges[0] -| 8 + random.uintLessThan(u32, span_x + 16);
+                    const y0 = row_edges[0] -| 8 + random.uintLessThan(u32, span_y + 16);
+                    const select = Select{
+                        .x0 = x0,
+                        .x1 = x0 + random.uintLessThan(u32, span_x + 2),
+                        .y0 = y0,
+                        .y1 = y0 + random.uintLessThan(u32, span_y + 2),
+                    };
+                    grid.mark(band_index, by_grid, select);
+                    for (geometry.blocks, 0..) |block, block_index| {
+                        if (block.band_index != band_index) continue;
+                        const at = StrictBlockGrid.span(geometry.bands[band_index], block.rect).?;
+                        if (select.column(at.x0, at.x1) and select.row(at.y0, at.y1)) {
+                            by_block[block_index / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(block_index % @bitSizeOf(usize));
+                            marked += 1;
+                        }
+                    }
+                    try std.testing.expectEqualSlices(usize, by_block, by_grid);
+                }
+
+                // Blocks that are no grid get none: one missing, one twice,
+                // one a sample wider.
+                if (geometry.blocks.len < 2) continue;
+                const blocks = try allocator.alloc(subband.CodeBlock, geometry.blocks.len + 1);
+                defer allocator.free(blocks);
+                @memcpy(blocks[0..geometry.blocks.len], geometry.blocks);
+                blocks[geometry.blocks.len] = geometry.blocks[random.uintLessThan(usize, geometry.blocks.len)];
+                for ([_][]subband.CodeBlock{ blocks[0 .. geometry.blocks.len - 1], blocks }) |other| {
+                    var none = try StrictBlockGrid.build(allocator, geometry.bands, other);
+                    if (none) |*made| {
+                        // A band's only block may go and leave a grid.
+                        made.deinit(allocator);
+                        try std.testing.expect(other.len < geometry.blocks.len);
+                    } else refused += 1;
+                }
+                // A block that is not the last of its row.
+                for (grid.bands) |band| {
+                    if (band.columns < 2) continue;
+                    blocks[grid.cells[band.cells]].rect.width += 1;
+                    var none = try StrictBlockGrid.build(allocator, geometry.bands, blocks[0..geometry.blocks.len]);
+                    if (none) |*made| {
+                        made.deinit(allocator);
+                        return error.TestUnexpectedResult;
+                    }
+                    refused += 1;
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expect(grids > 20 and marked > 150 and refused > 40);
 }
 
 test "an opened codestream finds out once whether a tile's code-blocks cover it" {
@@ -23312,6 +23821,35 @@ const StrictRegionBandWindows = struct {
         };
     }
 
+    /// `retainsBlock` of a band's blocks by their edges, for
+    /// `StrictBlockGrid.mark`.
+    const BandSelect = struct {
+        all: bool = false,
+        x: StrictRegionSpan = .{ .lo = 0, .hi = 0 },
+        y: StrictRegionSpan = .{ .lo = 0, .hi = 0 },
+
+        fn column(self: BandSelect, lo: u32, hi: u32) bool {
+            return self.all or self.x.intersects(lo, hi);
+        }
+
+        fn row(self: BandSelect, lo: u32, hi: u32) bool {
+            return self.all or self.y.intersects(lo, hi);
+        }
+    };
+
+    /// What `retainsBlock` answers of the blocks of `band`, and fails
+    /// where it fails of every one of them.
+    fn bandSelect(self: *const StrictRegionBandWindows, band: subband.Band) !BandSelect {
+        if (!self.active or band.level <= self.reduction) return .{ .all = true };
+        if (band.level > self.max_level) return CodestreamError.InvalidCodestream;
+        const horizontal = self.horizontal[band.level];
+        const vertical = self.vertical[band.level];
+        return .{
+            .x = if (band.kind == .hl or band.kind == .hh) horizontal.high else horizontal.low,
+            .y = if (band.kind == .lh or band.kind == .hh) vertical.high else vertical.low,
+        };
+    }
+
     fn retainsBlock(
         self: *const StrictRegionBandWindows,
         band: subband.Band,
@@ -24118,6 +24656,57 @@ const StrictWindowFrame = struct {
         }
         frame_kept = true;
         return frame;
+    }
+
+    /// Whether kept component `component` places blocks by the bands of
+    /// `geometry`, so that the grid of its blocks stands for them.
+    fn placesAs(self: *const StrictWindowFrame, component: usize, geometry: *const StrictComponentGeometry) bool {
+        const of = &self.components[component];
+        if (of.bands.len != geometry.bands.len or of.view_bands.len != of.bands.len) return false;
+        for (of.bands, geometry.bands) |own, band| {
+            if (!std.meta.eql(own, band)) return false;
+        }
+        return true;
+    }
+
+    /// `placement` of every block of kept component `component` at once,
+    /// by the grid of its blocks: sets in `listed` the blocks the view
+    /// holds, and in `needed` those the region needs or `placement` cannot
+    /// tell of, which are `missing` where the view does not hold them.
+    fn markPlacements(
+        self: *const StrictWindowFrame,
+        component: usize,
+        grid: *const StrictBlockGrid,
+        listed: []usize,
+        needed: []usize,
+    ) void {
+        const of = &self.components[component];
+        const ViewSelect = struct {
+            x0: u64,
+            x1: u64,
+            y0: u64,
+            y1: u64,
+
+            fn column(view: @This(), lo: u32, hi: u32) bool {
+                return @max(lo, view.x0) < @min(hi, view.x1);
+            }
+
+            fn row(view: @This(), lo: u32, hi: u32) bool {
+                return @max(lo, view.y0) < @min(hi, view.y1);
+            }
+        };
+        for (grid.order) |band_index| {
+            const band = of.bands[band_index];
+            if (!strictBandRequiredForReduction(band, self.reduction)) continue;
+            const view_band = of.view_bands[band_index];
+            grid.mark(band_index, listed, ViewSelect{
+                .x0 = view_band.origin_x,
+                .x1 = @as(u64, view_band.origin_x) + view_band.rect.width,
+                .y0 = view_band.origin_y,
+                .y1 = @as(u64, view_band.origin_y) + view_band.rect.height,
+            });
+            grid.mark(band_index, needed, of.windows.bandSelect(band) catch StrictRegionBandWindows.BandSelect{ .all = true });
+        }
     }
 
     /// Where the view has code-block `source` of kept component

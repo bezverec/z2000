@@ -5,6 +5,101 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Request On An Opened Codestream Looks Only At Its Window's Code-Blocks (0.3.0 line)
+
+- With the entry below, what the catalog stage of a small request
+  still did was ask every code-block of the tile, twice: whether the
+  region keeps its data (`StrictRegionBandWindows.retainsBlock`, as
+  the request's assemblies are set up) and whether the window view
+  holds it (`StrictWindowFrame.placement`, as the catalog is made). On
+  an image of one tile that is 4,494 code-blocks a component for the
+  few tens a 64-square window holds: 0.05 of 0.11 ms of the gray
+  request, most of the stage.
+- The code-blocks of a band are a grid: the precincts' and the code-
+  blocks' partitions lie on one lattice, so every block is a cell
+  between two column edges and two row edges. `open` makes that grid
+  for each tile-component whose geometry it keeps (`StrictBlockGrid`,
+  with the geometry): each band's column and row edges, in the band's
+  own coordinates, and the block of each cell. Both questions ask
+  whether a block's span meets an interval on each axis, so a band's
+  answer is a range of columns and of rows: the first and last column
+  the interval meets, the rows it meets, and the blocks of those cells
+  marked in a bit set (`StrictBlockGrid.mark`).
+  `initializeStrictLazyAssembliesGeometry` marks what the region keeps
+  that way (`StrictRegionBandWindows.bandSelect`), and
+  `strictPartialBlockCatalogFromAssemblies` what the view holds and
+  what the region needs (`StrictWindowFrame.markPlacements`). The
+  catalog is then made of the blocks whose bit is set in either or
+  whose data a packet held (a bit the lazy assembly now keeps as it
+  makes a block's entry), in the order of the blocks, as before.
+- The grid is made only of what is one: `StrictBlockGrid.build` gives
+  none unless every block of the tile-component is exactly one cell of
+  its band, from edge to edge, with nothing the tests of one block
+  would refuse; without a grid every block is asked as before. A tile-
+  component of fewer than 64 code-blocks is given none, there being
+  about a block a band to ask.
+- The same answers. The 220 files as before, with ReleaseSafe: 28,908
+  requests, 6,610 decoded the same, 22,034 refused by all with the
+  same error, none answered by one and refused by another; with 20
+  damaged copies of each, 529,584 requests of 4,012 codestreams,
+  85,553 decoded the same, 280,615 refused by all with the same error,
+  163,416 refused at `open` and by the one call, none differing; and
+  nine 3539x5120 images, 1,188 requests, 440 decoded the same and 748
+  refused by all. The command line (`decode-temp-jp2`, `j2k-to-zraw`,
+  `j2k-to-pgx` with nine sets of options over the same files) gives
+  the same output and errors as before the entry below in all 5,058
+  runs. The test of the entry below now makes each of its catalogs a
+  third way, with the grids taken away, and finds the same blocks;
+  another builds the grid of every tile-component of six fixtures,
+  checks each cell against its block and `mark` against the test of
+  one block for random intervals, and that blocks which are no grid
+  (one missing, one twice, one a sample wider) get none.
+- The requests of the entry below, that entry against this one, in ms:
+  the best single request of five interleaved runs on one thread and
+  four on four.
+
+  | file | window, reduction | again, one thread | again, four threads |
+  |---|---|---|---|
+  | gray 5/3 HT, one tile | 16, 3 | 0.023 to 0.006 | 0.032 to 0.017 |
+  | gray 5/3 HT, one tile | 64, 0 | 0.111 to 0.076 | 0.132 to 0.091 |
+  | gray 5/3 HT, one tile | 256, 0 | 0.31 to 0.28 | 0.38 to 0.34 |
+  | gray 5/3 HT, one tile | 512, 2 | 0.091 to 0.077 | 0.117 to 0.095 |
+  | gray 5/3 HT, one tile, native | 64, 0 | 0.38 to 0.34 | 0.42 to 0.39 |
+  | RGB 5/3 HT, one tile | 16, 3 | 0.062 to 0.011 | 0.109 to 0.062 |
+  | RGB 5/3 HT, one tile | 64, 0 | 0.32 to 0.19 | 0.34 to 0.23 |
+  | RGB 5/3 HT, one tile | 256, 0 | 0.80 to 0.70 | 0.73 to 0.62 |
+  | RGB 5/3 HT, one tile | 128, 1 | 0.19 to 0.125 | 0.23 to 0.17 |
+  | RGB 9/7 HT, one tile | 64, 0 | 0.77 to 0.65 | 0.75 to 0.64 |
+  | gray 5/3, one tile | 64, 0 | 0.113 to 0.074 | 0.133 to 0.089 |
+  | RGB 9/7, one tile | 64, 0 | 0.79 to 0.65 | 0.77 to 0.67 |
+  | gray 5/3, 4096-sample tiles, 256-sample precincts | 64, 0 | 0.104 to 0.074 | 0.117 to 0.094 |
+  | RGB 5/3, 1024-sample tiles, 8 layers | 64, 0 | 0.30 to 0.29 | 0.42 to 0.43 |
+  | gray 9/7, 256-sample tiles, 12 layers | 64, 0 | 0.60 to 0.59 | 0.76 to 0.75 |
+  | RGB 9/7 HT, 512-sample tiles | 64, 0 | 1.01 to 1.00 | 1.42 to 1.43 |
+  | gray 5/3, 64-sample tiles | 16, 0 | 0.006 to 0.006 | 0.014 to 0.014 |
+
+  The stage itself, as the mean over a run's requests on one thread:
+  0.057 to 0.011 ms for the 64-square gray HT window, 0.21 to 0.03 for
+  the RGB one, 0.083 to 0.009 and 0.29 to 0.04 for the Part 1 images,
+  and 0.025 to 0.004 for the 16-square window at reduction 3. With the
+  entry below, the 64-square window asked again takes 0.076 ms where
+  it took 0.20 (gray HT), 0.19 where 0.58 (RGB HT), 0.074 where 0.92
+  (gray Part 1), and 0.65 where 3.7 (RGB 9/7 Part 1). Tiles of a few
+  hundred samples have few code-blocks each and gain nothing; what a
+  request spends there is the layers' bytes gathered and the tiles'
+  own setup.
+
+- What it costs: 4 bytes a code-block, 16 a band, and the edges, 0.66
+  MB more for the 104 tiled fixtures (29.1 MB kept), and at `open` 0.08
+  to 0.19 ms
+  for the images of one tile (2.01 to 2.10 ms for the gray HT image,
+  5.41 to 5.60 for the RGB one, 1.32 to 1.44 and 4.13 to 4.25 for the
+  Part 1 ones), within the noise for the tiled ones.
+- What is left of such a request is the window view and the listing of
+  its own blocks, the copy of the decoded blocks out of the memory,
+  the inverse transform, and the level shift into the output, which is
+  not vectorized.
+
 ### A Request On An Opened Codestream Reads No Packet Header Again (0.3.0 line)
 
 - With the entry below, a request that finds its code-blocks decoded

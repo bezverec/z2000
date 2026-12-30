@@ -1384,9 +1384,17 @@ What is left, in the order of expected gain:
   9/7 Part 1); a window asked for the first time saves the same 0.15
   to 4 ms. `open` takes 2 to 7% longer on one-layer images and up to
   16% on an 8-layer one, and keeps 0.16 to 2 MB more for a 3539x5120
-  image. What the stage still pays is two passes over every code-block
-  of the tile, the listing, and the view; a request without a view and
-  the one call walk the packets as before.
+  image. `open` also makes a grid of each kept tile-component's code-
+  blocks (`StrictBlockGrid`: each band's column and row edges and the
+  block of each cell), by which a request marks the blocks its region
+  keeps and its view holds without asking the others: the same window
+  asked again then takes 0.076 ms (gray HT), 0.19 (RGB HT), 0.074
+  (gray Part 1), and 0.65 (RGB 9/7 Part 1), and a 16-square window at
+  reduction 3 0.006 and 0.011 ms. What is left of such a request is
+  the view, the copy of the decoded blocks, the transform, and the
+  level shift into the output, which is not vectorized; tiles of a few
+  hundred samples gain nothing from the grid, and a request without a
+  view and the one call walk the packets as before.
   The planar and native
   decodes have the
   opened form since

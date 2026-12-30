@@ -409,6 +409,36 @@ does not move); several layers are gathered into the catalog's own buffer.
 Any refusal on this path returns null and the walk runs instead, so errors
 are still the walk's.
 
+That left two questions asked of every code-block of the tile at each
+request: whether the region keeps its data
+(`StrictRegionBandWindows.retainsBlock`, in
+`initializeStrictLazyAssembliesGeometry`) and where the view has it
+(`StrictWindowFrame.placement`, in
+`strictPartialBlockCatalogFromAssemblies`). Both come to whether the
+block's span in its band meets an interval on each axis, and a band's
+code-blocks are a grid, so a kept geometry holds one
+(`StrictComponentGeometry.grid`, a `StrictBlockGrid` made by
+`StrictComponentGeometrySet.indexBlocks` at `open`): per band the column
+edges and the row edges, in the band's absolute coordinates, and for each
+cell the index of its block; `order` lists the bands by their first block,
+so that what fails of a band fails where the loop over the blocks would
+have met it. `build` returns null unless every block is exactly one cell,
+from edge to edge, and none is one the tests of one block refuse (a rect
+before its band's, a span past 32 bits, a band of a level past the
+first's), and tile-components of fewer than `min_blocks` code-blocks get
+none; without a grid the loops over the blocks run as before. `mark` takes
+a selector of columns and of rows, finds the first and last column it
+takes, and sets the bits of those cells' blocks in the rows it takes.
+`StrictRegionBandWindows.bandSelect` is `retainsBlock` as such a selector,
+and `StrictWindowFrame.markPlacements` marks what the view holds
+(`listed`) and what the region needs (`needed`), once `placesAs` has found
+the frame's bands to be the geometry's. The lazy assembly keeps a bit for
+each block a packet held data of (`StrictLazyAssemblyBlocks.met`), and the
+catalog is made of the blocks with a bit in any of the three, word by word
+in block order: the checks made of every block a packet held data of,
+`missing` for a needed block the view does not hold, the entry for a
+listed one.
+
 Past the catalog a small request is Tier-1 of whole code-blocks, and the
 next request nearby decodes most of them again. An opened codestream
 therefore keeps decoded code-blocks (`src/block_cache.zig`, lent to a

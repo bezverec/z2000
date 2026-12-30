@@ -851,13 +851,15 @@ Primary public functions:
   code-blocks. The check that such a tile's code-blocks cover its bands
   is made by the first request at each resolution reduction and its
   answer kept with the geometry. With the geometry `open` keeps what the
-  packet headers say of each code-block, so such a request reads no
-  packet header again.
+  packet headers say of each code-block and a grid of the code-blocks of
+  each band, so such a request reads no packet header again and looks
+  only at the code-blocks of its window.
   `OpenedCodestream.openWithOptions(allocator, bytes, .{ .kept_tile_bytes = n })`
   bounds what `open` keeps of a tiled codestream's tiles: a tile's packet
   catalog (a record of about 80 bytes per packet, and a copy of the packets
   of a tile with packed packet headers), the geometry of its code-blocks
-  (a record per code-block and precinct, and a few kilobytes a tile), and
+  (a record per code-block and precinct, 4 bytes a code-block for the
+  grid of each band's, and a few kilobytes a tile), and
   with the geometry what the packet headers hold of each code-block (32
   bytes for each layer a block is in and 4 a block); the
   default is `OpenedCodestream.default_kept_tile_bytes`, 64 MiB. Tiles are
