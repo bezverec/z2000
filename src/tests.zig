@@ -14156,6 +14156,76 @@ test "parallel 5/3 DWT matches the serial workspace transform byte-for-byte" {
     }
 }
 
+test "threaded inverse 5/3 at an origin matches the one-thread transform" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x53_7a_11);
+    const random = prng.random();
+    var shared_levels: usize = 0;
+    var odd_columns: usize = 0;
+    var odd_rows: usize = 0;
+    var kept_levels: usize = 0;
+    for (0..400) |round| {
+        const width = if (round % 9 == 0) 1 + random.uintLessThan(usize, 3) else 1 + random.uintLessThan(usize, 150);
+        const height = if (round % 11 == 0) 1 + random.uintLessThan(usize, 3) else 1 + random.uintLessThan(usize, 150);
+        const levels: u8 = random.uintLessThan(u8, 8);
+        const x0: u32 = if (round % 4 == 0) 0 else random.uintLessThan(u32, 70);
+        const y0: u32 = if (round % 5 == 0) 0 else random.uintLessThan(u32, 70);
+        const threads: usize = ([_]usize{ 1, 2, 3, 4, 8, 20 })[round % 6];
+        // From no level kept to this thread to every level kept.
+        const min_samples: usize = ([_]usize{ 0, 1, 64, 900, 5000, 1 << 16 })[random.uintLessThan(usize, 6)];
+        const serial = try allocator.alloc(i32, width * height);
+        defer allocator.free(serial);
+        const threaded = try allocator.alloc(i32, width * height);
+        defer allocator.free(threaded);
+        for (serial) |*sample| sample.* = random.intRangeAtMost(i32, -70000, 70000);
+        @memcpy(threaded, serial);
+        var workspace = try wavelet_int.Workspace.init(allocator, @max(width, height));
+        defer workspace.deinit();
+        try wavelet_int.inverse53WithWorkspaceOrigin(&workspace, serial, width, height, levels, x0, y0);
+        try wavelet_int.inverse53ThreadedOrigin(allocator, &workspace, threaded, width, height, levels, x0, y0, threads, min_samples);
+        try std.testing.expectEqualSlices(i32, serial, threaded);
+
+        // What the rounds reach: levels on the threads at odd and even
+        // origins, and levels kept to this thread beside them.
+        if (threads < 2 or width * height < min_samples) continue;
+        var w = width;
+        var h = height;
+        var x = x0;
+        var y = y0;
+        for (0..levels) |_| {
+            if (w != 0 and h != 0) {
+                if (w * h >= min_samples) {
+                    shared_levels += 1;
+                    odd_columns += x & 1;
+                    odd_rows += y & 1;
+                } else kept_levels += 1;
+            }
+            w = if ((x & 1) == 0) (w + 1) / 2 else w / 2;
+            h = if ((y & 1) == 0) (h + 1) / 2 else h / 2;
+            x = (x + 1) / 2;
+            y = (y + 1) / 2;
+        }
+    }
+    try std.testing.expect(shared_levels > 300 and kept_levels > 100);
+    try std.testing.expect(odd_columns > 50 and odd_rows > 50);
+    // The errors of the one-thread transform.
+    var workspace = try wavelet_int.Workspace.init(allocator, 8);
+    defer workspace.deinit();
+    var plane: [64]i32 = @splat(0);
+    try std.testing.expectError(
+        wavelet_int.TransformError.InvalidDimensions,
+        wavelet_int.inverse53ThreadedOrigin(allocator, &workspace, plane[0..63], 8, 8, 2, 0, 0, 4, 0),
+    );
+    try std.testing.expectError(
+        wavelet_int.TransformError.TooManyLevels,
+        wavelet_int.inverse53ThreadedOrigin(allocator, &workspace, &plane, 8, 8, 33, 0, 0, 4, 0),
+    );
+    try std.testing.expectError(
+        wavelet_int.TransformError.InvalidDimensions,
+        wavelet_int.inverse53ThreadedOrigin(allocator, &workspace, plane[0..0], 0, 8, 2, 0, 0, 4, 0),
+    );
+}
+
 test "forward 5/3 levels after the first on one thread match the parallel transform" {
     const allocator = std.testing.allocator;
     const dims = [_][2]usize{ .{ 2, 2 }, .{ 3, 5 }, .{ 7, 2 }, .{ 33, 17 }, .{ 64, 64 }, .{ 65, 63 }, .{ 130, 97 } };

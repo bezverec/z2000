@@ -5,6 +5,95 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Plane's Inverse 5/3 Runs On The Worker Threads At Any Origin (0.3.0 line)
+
+- The reversible planar decode ran each plane's inverse 5/3 on one
+  thread whatever the thread count
+  (`wavelet_int.inverse53WithWorkspaceOrigin`): 36 of the 68 ms of a
+  3539x5120 gray HT image on eight threads, 103 of 194 ms of the RGB
+  one. So did the decode for interleaved RGB wherever the plane is not
+  at the reference origin or the decode is reduced: a window's view
+  and every reduced decode. The driver that shares a level's rows and
+  columns among the worker threads (`inverse53Parallel`) knew the
+  origin zero alone.
+- `wavelet_int.inverse53ThreadedOrigin` is that driver at a reference
+  origin: the levels as the one-thread transform descends them, each
+  level's rows in bands and then its columns in bands (`DwtPool`, on
+  the process-wide pool's threads when it is free), every row and
+  column by the one-thread transform's own line functions with the
+  level's origin (`DwtBandJob.origin`; the columns of a level whose
+  first row is odd by `inverse53OddOriginColumns`, the loop
+  `inverse53ColumnsOrigin` ran). The steps of a row and of a column
+  and their order are unchanged, so the plane is the same.
+- A level of fewer than 2^19 samples (`threaded_level_min_samples`)
+  runs on the calling thread, and so does every level of a plane whose
+  finest is smaller: handing a phase to the threads costs some 25 us,
+  which a 64-square window's view (160 samples a side) would pay ten
+  times. Measured at four threads with the bound at 2^14, 2^16 and
+  2^18: the 64-square gray window 0.067 to 0.109 ms at 2^14, the
+  256-square one 0.229 to 0.284 at 2^16, the 512-square one on eight
+  threads 0.606 to 0.681 at 2^18; from 2^19 on no window is slower,
+  and a 768-square one is the first to gain.
+- Its callers: `decodeStrictPlanarFromBlockCatalogMeasured` (a whole
+  plane and a reduced one), `inverseComponents53` for planes away from
+  the origin, and `inverseStrictCommonCompactPlanes53` (the reduced
+  decode for interleaved RGB), each with the request's thread count.
+  One thread, and a plane under the bound, run the code they ran.
+- The same answers. The two programs of the entries below (planar and
+  native requests; interleaved RGB requests), built from this entry,
+  give the files the entry below's builds gave: the 220 files (11,826
+  requests of 219 codestreams each), twelve damaged copies of each
+  (134,568 requests of 2,492 codestreams each), and eleven 3539x5120
+  images (594 requests each, whose larger windows on four threads
+  reach the bound). Built with the bound at 64 samples, so that the
+  small files' levels go to the threads at every origin and reduction,
+  they give the same files again. Seven requests of the large RGB
+  image (whole, reduced by one and two, and windows of 1024 to 3333
+  samples a side at odd and even corners), planar and interleaved, HT
+  and Part 1, hash the same on 1, 2, 4, 8 and 20 threads. The command
+  line gives the same output and errors in all 5,058 runs. A new test
+  runs 400 random planes (1 to 150 samples a side, up to seven levels,
+  origins to 69, six thread counts, six bounds) through both
+  transforms: 565 levels on the threads, 247 of them with an odd first
+  column and 221 with an odd first row, and 167 kept beside them; and
+  the one-thread transform's three errors.
+- 3539x5120 5/3 HT images in one tile, the entry below against this
+  one, in ms: the best single decode of interleaved runs. Whole and
+  reduced images decode their blocks each time; a window is asked
+  again, its blocks kept.
+
+  | request | threads | gray planar | RGB planar | interleaved RGB |
+  |---|---|---|---|---|
+  | whole | 2 | 83.2 to 69.4 | | |
+  | whole | 4 | 57.4 to 47.0 | 177.7 to 132.1 | |
+  | whole | 8 | 67.7 to 38.3 | 193.5 to 105.5 | 73.0 and 77.9 |
+  | whole | 20 | 54.9 to 33.2 | 166.0 to 87.2 | |
+  | reduced by 1 | 4 | | | 33.6 to 27.5 |
+  | reduced by 1 | 8 | 9.5 to 8.0 | 45.9 to 30.9 | 38.2 to 24.7 |
+  | reduced by 2 | 8 | | | 6.8 to 6.1 |
+  | 64 window | 4 | 0.068 and 0.071 | | 0.172 and 0.187 |
+  | 512 window | 4 | 0.639 and 0.641 | | 1.18 and 1.12 |
+  | 768 window | 4 | 1.17 to 1.10 | | |
+  | 1024 window | 4 | 1.94 to 1.73 | 5.94 to 4.95 | 4.44 to 3.65 |
+  | 1024 window | 8 | 2.07 to 1.91 | | |
+  | 2048 window | 4 | 7.30 to 5.63 | 23.1 to 18.2 | 18.9 to 13.5 |
+  | 2048 window | 8 | 7.69 to 6.09 | 23.4 to 18.9 | 23.2 to 14.0 |
+
+- The whole gray image's transform stage on eight threads is 9.6 ms
+  where it was 36 (14.7 on two threads, 11.0 on four, 10.0 on twenty).
+  The cells with "and" are paths this entry does not change (a whole
+  interleaved RGB decode at the origin shares its levels already; a
+  small window stays on its thread): the second build of a pair
+  measures slower in either order on this host, and the whole decode's
+  transform stage is 17.9 and 18.1 ms over six runs each.
+- Not changed: the transform still passes over the plane twice a level
+  before the level shift or the inverse RCT passes over it again (the
+  8-bit RGB decode writes its finest level and its colour transform in
+  one pass of row bands); a planar decode's components are decoded and
+  transformed one after another; the columns of a level with an odd
+  first row are gathered one at a time; the native decode writes its
+  samples one at a time.
+
 ### A Planar Request In One Tile Returns The Planes Its Decode Cut (0.3.0 line)
 
 - With the two entries below, a planar decode of a window view writes

@@ -462,6 +462,9 @@ const DwtBandJob = struct {
     begin: usize,
     end: usize,
     phase: DwtPhase,
+    /// The reference coordinate of the level's first column (row phases)
+    /// or first row (column phases); the inverse phases alone read it.
+    origin: u32 = 0,
 
     fn runMutable(job: *DwtBandJob) void {
         job.run();
@@ -475,7 +478,11 @@ const DwtBandJob = struct {
             },
             .inverse_columns => for (job.planes) |plane| {
                 if (plane.len == 0) continue;
-                inverse53ColumnBand(plane, job.stride, job.begin, job.end, job.cur_width, job.cur_height, job.scratch);
+                if ((job.origin & 1) == 0) {
+                    inverse53ColumnBand(plane, job.stride, job.begin, job.end, job.cur_width, job.cur_height, job.scratch);
+                } else {
+                    inverse53OddOriginColumns(plane, job.stride, job.begin, job.end, job.cur_height, job.scratch, job.origin);
+                }
             },
             .forward_rows => for (job.planes) |plane| {
                 if (plane.len == 0) continue;
@@ -488,7 +495,7 @@ const DwtBandJob = struct {
                 if (plane.len == 0) continue;
                 var row = job.begin;
                 while (row < job.end) : (row += 1) {
-                    inverse53Line(rowSlice(plane, job.stride, row, job.cur_width), job.scratch[0..job.cur_width]);
+                    inverse53LineOrigin(rowSlice(plane, job.stride, row, job.cur_width), job.scratch[0..job.cur_width], job.origin);
                 }
             },
         }
@@ -601,6 +608,7 @@ fn runDwtPhase(
     cur_height: usize,
     scratches: []const []i32,
     phase: DwtPhase,
+    origin: u32,
 ) void {
     const is_columns = phase == .forward_columns or phase == .inverse_columns;
     // Split the driving dimension into `worker_count` bands.
@@ -617,7 +625,7 @@ fn runDwtPhase(
         const vec_groups = cur_width / vertical_lanes;
         if (vec_groups == 0) {
             // Only a scalar tail exists — one worker handles it.
-            jobs[0] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[0], .begin = 0, .end = cur_width, .phase = phase };
+            jobs[0] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[0], .begin = 0, .end = cur_width, .phase = phase, .origin = origin };
             job_count = 1;
         } else {
             const bands = @min(worker_count, vec_groups);
@@ -630,7 +638,7 @@ fn runDwtPhase(
                 const col_begin = group_start * vertical_lanes;
                 const is_last = b == bands - 1;
                 const col_end = if (is_last) cur_width else (group_start + groups) * vertical_lanes;
-                jobs[b] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[b], .begin = col_begin, .end = col_end, .phase = phase };
+                jobs[b] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[b], .begin = col_begin, .end = col_end, .phase = phase, .origin = origin };
                 group_start += groups;
                 job_count += 1;
             }
@@ -643,7 +651,7 @@ fn runDwtPhase(
         var b: usize = 0;
         while (b < bands) : (b += 1) {
             const rows = base + (if (b < extra) @as(usize, 1) else 0);
-            jobs[b] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[b], .begin = row_start, .end = row_start + rows, .phase = phase };
+            jobs[b] = .{ .planes = planes, .stride = stride, .cur_width = cur_width, .cur_height = cur_height, .scratch = scratches[b], .begin = row_start, .end = row_start + rows, .phase = phase, .origin = origin };
             row_start += rows;
             job_count += 1;
         }
@@ -689,8 +697,8 @@ pub fn forward53Parallel(
     var cur_height = height;
     var done: u8 = 0;
     while (done < requested_levels and (cur_width > 1 or cur_height > 1)) : (done += 1) {
-        runDwtPhase(&pool, planes, width, cur_width, cur_height, scratches, .forward_columns);
-        runDwtPhase(&pool, planes, width, cur_width, cur_height, scratches, .forward_rows);
+        runDwtPhase(&pool, planes, width, cur_width, cur_height, scratches, .forward_columns, 0);
+        runDwtPhase(&pool, planes, width, cur_width, cur_height, scratches, .forward_rows, 0);
         cur_width = lowCount(cur_width);
         cur_height = lowCount(cur_height);
     }
@@ -808,10 +816,86 @@ fn inverse53ParallelFrom(
     while (level > last_level) {
         level -= 1;
         const shape = shapes[level];
-        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_rows);
-        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_columns);
+        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_rows, 0);
+        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_columns, 0);
     }
     return actual_levels > 0;
+}
+
+/// Samples of a level from which `inverse53ThreadedOrigin` hands its rows
+/// and columns to the worker threads: a smaller level is done before the
+/// threads would have started on it.
+pub const threaded_level_min_samples: usize = 1 << 19;
+
+/// The inverse 5/3 of one plane at a reference origin, every level, as
+/// `inverse53WithWorkspaceOrigin` does it: the same steps of each row and
+/// each column in the same order, so the same plane. A level of
+/// `min_level_samples` samples or more has its rows, and then its columns,
+/// in bands on up to `thread_count` threads (`DwtPool`); a smaller one, and
+/// every level of a plane whose finest is smaller, runs on this thread.
+pub fn inverse53ThreadedOrigin(
+    allocator: std.mem.Allocator,
+    workspace: *Workspace,
+    data: []i32,
+    width: usize,
+    height: usize,
+    levels: u8,
+    x0: u32,
+    y0: u32,
+    thread_count: usize,
+    min_level_samples: usize,
+) !void {
+    const workers = dwtWorkerCount(thread_count);
+    if (workers < 2 or levels == 0 or levels > 32 or data.len < min_level_samples or
+        width == 0 or height == 0 or data.len != width * height)
+    {
+        return inverse53WithWorkspaceOrigin(workspace, data, width, height, levels, x0, y0);
+    }
+
+    // The levels as `inverse53ReducedWithWorkspaceOrigin` descends them.
+    var shapes: [32]LevelShape = undefined;
+    var cur_width = width;
+    var cur_height = height;
+    var cur_x0 = x0;
+    var cur_y0 = y0;
+    for (0..levels) |level| {
+        shapes[level] = .{ .width = cur_width, .height = cur_height, .x0 = cur_x0, .y0 = cur_y0 };
+        cur_width = lowCountOrigin(cur_width, cur_x0);
+        cur_height = lowCountOrigin(cur_height, cur_y0);
+        cur_x0 = ceilDiv2(cur_x0);
+        cur_y0 = ceilDiv2(cur_y0);
+    }
+    const max_dim = @max(width, height);
+    try workspace.require(max_dim);
+    const scratch_len = try std.math.mul(usize, max_dim, vertical_lanes);
+    const scratches = try allocator.alloc([]i32, workers);
+    defer allocator.free(scratches);
+    var allocated: usize = 0;
+    defer for (scratches[0..allocated]) |s| allocator.free(s);
+    while (allocated < workers) : (allocated += 1) scratches[allocated] = try allocator.alloc(i32, scratch_len);
+
+    var pool = DwtPool{};
+    pool.start(workers);
+    defer pool.stop();
+    const none: []i32 = &.{};
+    const planes = [3][]i32{ data, none, none };
+    var level: usize = levels;
+    while (level > 0) {
+        level -= 1;
+        const shape = shapes[level];
+        // An empty region synthesizes to itself (ISO F.3.8).
+        if (shape.width == 0 or shape.height == 0) continue;
+        if (shape.width * shape.height < min_level_samples) {
+            const scratch = workspace.scratch;
+            for (0..shape.height) |row| {
+                inverse53LineOrigin(rowSlice(data, width, row, shape.width), scratch[0..shape.width], shape.x0);
+            }
+            inverse53ColumnsOrigin(data, width, shape.width, shape.height, scratch, shape.y0);
+            continue;
+        }
+        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_rows, shape.x0);
+        runDwtPhase(&pool, planes, width, shape.width, shape.height, scratches, .inverse_columns, shape.y0);
+    }
 }
 
 /// Scratch `inverse53FinestRows` needs for bands of up to `band_rows` rows.
@@ -1145,9 +1229,15 @@ fn forward53ColumnsOrigin(data: []i32, stride: usize, width: usize, height: usiz
 
 fn inverse53ColumnsOrigin(data: []i32, stride: usize, width: usize, height: usize, scratch: []i32, y0: u32) void {
     if ((y0 & 1) == 0) return inverse53Columns(data, stride, width, height, scratch);
+    inverse53OddOriginColumns(data, stride, 0, width, height, scratch, y0);
+}
+
+/// Columns `col_begin..col_end` of a level whose first row is at an odd
+/// reference coordinate, each as a line of its own.
+fn inverse53OddOriginColumns(data: []i32, stride: usize, col_begin: usize, col_end: usize, height: usize, scratch: []i32, y0: u32) void {
     const line = scratch[0..height];
     const temp = scratch[height .. height * 2];
-    for (0..width) |col| {
+    for (col_begin..col_end) |col| {
         for (0..height) |row| line[row] = data[row * stride + col];
         inverse53LineOrigin(line, temp, y0);
         for (0..height) |row| data[row * stride + col] = line[row];

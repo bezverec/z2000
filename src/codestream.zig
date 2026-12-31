@@ -3560,8 +3560,11 @@ fn inverseComponents53(
     if (x0 != 0 or y0 != 0) {
         var wavelet_workspace = try wavelet_int.Workspace.init(allocator, @max(width, height));
         defer wavelet_workspace.deinit();
+        // A large plane's levels in bands on the worker threads, as a
+        // window's view of some hundreds of samples a side has them.
         inline for (0..3) |component| {
-            try wavelet_int.inverse53WithWorkspaceOrigin(
+            try wavelet_int.inverse53ThreadedOrigin(
+                allocator,
                 &wavelet_workspace,
                 slices.get(component),
                 width,
@@ -3569,6 +3572,8 @@ fn inverseComponents53(
                 levels,
                 x0,
                 y0,
+                options.threads,
+                wavelet_int.threaded_level_min_samples,
             );
         }
         return;
@@ -10034,24 +10039,26 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         if (timings) |t| t.block_payload_ns += elapsedNs(payload_start);
 
         const wavelet_start = monotonicNs();
+        // A plane of any size goes to the threaded transform, which keeps
+        // to this thread what the worker threads would not pay for.
         if (reduced_plane) {
-            const reduced = try wavelet_int.inverse53ReducedWithWorkspaceOrigin(
+            try wavelet_int.inverse53ThreadedOrigin(
+                allocator,
                 &workspace,
                 coefficient_planes[component],
                 reduced_width,
                 reduced_height,
                 component_levels - reduction,
-                0,
                 reducedGridCoordinate(catalog.component_x0[component], reduction),
                 reducedGridCoordinate(catalog.component_y0[component], reduction),
+                options.threads,
+                wavelet_int.threaded_level_min_samples,
             );
-            if (reduced.width != reduced_width or reduced.height != reduced_height) {
-                return CodestreamError.InvalidCodestream;
-            }
             decoded_component_widths[component] = reduced_width;
             decoded_component_heights[component] = reduced_height;
         } else if (options.resolution_reduction == 0) {
-            try wavelet_int.inverse53WithWorkspaceOrigin(
+            try wavelet_int.inverse53ThreadedOrigin(
+                allocator,
                 &workspace,
                 coefficient_planes[component],
                 catalog.component_widths[component],
@@ -10059,6 +10066,8 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
                 component_levels,
                 catalog.component_x0[component],
                 catalog.component_y0[component],
+                options.threads,
+                wavelet_int.threaded_level_min_samples,
             );
         } else {
             const reduced = try wavelet_int.inverse53ReducedWithWorkspaceOrigin(
@@ -17535,6 +17544,7 @@ fn inverseStrictCommonCompactPlanes53(
     catalog: StrictPacketBlockCatalog,
     planes: *color.RctPlanes,
     reduction: u8,
+    threads: u8,
 ) !void {
     if (reduction == 0 or reduction > header.levels or
         planes.planes.len != header.component_count or
@@ -17554,19 +17564,18 @@ fn inverseStrictCommonCompactPlanes53(
         {
             return CodestreamError.InvalidCodestream;
         }
-        const reduced = try wavelet_int.inverse53ReducedWithWorkspaceOrigin(
+        try wavelet_int.inverse53ThreadedOrigin(
+            allocator,
             &workspace,
             planes.planes[component],
             decoded_width,
             decoded_height,
             header.levels - reduction,
-            0,
             reducedGridCoordinate(catalog.component_x0[component], reduction),
             reducedGridCoordinate(catalog.component_y0[component], reduction),
+            threads,
+            wavelet_int.threaded_level_min_samples,
         );
-        if (reduced.width != decoded_width or reduced.height != decoded_height) {
-            return CodestreamError.InvalidCodestream;
-        }
         planes.component_widths[component] = decoded_width;
         planes.component_heights[component] = decoded_height;
     }
@@ -17725,6 +17734,7 @@ fn decodeStrictRpclImageFromBlockCatalogMeasured(
             catalog,
             &strict_planes,
             options.resolution_reduction,
+            options.threads,
         );
     }
     if (timings) |t| t.wavelet_ns += elapsedNs(wavelet_start);

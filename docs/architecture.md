@@ -817,8 +817,13 @@ published meanwhile runs on the threads already started, and each thread
 joins only tasks whose announced participant count includes its index, so a
 task with `threads` wakes at most `threads - 1` of them. The 5/3 driver runs
 each lifting phase as one such task (the barrier between phases is the task
-boundary) and spawns its own threads only when the pool is busy; so does
-the 9/7 driver. A reversible 8-bit RGB decode
+boundary) and spawns its own threads only when the pool is busy; so does the
+9/7 driver. At a reference origin (`inverse53ThreadedOrigin`: a planar
+decode's planes, a window's view, a reduced decode for interleaved RGB) the
+phases carry the level's origin to the one-thread transform's line
+functions, and a level of fewer than 2^19 samples stays on the calling
+thread, where it is done before the threads would have started on it. A
+reversible 8-bit RGB decode
 finishes in row bands: the coarser inverse 5/3 levels of the planes the
 block pool left, then each band's finest level (`inverse53FinestRows`, which
 repeats the horizontal pass of its edge rows) and inverse RCT straight into

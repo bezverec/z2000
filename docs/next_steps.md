@@ -1411,9 +1411,19 @@ What is left, in the order of expected gain:
   window takes 0.181 ms where it took 0.230, a 1024-square RGB one 6.7
   where 8.0. What is left of such a request is the view, the copy of
   the decoded blocks, the transform, and the first touch of a large
-  window's output; the native decode writes its samples one at a time,
-  and the reversible planar decode of a whole image runs its inverse
-  transform on one thread (36 of 68 ms).
+  window's output; the native decode writes its samples one at a time.
+  A plane's inverse 5/3 runs on the worker threads at any reference
+  origin (`wavelet_int.inverse53ThreadedOrigin`, levels of 2^19
+  samples or more): a whole gray HT image decodes on eight threads in
+  38 ms where it took 68 and an RGB one as planes in 105 where 194, a
+  2048-square window of interleaved RGB asked again takes 13.5 ms
+  where 18.9, and the RGB image reduced by one 24.7 where 38.2. That
+  transform still passes over the plane twice a level before the level
+  shift or the colour transform passes over it again (9.6 ms of the
+  gray image's 38), a planar decode's components are decoded and
+  transformed one after another (the RGB image as planes takes 105 ms
+  where its interleaved decode takes 75), and the columns of a level
+  with an odd first row are gathered one at a time.
   The planar and native
   decodes have the
   opened form since
