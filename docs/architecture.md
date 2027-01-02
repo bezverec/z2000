@@ -827,7 +827,10 @@ reversible 8-bit RGB decode
 finishes in row bands: the coarser inverse 5/3 levels of the planes the
 block pool left, then each band's finest level (`inverse53FinestRows`, which
 repeats the horizontal pass of its edge rows) and inverse RCT straight into
-the TIFF raster. An irreversible RGB decode on several threads, where the
+the TIFF raster. A reversible planar decode finishes a large plane at the
+reference origin the same way (`writeStrictPlanarBands53`): each band's
+finest level, then its samples by the level shift, or by the inverse RCT of
+three planes. An irreversible RGB decode on several threads, where the
 blocks tile every band in rows of blocks and nothing is pruned, runs as one
 pipeline (`StrictPipeline97`; 8-bit ICT into the TIFF raster, any other
 depth or no MCT into 16-bit samples): the pool decodes the blocks in the

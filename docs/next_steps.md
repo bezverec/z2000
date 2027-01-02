@@ -1417,13 +1417,18 @@ What is left, in the order of expected gain:
   samples or more): a whole gray HT image decodes on eight threads in
   38 ms where it took 68 and an RGB one as planes in 105 where 194, a
   2048-square window of interleaved RGB asked again takes 13.5 ms
-  where 18.9, and the RGB image reduced by one 24.7 where 38.2. That
-  transform still passes over the plane twice a level before the level
-  shift or the colour transform passes over it again (9.6 ms of the
-  gray image's 38), a planar decode's components are decoded and
-  transformed one after another (the RGB image as planes takes 105 ms
-  where its interleaved decode takes 75), and the columns of a level
-  with an odd first row are gathered one at a time.
+  where 18.9, and the RGB image reduced by one 24.7 where 38.2. A
+  whole plane of such a decode at the reference origin has its finest
+  level in the row bands that write its samples
+  (`writeStrictPlanarBands53`): the transform and sample stages of the
+  gray image take 9.0 ms on eight threads where they took 12.4, and
+  29.5 on one where 36.2. The bands read a plane at the origin alone,
+  so a tile away from it and a window's view still run every level in
+  place and read the plane again for the samples; a planar decode's
+  components are decoded and transformed one after another (the RGB
+  image as planes takes some 95 ms where its interleaved decode takes
+  75); and the columns of a level with an odd first row are gathered
+  one at a time.
   The planar and native
   decodes have the
   opened form since

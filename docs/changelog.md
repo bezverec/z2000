@@ -5,6 +5,74 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Planar Decode Writes Its Samples With The Finest 5/3 Level, In Row Bands (0.3.0 line)
+
+- A reversible planar decode ran every inverse 5/3 level of a plane in
+  place, the finest one in a pass over its rows and a pass over its
+  columns, and then read the plane once more to write the samples (the
+  level shift, or the inverse RCT of three planes): three passes over
+  72 MB a plane of a 3539x5120 image, 12.4 ms of the gray image's 40
+  on eight threads. The decode for 8-bit interleaved RGB has written
+  its finest level and its colour transform in one pass of row bands
+  all along (`finishStrictRgb8InBands`).
+- `writeStrictPlanarBands53` is that pass for planes of samples. A
+  plane of 2^19 samples or more at the reference origin
+  (`strict_planar_band_min_samples`) runs its coarser levels at once
+  (`wavelet_int.inverse53ParallelAllButFinest`) and is left with its
+  finest; bands of 32 rows on the pool then run that level into a
+  scratch slot (`inverse53FinestRows`, which only reads the plane) and
+  write the band's samples from there: one plane by
+  `color.shiftedWindowToSamples`, three of one extent by
+  `color.inverseRctIntoPlanesSaturated`, the kernels of the whole
+  planes' passes on the same values. A finished plane among the three
+  is read in place. The decode of one thread takes the same path.
+- Left as they were: a decode that writes a part of its planes (a
+  window's view, `StrictPlanarCrop`), a plane away from the origin, a
+  smaller plane, a reduction past a component's levels, and the
+  four-component RCT with alpha.
+- The same answers. The two programs of the entries below, built from
+  this entry, give the files the entry below's builds gave (the 220
+  files, twelve damaged copies of each, and eleven 3539x5120 images,
+  for planar and native requests and for interleaved RGB ones), and
+  again built with the bound at 64 samples, where every whole and
+  reduced plane of the small files at the origin goes through the
+  bands. Whole, reduced by one and reduced by three planar decodes of
+  three large images (gray HT, RGB HT, RGB Part 1) hash the same on 1,
+  2, 4, 8 and 20 threads and as the entry below's build. The command
+  line gives the same output and errors in all 5,058 runs. A new test
+  writes 220 random layouts (1 to 90 samples wide, 1 to 200 high, one
+  to six levels, depths 1, 8, 12 and 16, coefficients past the sample
+  range both ways, four thread counts) through the bands and through
+  the whole planes' passes: 120 single planes and 100 triples, 78 of
+  them with a finished plane among the three, 70 of more than two
+  bands; and the two layouts the bands refuse.
+- 3539x5120 5/3 HT images in one tile, the entry below against this
+  one, in ms. The transform and sample stages together are the mean of
+  three runs; the whole decode is the best of interleaved runs, its
+  block stage (20 ms of the gray image on eight threads, 59 of the RGB
+  one) varying by more than this entry saves on the RGB image.
+
+  | image | threads | transform and samples | whole decode |
+  |---|---|---|---|
+  | gray | 1 | 36.2 to 29.5 | 128.1 to 121.0 |
+  | gray | 4 | 16.1 to 12.2 | 43.4 to 42.3 |
+  | gray | 8 | 12.4 to 9.0 | 40.1 to 35.9 |
+  | gray | 20 | 12.5 to 8.2 | 33.8 to 29.3 |
+  | RGB | 1 | 104 to 96 | |
+  | RGB | 8 | 35.0 to 23.2 | |
+  | RGB | 20 | | 90.8 to 79.7 |
+
+- Rows a band of 8, 16, 32 and 64 measure alike (gray on eight threads
+  37.5, 37.0, 35.4 and 36.2 ms); the bands keep the 32 of the RGB
+  decode. Windows and a decode for interleaved RGB run the code they
+  ran (a 64-square gray window 0.070 and 0.068 ms, the whole RGB image
+  interleaved 80.9 and 78.8).
+- Not changed: the bands read a plane at the reference origin alone
+  (`inverse53FinestRows`), so a tile away from it and a window's view
+  still run every level in place; a planar decode's components are
+  decoded one after another; the coarser levels of a plane the bands
+  finish go to the threads whatever their size.
+
 ### A Plane's Inverse 5/3 Runs On The Worker Threads At Any Origin (0.3.0 line)
 
 - The reversible planar decode ran each plane's inverse 5/3 on one

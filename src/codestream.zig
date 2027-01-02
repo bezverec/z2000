@@ -9921,6 +9921,143 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
 
 /// `crop` is the part of the planes the caller keeps, where it keeps a part
 /// (`StrictPlanarCrop`).
+/// Samples from which a plane of a reversible planar decode has its finest
+/// inverse 5/3 level in the bands that write its samples.
+const strict_planar_band_min_samples: usize = 1 << 19;
+
+/// The last pass of a reversible planar decode over planes whose finest
+/// inverse 5/3 level is still to run (`pending`; the others are finished):
+/// in row bands on the pool, that level of each band
+/// (`wavelet_int.inverse53FinestRows`) and the band's samples, written once.
+/// One plane gets its level shift (`color.shiftedWindowToSamples`), three of
+/// one extent the inverse RCT (`color.inverseRctIntoPlanesSaturated`): the
+/// kernels of the whole planes' passes on the same values, so the same
+/// samples.
+fn writeStrictPlanarBands53(
+    planes: []const []const i32,
+    pending: []const bool,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    outputs: []const []u16,
+    threads: u8,
+) !void {
+    const Bands = StrictPlanarBands53;
+    if ((planes.len != 1 and planes.len != 3) or pending.len != planes.len or outputs.len != planes.len or
+        width == 0 or height == 0)
+    {
+        return CodestreamError.InvalidCodestream;
+    }
+    var pending_count: usize = 0;
+    for (pending) |is_pending| pending_count += @intFromBool(is_pending);
+    // One scratch slot per thread that can run a band, carved from a single
+    // allocation, as `writeStrictRgb8Bands` has them.
+    const slot_len = Bands.slotLen(width, pending_count);
+    const slot_count = @as(usize, @max(threads, 1)) + 1;
+    var bands = Bands{
+        .planes = planes,
+        .pending = pending,
+        .slot_len = slot_len,
+        .scratch = try std.heap.smp_allocator.alloc(i32, try std.math.mul(usize, slot_len, slot_count)),
+        .busy = &.{},
+        .results = &.{},
+        .width = width,
+        .height = height,
+        .bit_depth = bit_depth,
+        .outputs = outputs,
+    };
+    defer bands.deinit();
+    bands.busy = try std.heap.smp_allocator.alloc(std.atomic.Value(bool), slot_count);
+    for (bands.busy) |*busy| busy.* = std.atomic.Value(bool).init(false);
+    bands.results = try std.heap.smp_allocator.alloc(Bands.BandError!void, (height + Bands.band_rows - 1) / Bands.band_rows);
+    if (!worker_pool.run(threads, bands.results.len, &bands, Bands.run)) {
+        for (0..bands.results.len) |index| Bands.run(&bands, index);
+    }
+    for (bands.results) |result| try result;
+}
+
+/// The bands of `writeStrictPlanarBands53`, each on a free scratch slot.
+const StrictPlanarBands53 = struct {
+    const Self = @This();
+
+    planes: []const []const i32,
+    pending: []const bool,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    outputs: []const []u16,
+    results: []BandError!void,
+    /// Per slot: the band's rows of each unfinished plane, then the
+    /// finest-level scratch.
+    slot_len: usize,
+    scratch: []i32,
+    busy: []std.atomic.Value(bool),
+
+    const BandError = color.ColorError;
+    const band_rows = rgb8_band_rows;
+
+    fn slotLen(width: usize, pending_count: usize) usize {
+        return pending_count * band_rows * width + wavelet_int.finestRowsScratchLen(width, band_rows);
+    }
+
+    fn deinit(self: *Self) void {
+        // Many threads touched the scratch; unmapping it waits for all of
+        // them, so it goes to a background thread.
+        worker_pool.deinitInBackground(SmpBuffer(i32){ .items = self.scratch });
+        std.heap.smp_allocator.free(self.busy);
+        std.heap.smp_allocator.free(self.results);
+    }
+
+    fn run(context: *anyopaque, index: usize) void {
+        const self: *Self = @ptrCast(@alignCast(context));
+        self.results[index] = self.band(index);
+    }
+
+    fn band(self: *Self, index: usize) BandError!void {
+        const slot_index = self.claimSlot();
+        defer self.busy[slot_index].store(false, .release);
+        const width = self.width;
+        const slot_buffer = self.scratch[slot_index * self.slot_len ..][0..self.slot_len];
+        const first_row = index * band_rows;
+        const end_row = @min(self.height, first_row + band_rows);
+        const rows = end_row - first_row;
+        const samples = rows * width;
+        const band_len = band_rows * width;
+        var pending_count: usize = 0;
+        for (self.pending) |is_pending| pending_count += @intFromBool(is_pending);
+        const scratch = slot_buffer[pending_count * band_len ..];
+        var next_buffer: usize = 0;
+        var sources: [3][]const i32 = undefined;
+        var outputs: [3][]u16 = undefined;
+        for (self.planes, 0..) |plane, component| {
+            outputs[component] = self.outputs[component][first_row * width ..][0..samples];
+            if (self.pending[component]) {
+                const band_rows_buffer = slot_buffer[next_buffer * band_len ..][0..samples];
+                next_buffer += 1;
+                wavelet_int.inverse53FinestRows(plane, width, self.height, true, first_row, end_row, band_rows_buffer, scratch);
+                sources[component] = band_rows_buffer;
+            } else {
+                sources[component] = plane[first_row * width ..][0..samples];
+            }
+        }
+        if (self.planes.len == 3) {
+            return color.inverseRctIntoPlanesSaturated(sources[0..3], width, outputs[0..3], width, rows, self.bit_depth, 1);
+        }
+        return color.shiftedWindowToSamples(sources[0], width, width, rows, self.bit_depth, outputs[0], 1);
+    }
+
+    /// More threads than slots can only come from a pool started larger
+    /// by an earlier decode; they wait for a slot.
+    fn claimSlot(self: *Self) usize {
+        while (true) {
+            for (self.busy, 0..) |*busy, index| {
+                if (busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return index;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
 fn decodeStrictPlanarFromBlockCatalogMeasured(
     allocator: std.mem.Allocator,
     header: TemporaryHeader,
@@ -9983,6 +10120,11 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         for (coefficient_planes[0..initialized]) |plane| allocator.free(plane);
         allocator.free(coefficient_planes);
     };
+    // Planes whose finest level is left to the bands that write the
+    // samples (`writeStrictPlanarBands53`): large ones at the reference
+    // origin, where the decode writes whole planes of samples.
+    var finest_pending: [color.max_components]bool = @splat(false);
+    const bands_allowed = crop == null and !(output_mode == .output_components and rct_alpha);
     while (initialized < header.component_count) {
         const component = initialized;
         const payload_start = monotonicNs();
@@ -10041,7 +10183,26 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         const wavelet_start = monotonicNs();
         // A plane of any size goes to the threaded transform, which keeps
         // to this thread what the worker threads would not pay for.
-        if (reduced_plane) {
+        const plane_width = if (reduced_plane) reduced_width else catalog.component_widths[component];
+        const plane_height = if (reduced_plane) reduced_height else catalog.component_heights[component];
+        const plane_levels = if (reduced_plane) component_levels - reduction else component_levels;
+        if (bands_allowed and (reduced_plane or reduction == 0) and plane_levels != 0 and
+            reducedGridCoordinate(catalog.component_x0[component], reduction) == 0 and
+            reducedGridCoordinate(catalog.component_y0[component], reduction) == 0 and
+            coefficient_planes[component].len >= strict_planar_band_min_samples)
+        {
+            const none: []i32 = &.{};
+            finest_pending[component] = try wavelet_int.inverse53ParallelAllButFinest(
+                allocator,
+                .{ coefficient_planes[component], none, none },
+                plane_width,
+                plane_height,
+                plane_levels,
+                options.threads,
+            );
+            decoded_component_widths[component] = plane_width;
+            decoded_component_heights[component] = plane_height;
+        } else if (reduced_plane) {
             try wavelet_int.inverse53ThreadedOrigin(
                 allocator,
                 &workspace,
@@ -10140,6 +10301,22 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         transformed.height = decoded_component_heights[0];
         const part = if (cut) |wanted| (if (wanted.shared(0, 3)) wanted else null) else null;
         const wanted = part orelse {
+            if (finest_pending[0] or finest_pending[1] or finest_pending[2]) {
+                var output = try color.SamplePlanes.init(allocator, transformed.width, transformed.height, transformed.bit_depth, 3);
+                errdefer output.deinit();
+                try writeStrictPlanarBands53(
+                    transformed.planes,
+                    finest_pending[0..3],
+                    transformed.width,
+                    transformed.height,
+                    transformed.bit_depth,
+                    output.planes,
+                    options.threads,
+                );
+                output.width = decoded_width;
+                output.height = decoded_height;
+                return output;
+            }
             var output = try color.inverseRctPlanarSaturatedThreaded(allocator, transformed, options.threads);
             output.width = decoded_width;
             output.height = decoded_height;
@@ -10187,6 +10364,18 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     errdefer out.deinit();
 
     for (transformed.planes, out.planes, 0..) |coefficients, samples, component| {
+        if (finest_pending[component]) {
+            try writeStrictPlanarBands53(
+                transformed.planes[component..][0..1],
+                finest_pending[component..][0..1],
+                decoded_component_widths[component],
+                decoded_component_heights[component],
+                output_bit_depths[component],
+                out.planes[component..][0..1],
+                options.threads,
+            );
+            continue;
+        }
         try color.shiftedWindowToSamples(
             coefficients[if (cut) |part| part.offset(component) else 0..],
             decoded_component_widths[component],
@@ -15775,6 +15964,95 @@ test "a partial block catalog holds its view's blocks as the whole catalog has t
     // Every tile's blocks are grids, and the catalogs were the same without.
     try std.testing.expectEqual(counts.partial, counts.gridded);
     try std.testing.expectEqual(counts.partial, counts.without_grid);
+}
+
+test "planar bands finish the finest 5/3 level as the whole planes' passes do" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xba9d53);
+    const random = prng.random();
+    const none: []i32 = &.{};
+    var counts: struct { shifted: usize = 0, rct: usize = 0, rct_mixed: usize = 0, several_bands: usize = 0, odd_heights: usize = 0 } = .{};
+    for (0..240) |round| {
+        const width = 1 + random.uintLessThan(usize, 90);
+        const height = if (round % 3 == 0) 1 + random.uintLessThan(usize, 200) else 1 + random.uintLessThan(usize, 70);
+        const levels: u8 = 1 + random.uintLessThan(u8, 6);
+        const depth: u8 = ([_]u8{ 1, 8, 12, 16 })[round % 4];
+        const threads: u8 = ([_]u8{ 1, 2, 4, 9 })[random.uintLessThan(usize, 4)];
+        const count: usize = if (round % 2 == 0) 3 else 1;
+        const samples = width * height;
+        var workspace = try wavelet_int.Workspace.init(gpa, @max(width, height));
+        defer workspace.deinit();
+
+        var whole: [3][]i32 = undefined;
+        var banded: [3][]i32 = undefined;
+        var expected: [3][]u16 = undefined;
+        var actual: [3][]u16 = undefined;
+        var made: usize = 0;
+        defer for (0..made) |component| {
+            gpa.free(whole[component]);
+            gpa.free(banded[component]);
+            gpa.free(expected[component]);
+            gpa.free(actual[component]);
+        };
+        var pending: [3]bool = @splat(false);
+        var any_pending = false;
+        while (made < count) : (made += 1) {
+            whole[made] = try gpa.alloc(i32, samples);
+            errdefer gpa.free(whole[made]);
+            banded[made] = try gpa.alloc(i32, samples);
+            errdefer gpa.free(banded[made]);
+            expected[made] = try gpa.alloc(u16, samples);
+            errdefer gpa.free(expected[made]);
+            actual[made] = try gpa.alloc(u16, samples);
+            errdefer gpa.free(actual[made]);
+            // Coefficients that reach past the sample range both ways.
+            const reach: i32 = @as(i32, 1) << @intCast(depth + 1);
+            for (whole[made]) |*value| value.* = random.intRangeAtMost(i32, -reach, reach);
+            @memcpy(banded[made], whole[made]);
+            @memset(actual[made], 0xa5a5);
+            try wavelet_int.inverse53WithWorkspace(&workspace, whole[made], width, height, levels);
+            // Some planes of three are finished before the bands.
+            if (count == 1 or random.boolean()) {
+                pending[made] = try wavelet_int.inverse53ParallelAllButFinest(gpa, .{ banded[made], none, none }, width, height, levels, threads);
+            } else {
+                try wavelet_int.inverse53WithWorkspace(&workspace, banded[made], width, height, levels);
+            }
+            any_pending = any_pending or pending[made];
+        }
+        // A plane of one sample has no level to leave.
+        if (!any_pending) continue;
+
+        if (count == 3) {
+            const sources = [3][]const i32{ whole[0], whole[1], whole[2] };
+            try color.inverseRctIntoPlanesSaturated(&sources, width, expected[0..3], width, height, depth, 1);
+            counts.rct += 1;
+            counts.rct_mixed += @intFromBool(!(pending[0] and pending[1] and pending[2]));
+        } else {
+            try color.shiftedWindowToSamples(whole[0], width, width, height, depth, expected[0], 1);
+            counts.shifted += 1;
+        }
+        const planes = [3][]const i32{ banded[0], if (count == 3) banded[1] else none, if (count == 3) banded[2] else none };
+        try writeStrictPlanarBands53(planes[0..count], pending[0..count], width, height, depth, actual[0..count], threads);
+        for (0..count) |component| try std.testing.expectEqualSlices(u16, expected[component], actual[component]);
+        counts.several_bands += @intFromBool(height > 2 * rgb8_band_rows);
+        counts.odd_heights += height & 1;
+    }
+    try std.testing.expect(counts.shifted > 80 and counts.rct > 80 and counts.rct_mixed > 40);
+    try std.testing.expect(counts.several_bands > 30 and counts.odd_heights > 60);
+
+    // Two planes, or none, are not a layout the bands write.
+    var plane: [4]i32 = @splat(0);
+    var out: [4]u16 = @splat(0);
+    const two = [2][]const i32{ &plane, &plane };
+    const two_out = [2][]u16{ &out, &out };
+    try std.testing.expectError(
+        CodestreamError.InvalidCodestream,
+        writeStrictPlanarBands53(&two, &.{ true, true }, 2, 2, 8, &two_out, 1),
+    );
+    try std.testing.expectError(
+        CodestreamError.InvalidCodestream,
+        writeStrictPlanarBands53(two[0..1], &.{true}, 0, 2, 8, two_out[0..1], 1),
+    );
 }
 
 test "a planar window view writes the part its caller keeps as the cut of its whole planes" {
