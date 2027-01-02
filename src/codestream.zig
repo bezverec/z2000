@@ -9921,6 +9921,11 @@ fn decodeMixedTransformPlanarFromBlockCatalogMeasured(
 
 /// `crop` is the part of the planes the caller keeps, where it keeps a part
 /// (`StrictPlanarCrop`).
+/// Samples of all its coefficient planes from which a reversible planar
+/// decode on several threads releases them in the background: below it the
+/// thread that would do so costs more to start than the release.
+const strict_planar_background_release_min_samples: usize = 1 << 20;
+
 /// Samples from which a plane of a reversible planar decode has its finest
 /// inverse 5/3 level in the bands that write its samples.
 const strict_planar_band_min_samples: usize = 1 << 19;
@@ -10103,7 +10108,28 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     if (max_component_dimension == 0) return CodestreamError.InvalidCodestream;
     var workspace = try wavelet_int.Workspace.init(allocator, max_component_dimension);
     defer workspace.deinit();
-    const coefficient_planes = try allocator.alloc([]i32, header.component_count);
+    // On several threads large coefficient planes come from the thread-safe
+    // page-level allocator and are released in the background, as the
+    // decode for interleaved RGB releases its own: unmapping the 72 MB of
+    // a 3539x5120 plane that many workers touched takes about 6 ms.
+    var plane_samples: usize = 0;
+    for (0..header.component_count) |component| {
+        var plane_width = catalog.component_widths[component];
+        var plane_height = catalog.component_heights[component];
+        const reduction = options.resolution_reduction;
+        if (reduction != 0 and reduction <= componentLevelsForHeader(header, component)) {
+            const reduced_width = reducedGridLength(catalog.component_x0[component], plane_width, reduction) catch 0;
+            const reduced_height = reducedGridLength(catalog.component_y0[component], plane_height, reduction) catch 0;
+            if (reduced_width != 0 and reduced_height != 0) {
+                plane_width = reduced_width;
+                plane_height = reduced_height;
+            }
+        }
+        plane_samples +|= plane_width *| plane_height;
+    }
+    const background_release = options.threads >= 2 and plane_samples >= strict_planar_background_release_min_samples;
+    const plane_allocator = if (background_release) std.heap.smp_allocator else allocator;
+    const coefficient_planes = try plane_allocator.alloc([]i32, header.component_count);
     var decoded_component_widths: [color.max_components]usize = @splat(0);
     var decoded_component_heights: [color.max_components]usize = @splat(0);
     @memcpy(
@@ -10117,8 +10143,8 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     var initialized: usize = 0;
     var coefficient_planes_owned = true;
     errdefer if (coefficient_planes_owned) {
-        for (coefficient_planes[0..initialized]) |plane| allocator.free(plane);
-        allocator.free(coefficient_planes);
+        for (coefficient_planes[0..initialized]) |plane| plane_allocator.free(plane);
+        plane_allocator.free(coefficient_planes);
     };
     // Planes whose finest level is left to the bands that write the
     // samples (`writeStrictPlanarBands53`): large ones at the reference
@@ -10149,7 +10175,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         const reduced_plane = reduction != 0 and reduction <= component_levels and
             reduced_width != 0 and reduced_height != 0;
         if (reduced_plane) {
-            coefficient_planes[component] = try allocator.alloc(i32, try std.math.mul(usize, reduced_width, reduced_height));
+            coefficient_planes[component] = try plane_allocator.alloc(i32, try std.math.mul(usize, reduced_width, reduced_height));
             initialized += 1;
             try fillStrictComponentCoefficientsFromBlockCatalog(
                 allocator,
@@ -10165,7 +10191,15 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
                 timings,
             );
         } else {
-            coefficient_planes[component] = try reconstructStrictComponentCoefficientsFromBlockCatalog(
+            // `reconstructStrictComponentCoefficientsFromBlockCatalog`,
+            // with the plane from the planes' allocator.
+            coefficient_planes[component] = try plane_allocator.alloc(i32, try std.math.mul(
+                usize,
+                catalog.component_widths[component],
+                catalog.component_heights[component],
+            ));
+            initialized += 1;
+            try fillStrictComponentCoefficientsFromBlockCatalog(
                 allocator,
                 catalog.component_widths[component],
                 catalog.component_heights[component],
@@ -10174,9 +10208,10 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
                 component,
                 componentRoiShiftForHeader(header, component),
                 options,
+                coefficient_planes[component],
+                if (timings) |t| &t.t1_pass_stats else null,
                 timings,
             );
-            initialized += 1;
         }
         if (timings) |t| t.block_payload_ns += elapsedNs(payload_start);
 
@@ -10242,14 +10277,14 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
                 catalog.component_y0[component],
             );
             const compact = try compactTopLeftCoefficientPlane(
-                allocator,
+                plane_allocator,
                 coefficient_planes[component],
                 catalog.component_widths[component],
                 catalog.component_heights[component],
                 reduced.width,
                 reduced.height,
             );
-            allocator.free(coefficient_planes[component]);
+            plane_allocator.free(coefficient_planes[component]);
             coefficient_planes[component] = compact;
             decoded_component_widths[component] = reduced.width;
             decoded_component_heights[component] = reduced.height;
@@ -10261,7 +10296,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
     const decoded_height = try reducedGridLength(header.reference_y0, header.height, options.resolution_reduction);
 
     var transformed = color.RctPlanes{
-        .allocator = allocator,
+        .allocator = plane_allocator,
         .width = decoded_width,
         .height = decoded_height,
         .bit_depth = header.bit_depth,
@@ -10270,7 +10305,7 @@ fn decodeStrictPlanarFromBlockCatalogMeasured(
         .planes = coefficient_planes,
     };
     coefficient_planes_owned = false;
-    defer transformed.deinit();
+    defer if (background_release) worker_pool.deinitInBackground(transformed) else transformed.deinit();
 
     const color_start = monotonicNs();
     defer {

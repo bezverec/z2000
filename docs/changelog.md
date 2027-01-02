@@ -5,6 +5,64 @@ entries are grouped by development milestone rather than semantic version.
 
 ## Unreleased
 
+### A Planar Decode On Several Threads Releases Its Coefficient Planes In The Background (0.3.0 line)
+
+- The entry below left a 3539x5120 RGB image decoding as planes in
+  some 95 ms on eight threads where its interleaved decode takes 75,
+  and put the difference down to the components being decoded one
+  after another. It is not that: the timed stages of the two decodes
+  are alike, and the planar decode spent 18 ms more outside them (7 ms
+  of a gray image). That time is the release of its coefficient
+  planes: returning the 72 MB of a plane that many workers touched to
+  the system takes about 6 ms, and the planar decode did it before it
+  returned. The decode for interleaved RGB has released its planes on
+  a detached thread all along (`worker_pool.deinitInBackground`).
+- `decodeStrictPlanarFromBlockCatalogMeasured` does the same on two
+  threads or more where its coefficient planes hold 2^20 samples or
+  more together (`strict_planar_background_release_min_samples`): they
+  come from the thread-safe page-level allocator instead of the
+  caller's and are released on a detached thread once the samples are
+  written. Smaller planes stay as they were, since the thread costs
+  more to start than their release; so does a decode on one thread,
+  which starts no thread of its own.
+- The same answers: the program for planar and native requests, built
+  from this entry, gives the files the entry below's build gave (the
+  220 files, twelve damaged copies of each, and eleven 3539x5120
+  images), and again built with the bound at 64 samples, where the
+  planes of nearly every request on several threads take the new path;
+  the program for interleaved RGB requests gives its files too. Whole,
+  reduced by one, reduced by three and windowed planar decodes of
+  three large images hash the same on 1, 2, 4, 8 and 20 threads and as
+  the entry below's build. The command line gives the same output and
+  errors in all 5,058 runs.
+- 3539x5120 5/3 HT images in one tile as planes, the entry below
+  against this one, in ms: the best single decode of interleaved runs
+  (whole and reduced images decode their blocks each time; a window is
+  asked again).
+
+  | request | threads | gray | RGB |
+  |---|---|---|---|
+  | whole | 2 | 67.4 to 63.1 | |
+  | whole | 4 | 42.5 to 37.5 | 124.4 to 112.2 |
+  | whole | 8 | 36.3 to 29.0 | 91.8 to 79.0 |
+  | whole | 20 | 29.6 to 23.3 | 78.0 to 60.5 |
+  | reduced by 1 | 8 | 8.7 to 8.0 | |
+  | 1024 window | 4 | 1.70 to 1.58 | 5.29 to 4.71 |
+  | 2048 window | 4 | 5.77 to 5.52 | |
+  | 64 window | 4 | 0.075 and 0.071 | 0.209 and 0.210 |
+
+- The time of the whole RGB decode outside its timed stages is 0.4 ms
+  on eight threads where it was 18.4, and 1.3 on two where 17.7; its
+  interleaved decode takes 76.0 and 76.1 ms, unchanged.
+- Not changed, and measured with it: a decode on one thread releases
+  its planes before it returns (6 ms of the gray image as planes, 21
+  of the RGB one, 12 of the RGB one interleaved); a planar decode of
+  an image in tiles spends 16 ms (4096-sample 5/3 tiles) to 48 ms
+  (256-sample 9/7 tiles) outside its timed stages, which this entry
+  does not look into; a planar decode's components are still decoded
+  one after another, which the stages do not show to cost anything
+  against the interleaved decode.
+
 ### A Planar Decode Writes Its Samples With The Finest 5/3 Level, In Row Bands (0.3.0 line)
 
 - A reversible planar decode ran every inverse 5/3 level of a plane in

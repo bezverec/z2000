@@ -842,7 +842,8 @@ read, decoding further blocks meanwhile. Elsewhere an 8-bit ICT one streams the 
 after the block pool in the same way. `deinitInBackground`
 releases a decode's large intermediates (coefficient planes and the 9/7
 reconstruction, allocated from the thread-safe page-level allocator on
-several threads) on a detached thread, because unmapping pages that many
+several threads; a reversible planar decode's planes from 2^20 samples
+together) on a detached thread, because unmapping pages that many
 workers touched costs milliseconds; the decode returns, and its output is
 written, meanwhile. Both conversion commands read their input file in
 positional ranges on the pool (`file_read.readWholeFile`).
